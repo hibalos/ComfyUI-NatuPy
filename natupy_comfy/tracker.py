@@ -508,6 +508,40 @@ def _detect_haar_shot(
     frontal = cv2.CascadeClassifier(str(hc_dir / "haarcascade_frontalface_default.xml"))
     profile_path = hc_dir / "haarcascade_profileface.xml"
     profile = cv2.CascadeClassifier(str(profile_path)) if profile_path.exists() else None
+    alt2_path = hc_dir / "haarcascade_frontalface_alt2.xml"
+    alt2 = cv2.CascadeClassifier(str(alt2_path)) if alt2_path.exists() else None
+    eye_path = hc_dir / "haarcascade_eye.xml"
+    eye = cv2.CascadeClassifier(str(eye_path)) if eye_path.exists() else None
+
+    def _confirm_small_frontal_face(gray_img: np.ndarray, fx0: float, fy0: float, fw0: float, fh0: float) -> bool:
+        """Fail-closed secondary verification for a tiny frontal hit inside a larger face's ear/hair zone.
+
+        Returns True (keep as real person) if secondary cascades are unavailable OR if either
+        native-scale frontalface_alt2 OR upscaled eye cascade confirms facial structure.
+        """
+        if alt2 is None or eye is None:
+            return True
+        pad = max(8, int(round(0.25 * max(fw0, fh0))))
+        px0 = max(0, int(fx0) - pad)
+        py0 = max(0, int(fy0) - pad)
+        px1 = min(w, int(fx0 + fw0) + pad)
+        py1 = min(h, int(fy0 + fh0) + pad)
+        crop = gray_img[py0:py1, px0:px1]
+        if crop.size == 0:
+            return True
+        a2_hits = alt2.detectMultiScale(crop, 1.10, 3)
+        if len(a2_hits) > 0:
+            return True
+        eye_crop = crop
+        if min(fw0, fh0) < 90.0:
+            sc = 96.0 / max(min(fw0, fh0), 1.0)
+            eye_crop = cv2.resize(
+                crop,
+                (max(16, int(round(crop.shape[1] * sc))), max(16, int(round(crop.shape[0] * sc)))),
+                interpolation=cv2.INTER_LINEAR,
+            )
+        eye_hits = eye.detectMultiScale(eye_crop, 1.08, 3)
+        return len(eye_hits) > 0
 
     n, h, w = shot_frames_u8.shape[:3]
     sample_ids = np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int))
@@ -558,12 +592,12 @@ def _detect_haar_shot(
             filtered_boxes.append(cand)
 
         # Deduplicate overlapping frontal/profile boxes on the SAME head (prefer frontal, then larger area).
-        # Also suppress small contained boxes (IoMin >= 0.50) and tiny ear/hair/ponytail false positives
-        # sitting directly beside a much larger primary face (never merges side-by-side adults of similar scale).
+        # Also suppress small contained boxes (IoMin >= 0.50) and secondary-cascade-rejected ear/hair ghosts
+        # sitting directly beside a much larger primary face (real background adults pass alt2/eye verification).
         kept: list[tuple[str, float, float, float, float]] = []
         filtered_boxes.sort(key=lambda r: (1 if r[0] == "front" else 0, r[3] * r[4]), reverse=True)
         for cand in filtered_boxes:
-            _, cx0, cy0, cw0, ch0 = cand
+            c_lbl, cx0, cy0, cw0, ch0 = cand
             cb = (cx0, cy0, cx0 + cw0, cy0 + ch0)
             ccx, ccy = cx0 + 0.5 * cw0, cy0 + 0.5 * ch0
             c_area = max(cw0 * ch0, 1e-6)
@@ -576,16 +610,18 @@ def _detect_haar_shot(
                 ix1, iy1 = min(cx0 + cw0, kx0 + kw0), min(cy0 + ch0, ky0 + kh0)
                 inter_a = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
                 io_min = inter_a / max(min(c_area, max(kw0 * kh0, 1e-6)), 1e-6)
-                is_ear_hair_ghost = (
-                    cw0 <= 0.45 * kw0
+                in_ear_hair_zone = (
+                    c_lbl == "front"
+                    and cw0 <= 0.45 * kw0
                     and ch0 <= 0.45 * kh0
                     and abs(ccx - kcx) <= 0.95 * kw0
                     and abs(ccy - kcy) <= 0.65 * kh0
                 )
+                is_verified_ear_ghost = in_ear_hair_zone and (not _confirm_small_frontal_face(gray, cx0, cy0, cw0, ch0))
                 if (
                     _box_iou(cb, kb) >= 0.20
                     or io_min >= 0.50
-                    or is_ear_hair_ghost
+                    or is_verified_ear_ghost
                     or (abs(ccx - kcx) <= 0.65 * max(cw0, kw0) and abs(ccy - kcy) <= 0.75 * max(ch0, kh0))
                 ):
                     is_dup = True
@@ -601,7 +637,7 @@ def _detect_haar_shot(
             if eff_v == "side_right":
                 yaw = math.pi * 0.5
                 # Profile Haar box spans forehead-to-chin/jaw (~155 mm) on the front half of the head;
-                # offset back toward the ear/ribcage midline (z=0) and down so N3 (v ~= -25mm) lands at ~+1.69*fh.
+                # offset back toward the ear/ribcage midline (z=0) and down so N3 (v ~= -25mm under -12deg tilt) lands at ~+1.69*fh.
                 ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx - 0.65 * fw
                 thorax_y = face_bot + 1.85 * fh
@@ -612,8 +648,8 @@ def _detect_haar_shot(
                 thorax_y = face_bot + 1.85 * fh
             else:
                 yaw = 0.0
-                # Frontal Haar box spans mid-forehead-to-chin (~185 mm); setting thorax_y = face_bot + 1.42*fh
-                # places N3 bust apex (v ~= -25mm above origin_y) squarely at face_bot + 1.29*fh.
+                # Frontal Haar box spans mid-forehead-to-chin (~185 mm); under 0deg frontal tilt N3 rest y ~= 0,
+                # so thorax_y = face_bot + 1.42*fh empirically aligns the bust apex across wide and close-up framing.
                 ppm = float(np.clip(fh / 185.0, 0.25, 3.0))
                 thorax_x = face_cx
                 thorax_y = face_bot + 1.42 * fh
@@ -1351,7 +1387,11 @@ class TrackAnalysisResult:
 def normalize_external_occlusion_mask(mask: np.ndarray | None, b: int, h: int, w: int) -> np.ndarray | None:
     if mask is None:
         return None
-    m = np.asarray(mask, dtype=np.float32)
+    raw_m = np.asarray(mask)
+    if raw_m.dtype == np.uint8:
+        m = raw_m.astype(np.float32) * (1.0 / 255.0)
+    else:
+        m = np.asarray(raw_m, dtype=np.float32)
     if m.ndim == 2:
         m = np.repeat(m[None, ...], b, axis=0)
     elif m.ndim == 4 and m.shape[-1] == 1:
@@ -2306,22 +2346,40 @@ def _analyze_single_shot(
             if in_tight_med:
                 clean_obs.append(o)
                 continue
-            # Allow smooth zoom progression when consistent with an adjacent same-method anchor
+            # Allow smooth zoom progression ONLY when supported by local interpolation/monotonic trend
+            # (rejects isolated single-frame interior spikes AND isolated endpoint detector jumps!)
             in_zoom_med = (0.62 * px_per_mm <= o.px_per_mm <= 1.55 * px_per_mm) and (
                 o.method != det_method or (0.60 * med_bh_anc <= bh_o <= 1.60 * med_bh_anc)
             )
-            if in_zoom_med and len(anchor_obs) >= 3:
-                neighs = [
-                    anchor_obs[j]
-                    for j in (idx_a - 1, idx_a + 1)
-                    if 0 <= j < len(anchor_obs) and anchor_obs[j].method == o.method
-                ]
-                if neighs and any(
-                    (0.78 <= (o.px_per_mm / max(nb.px_per_mm, 1e-4)) <= 1.28)
-                    and (0.76 <= (bh_o / max(1.0, nb.bbox[3] - nb.bbox[1])) <= 1.32)
-                    for nb in neighs
-                ):
-                    clean_obs.append(o)
+            if not (in_zoom_med and len(anchor_obs) >= 3):
+                continue
+            if 0 < idx_a < len(anchor_obs) - 1:
+                left, right = anchor_obs[idx_a - 1], anchor_obs[idx_a + 1]
+                if left.method == o.method and right.method == o.method:
+                    mid_ppm = 0.5 * (left.px_per_mm + right.px_per_mm)
+                    mid_bh = 0.5 * (max(1.0, left.bbox[3] - left.bbox[1]) + max(1.0, right.bbox[3] - right.bbox[1]))
+                    if (0.86 <= o.px_per_mm / max(mid_ppm, 1e-4) <= 1.16) and (0.84 <= bh_o / max(mid_bh, 1.0) <= 1.18):
+                        clean_obs.append(o)
+            else:
+                # Endpoint: require penultimate pair to already trend monotonically in the same direction
+                n1_idx = 1 if idx_a == 0 else len(anchor_obs) - 2
+                n2_idx = 2 if idx_a == 0 else len(anchor_obs) - 3
+                n1, n2 = anchor_obs[n1_idx], anchor_obs[n2_idx]
+                if n1.method == o.method and n2.method == o.method:
+                    d_end = o.px_per_mm - n1.px_per_mm
+                    d_prev = n1.px_per_mm - n2.px_per_mm
+                    bh1 = max(1.0, n1.bbox[3] - n1.bbox[1])
+                    bh2 = max(1.0, n2.bbox[3] - n2.bbox[1])
+                    dbh_end = bh_o - bh1
+                    dbh_prev = bh1 - bh2
+                    same_trend = (
+                        d_end * d_prev > 0.0
+                        and abs(d_prev) / max(n2.px_per_mm, 1e-4) >= 0.03
+                        and dbh_end * dbh_prev > 0.0
+                        and abs(dbh_prev) / max(bh2, 1.0) >= 0.03
+                    )
+                    if same_trend and (0.82 <= o.px_per_mm / max(n1.px_per_mm, 1e-4) <= 1.22) and (0.80 <= bh_o / bh1 <= 1.25):
+                        clean_obs.append(o)
         if len(clean_obs) < 2:
             clean_obs = anchor_obs
         k_idx = np.array([o.frame_idx for o in clean_obs], dtype=np.float64)

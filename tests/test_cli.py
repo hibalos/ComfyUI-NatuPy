@@ -539,10 +539,11 @@ def test_v023_n3_apex_telemetry_lowmem_compact_and_cli_hardening(tmp_path: Path,
     src = tmp_path / "src24.mp4"
     _make_synthetic_video(src, frames=24)
 
-    # 1. Huge frame args and unsupported video output extension must exit 2 cleanly (never OverflowError or writing video to .txt!)
+    # 1. Huge frame args and unsupported video output extension (including .webm) must exit 2 cleanly!
     assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "9" * 400]) == 2
     assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "100000000"]) == 2
     assert cli.main([str(src), "-o", str(tmp_path / "bad.txt"), "--confirm-adult", "--confirm-cg"]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "bad.webm"), "--confirm-adult", "--confirm-cg"]) == 2
     assert cli.main([str(src), "--guide-out", str(tmp_path / "bad.log"), "--confirm-adult", "--confirm-cg"]) == 2
 
     # 2. MKV HH:MM:SS.ffffff DURATION tag parser
@@ -642,32 +643,142 @@ def test_v023_n3_apex_telemetry_lowmem_compact_and_cli_hardening(tmp_path: Path,
         assert dmkv["outputs"]["video"]["audio_muxed"] is False
 
 
-def test_v023_haar_ear_ponytail_dedup_preserves_two_adults(monkeypatch: pytest.MonkeyPatch):
-    """Tiny ear/hair ghost beside a large primary face is suppressed while two similar-scale adults remain distinct."""
+def test_v023_haar_ear_ponytail_dedup_preserves_two_adults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Unconfirmed ear/hair ghosts are suppressed only when alt2+eye reject them; real background/side-by-side adults stay distinct."""
     from natupy_comfy import tracker
 
     # Synthetic grayscale clip (skips skin check) 720x1280 with 6 frames
     frames_u8 = np.full((6, 1280, 720, 3), 120, dtype=np.uint8)
+    fake_dir = tmp_path / "fake_haar"
+    fake_dir.mkdir()
+    for xml_name in (
+        "haarcascade_frontalface_default.xml",
+        "haarcascade_frontalface_alt2.xml",
+        "haarcascade_eye.xml",
+    ):
+        (fake_dir / xml_name).write_text("<xml/>", encoding="utf-8")
 
     class _FakeCascade:
+        _boxes: list[list[int]] = []
+        _alt2_hits: list[list[int]] = []
+        _eye_hits: list[list[int]] = []
+
         def __init__(self, xml_path: str):
-            self.is_frontal = "frontal" in xml_path
+            self.kind = (
+                "alt2"
+                if "alt2" in xml_path
+                else ("eye" if "eye" in xml_path else ("frontal" if "frontal" in xml_path else "profile"))
+            )
 
         def detectMultiScale(self, gray, *args, **kwargs):
-            if not self.is_frontal:
-                return np.zeros((0, 4), dtype=np.int32)
-            return np.asarray(self._boxes, dtype=np.int32)
+            if self.kind == "frontal":
+                return np.asarray(self._boxes, dtype=np.int32)
+            if self.kind == "alt2":
+                return np.asarray(self._alt2_hits, dtype=np.int32) if self._alt2_hits else np.zeros((0, 4), dtype=np.int32)
+            if self.kind == "eye":
+                return np.asarray(self._eye_hits, dtype=np.int32) if self._eye_hits else np.zeros((0, 4), dtype=np.int32)
+            return np.zeros((0, 4), dtype=np.int32)
 
-    monkeypatch.setattr(tracker, "_find_haarcascade_dir", lambda: Path("/fake_haar"))
+    monkeypatch.setattr(tracker, "_find_haarcascade_dir", lambda: fake_dir)
     monkeypatch.setattr(tracker.cv2, "CascadeClassifier", _FakeCascade)
 
-    # Case A: Primary face (211x211) + ear/ponytail ghost (56x56) directly to the right -> MUST collapse to 1!
+    # Case A: Primary face (211x211) + unconfirmed ear/ponytail ghost (56x56, alt2=0, eye=0) -> collapses to 1!
     _FakeCascade._boxes = [[237, 332, 211, 211], [478, 389, 56, 56]]
+    _FakeCascade._alt2_hits = []
+    _FakeCascade._eye_hits = []
     obs_a, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
     assert obs_a and len(obs_a[0]) == 1
     assert abs(obs_a[0][0].px_per_mm - (211.0 / 185.0)) < 1e-3
 
-    # Case B: Two real adults standing side by side (140x140 and 136x136, ~280px apart) -> MUST keep 2!
-    _FakeCascade._boxes = [[120, 300, 140, 140], [400, 305, 136, 136]]
+    # Case B: Foreground adult (227x227) + real 0.35x background adult (80x80) confirmed by eye/alt2 -> MUST keep 2!
+    _FakeCascade._boxes = [[232, 330, 227, 227], [110, 385, 80, 80]]
+    _FakeCascade._alt2_hits = [[10, 10, 60, 60]]
+    _FakeCascade._eye_hits = [[15, 20, 16, 16]]
     obs_b, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
     assert obs_b and len(obs_b[0]) == 2
+
+    # Case C: Two real adults standing side by side (140x140 and 136x136) -> MUST keep 2 even if alt2/eye empty!
+    _FakeCascade._boxes = [[120, 300, 140, 140], [400, 305, 136, 136]]
+    _FakeCascade._alt2_hits = []
+    _FakeCascade._eye_hits = []
+    obs_c, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_c and len(obs_c[0]) == 2
+
+    # Case D: Secondary cascades missing -> fail closed and KEEP 2 even for tiny box!
+    (fake_dir / "haarcascade_eye.xml").unlink()
+    _FakeCascade._boxes = [[237, 332, 211, 211], [478, 389, 56, 56]]
+    obs_d, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_d and len(obs_d[0]) == 2
+
+
+def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression suite for R1 Devin Fusion + Opus 5.6 blockers (P1-2..P1-5, P2-1..P2-4)."""
+    import stat
+    import time
+    from natupy_comfy import physics, tracker, warp
+
+    # 1. P1-4: compute_latent_mask=False MUST preserve empty (0,0,0) latent_mask (0 bytes, no 675 MiB alloc!)
+    dummy_u8 = np.broadcast_to(np.zeros((1, 1, 1, 3), dtype=np.uint8), (192, 1280, 720, 3))
+    res_pass = warp.warp_video_self_refine(
+        dummy_u8, compact_output=True, compute_latent_mask=False, enable_gate=False
+    )
+    assert res_pass.latent_mask.shape == (0, 0, 0) and res_pass.latent_mask.nbytes == 0
+
+    # 2. P1-5: normalize_external_occlusion_mask MUST scale uint8 [0..255] by 1/255.0 (NOT clip 26 -> 1.0!)
+    m_u8 = np.full((4, 32, 32), 26, dtype=np.uint8)
+    m_f32 = tracker.normalize_external_occlusion_mask(m_u8, 4, 32, 32)
+    assert m_f32 is not None and abs(float(m_f32.mean()) - (26.0 / 255.0)) < 1e-4
+
+    # 3. P2-4: Still-image signed_dy_series_px MUST reflect warp_strength=0 vs 1 and keep static REF on Original!
+    still_img = np.full((1, 240, 320, 3), 0.5, dtype=np.float32)
+    sim12 = physics.simulate_from_activity(
+        volume_ml=400.0, condition="none", activity="jump_rope", frames=12, fps=24.0, confirm_adult_character=True
+    )
+    res_s0 = warp.warp_still_image_canvas(
+        still_img, sim12, confirm_adult_character=True, confirm_generated_or_cg=True,
+        roi_mode="manual", view_angle="front", warp_strength=0.0,
+    )
+    res_s1 = warp.warp_still_image_canvas(
+        still_img, sim12, confirm_adult_character=True, confirm_generated_or_cg=True,
+        roi_mode="manual", view_angle="front", warp_strength=1.0,
+    )
+    assert len(res_s0.telemetry["signed_dy_series_px"]) == 12
+    assert max(abs(x) for x in res_s0.telemetry["signed_dy_series_px"]) < 1e-4
+    assert max(abs(x) for x in res_s1.telemetry["signed_dy_series_px"]) > 1.0
+    assert "apex_y_static_px" in res_s1.telemetry
+    ctx_s1 = cli._prepare_guide_context(still_img, res_s1, None, volume_ml=400.0, condition="none", fps=24.0)
+    assert float(np.ptp(ctx_s1["src_anchor_y"])) == 0.0  # Static Original panel REF never moves!
+
+    # 4. P1-2: Watchdog MUST interrupt a blocked proc.stdin.write() when ffmpeg stalls without reading!
+    stall_ff = tmp_path / "stall_ffmpeg.sh"
+    stall_ff.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    stall_ff.chmod(stall_ff.stat().st_mode | stat.S_IXUSR)
+    orig_which = cli.shutil.which
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(stall_ff) if name == "ffmpeg" else orig_which(name))
+    big_frames = np.full((6, 480, 640, 3), 128, dtype=np.uint8)  # 5.5 MiB >> OS pipe buffer -> blocks stdin.write!
+    out_stall = tmp_path / "stall_fallback.mp4"
+    t0 = time.monotonic()
+    meta_stall = cli._write_video_stream_atomic(
+        lambda: (big_frames[i] for i in range(6)),
+        num_frames=6, width=640, height=480, out_path=out_stall, fps=24.0, timeout_s_override=1.2,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"Watchdog failed to interrupt blocked stdin write (took {elapsed:.2f}s)"
+    assert meta_stall["encoder"] == "opencv_mp4v"
+    assert _count_frames(out_stall) == 6
+    assert not list(tmp_path.glob(".natupy_tmp_*"))
+
+    # 5. P1-3: Early exit-0 broken pipe MUST NEVER promote a truncated video!
+    trunc_ff = tmp_path / "trunc_ffmpeg.sh"
+    trunc_ff.write_text("#!/bin/sh\n# Exit 0 immediately without reading all frames, leaving empty/partial output\nexit 0\n", encoding="utf-8")
+    trunc_ff.chmod(trunc_ff.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc_ff) if name == "ffmpeg" else orig_which(name))
+    out_trunc = tmp_path / "trunc_fallback.mp4"
+    meta_trunc = cli._write_video_stream_atomic(
+        lambda: (big_frames[i] for i in range(6)),
+        num_frames=6, width=640, height=480, out_path=out_trunc, fps=24.0,
+    )
+    assert meta_trunc["encoder"] == "opencv_mp4v"
+    assert _count_frames(out_trunc) == 6

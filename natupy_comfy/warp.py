@@ -124,7 +124,8 @@ class WarpResult:
     pixel_warp_fields: list[tuple[np.ndarray, np.ndarray]] | None = None
 
     def __post_init__(self) -> None:
-        if self.latent_mask.shape != self.bust_mask.shape:
+        # Preserve explicitly disabled empty (0, 0, 0) sentinel (compute_latent_mask=False) to save RAM!
+        if self.latent_mask.size > 0 and self.latent_mask.shape != self.bust_mask.shape:
             self.latent_mask = np.zeros_like(self.bust_mask, dtype=np.float32)
 
     def to_telemetry_json(self) -> str:
@@ -993,6 +994,7 @@ def _warp_single_frame_float32(
     has_external_matte: bool,
     yaw_rad: float,
     capture_field: bool = False,
+    signed_dy_out: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
     """Compose per-side canonical TPS fields smoothly across 50..70 deg yaw, enforce 4-corner pixel det J >= 0.20, and remap."""
     h, w = frame_f32.shape[:2]
@@ -1009,6 +1011,8 @@ def _warp_single_frame_float32(
         yaw_rad=yaw_rad,
     )
     if built is None:
+        if signed_dy_out is not None:
+            signed_dy_out.append(0.0)
         z = np.zeros((h, w), dtype=np.float32)
         return (z, z, False, 0.0, False, 1.0, 0.0, None)
     x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, profile_tear = built
@@ -1028,6 +1032,7 @@ def _warp_single_frame_float32(
         det_j_clamped=det_j_clamped,
         profile_tear=profile_tear,
         capture_field=capture_field,
+        signed_dy_out=signed_dy_out,
     )
 
 
@@ -2148,6 +2153,7 @@ def warp_still_image_canvas(
     any_clamped = False
     min_det_j_all = 1.0
     total_scale = eff_strength * w_still
+    signed_dy_still: list[float] = []
 
     for f in range(n):
         per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
@@ -2162,6 +2168,7 @@ def warp_still_image_canvas(
             per_side_d[sd] = (np.asarray(du_l, dtype=np.float32), np.asarray(dv_l, dtype=np.float32))
 
         warped_subj = ref_batch[0].copy()
+        sdy_f: list[float] = []
         cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _warp_single_frame_float32(
             ref_batch[0],
             warped_subj,
@@ -2174,7 +2181,9 @@ def warp_still_image_canvas(
             occ_ref,
             has_external_matte=has_ext_occ,
             yaw_rad=yaw0,
+            signed_dy_out=sdy_f,
         )
+        signed_dy_still.append(round(float(sdy_f[0]), 3) if sdy_f else 0.0)
         if clamped_f:
             any_clamped = True
         min_det_j_all = min(min_det_j_all, min_j_f)
@@ -2219,8 +2228,10 @@ def warp_still_image_canvas(
         "det_j_clamped": any_clamped,
         "needs_stage2": True,
         "video_vae_stride": video_vae_stride,
+        "signed_dy_series_px": signed_dy_still,
         "apex_x_series_px": apex_x_still,
         "apex_y_series_px": apex_y_still,
+        "apex_y_static_px": round(float(apy0), 2),
         "note": "Single-image 2D warp moves foreground cutout as a rigid torso plus localized bust TPS deformation.",
         "physics": sim.metrics,
     }

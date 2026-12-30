@@ -34,7 +34,7 @@ from .tracker import TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
-_VIDEO_OUT_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+_VIDEO_OUT_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v"}
 _MAX_POSE_JSON_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
 _MAX_FRAME_ARG = 10_000_000
 
@@ -280,6 +280,7 @@ def _write_video_stream_atomic(
     crf: int = 18,
     start_frame: int = 0,
     audio_fps: float | None = None,
+    timeout_s_override: float | None = None,
 ) -> dict[str, Any]:
     """Stream uint8 RGB frames one-by-one into ffmpeg (or OpenCV fallback) atomically, avoiding multi-GB copies."""
     b, h, w = int(num_frames), int(height), int(width)
@@ -306,7 +307,8 @@ def _write_video_stream_atomic(
             want_audio = False
 
     duration_sec = b / max(float(fps), 1e-3)
-    timeout_s = max(60.0, b * 0.5)
+    timeout_s = float(timeout_s_override) if timeout_s_override is not None else max(60.0, b * 0.5)
+    prefer_aac_for_trim = start_sec > 0.0 and suffix.lower() == ".mkv"
 
     try:
         if ffmpeg_bin is not None:
@@ -346,7 +348,7 @@ def _write_video_stream_atomic(
                     if audio_codec == "copy":
                         cmd.extend(["-c:a", "copy"])
                     else:
-                        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-avoid_negative_ts", "make_zero"])
                 cmd.extend(["-movflags", "+faststart", str(tmp_path)])
                 proc = subprocess.Popen(
                     cmd,
@@ -366,34 +368,61 @@ def _write_video_stream_atomic(
                 t_err = threading.Thread(target=_drain_stderr, daemon=True)
                 t_err.start()
                 deadline = time.monotonic() + timeout_s
-                timed_out = False
+                timed_out = [False]
+
+                def _watchdog_kill() -> None:
+                    timed_out[0] = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+
+                timer = threading.Timer(timeout_s, _watchdog_kill)
+                timer.daemon = True
+                timer.start()
+                frames_written = 0
+                write_error = False
                 try:
                     assert proc.stdin is not None
                     for frm in frame_iter_factory():
-                        if time.monotonic() > deadline:
-                            timed_out = True
+                        if timed_out[0] or time.monotonic() > deadline:
+                            timed_out[0] = True
                             break
                         u8 = _frame_to_rgb_u8(frm)
                         try:
                             proc.stdin.write(u8.tobytes())
+                            frames_written += 1
                         except (BrokenPipeError, OSError):
+                            write_error = True
                             break
                     try:
                         proc.stdin.close()
                     except OSError:
-                        pass
-                    if timed_out:
-                        proc.kill()
-                        proc.wait(timeout=5.0)
+                        write_error = True
+                    if timed_out[0]:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            pass
                         t_err.join(timeout=2.0)
                         return (-1, "ffmpeg timed out")
-                    rem = max(1.0, deadline - time.monotonic())
+                    rem = max(0.5, deadline - time.monotonic())
                     rc_wait = proc.wait(timeout=rem)
                     t_err.join(timeout=2.0)
                     err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                    if write_error or frames_written != b:
+                        return (-1, err_txt or f"incomplete write ({frames_written}/{b} frames)")
                     return (rc_wait, err_txt)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    timed_out[0] = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
                     try:
                         proc.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
@@ -401,8 +430,12 @@ def _write_video_stream_atomic(
                     t_err.join(timeout=2.0)
                     return (-1, "ffmpeg timed out")
                 finally:
+                    timer.cancel()
                     if proc.poll() is None:
-                        proc.kill()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                         try:
                             proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:
@@ -410,11 +443,12 @@ def _write_video_stream_atomic(
 
             rc = 1
             if want_audio and audio_source is not None:
-                rc, _ = _run_ffmpeg_stream(with_audio=True, audio_codec="copy")
-                if rc == 0:
-                    audio_muxed = _probe_audio_available(tmp_path) is not False
-                    encoder_used = "ffmpeg_libx264_audio_copy" if audio_muxed else "ffmpeg_libx264_video_only"
-                else:
+                if not prefer_aac_for_trim:
+                    rc, _ = _run_ffmpeg_stream(with_audio=True, audio_codec="copy")
+                    if rc == 0:
+                        audio_muxed = _probe_audio_available(tmp_path) is not False
+                        encoder_used = "ffmpeg_libx264_audio_copy" if audio_muxed else "ffmpeg_libx264_video_only"
+                if rc != 0:
                     rc, _ = _run_ffmpeg_stream(with_audio=True, audio_codec="aac")
                     if rc == 0:
                         audio_muxed = _probe_audio_available(tmp_path) is not False
@@ -437,12 +471,16 @@ def _write_video_stream_atomic(
             writer = cv2.VideoWriter(str(tmp_path), fourcc, float(fps), (w, h))
             if not writer.isOpened():
                 raise RuntimeError(f"OpenCV VideoWriter failed to open: {tmp_path}")
+            written_cv = 0
             try:
                 for frm in frame_iter_factory():
                     u8 = _frame_to_rgb_u8(frm)
                     writer.write(cv2.cvtColor(u8, cv2.COLOR_RGB2BGR))
+                    written_cv += 1
             finally:
                 writer.release()
+            if written_cv != b:
+                raise RuntimeError(f"OpenCV VideoWriter received {written_cv}/{b} frames.")
             encoder_used = "opencv_mp4v"
 
         _apply_umask_file_mode(tmp_path)
@@ -629,7 +667,9 @@ def _prepare_guide_context(
             and warp_res.sim.displacements
         ):
             ppm = float(warp_res.telemetry.get("px_per_mm", 0.5))
-            eff_str = float(warp_res.telemetry.get("effective_strength", 1.0))
+            eff_str = float(
+                warp_res.telemetry.get("effective_strength", warp_res.telemetry.get("warp_strength", 1.0))
+            ) * float(warp_res.telemetry.get("still_weight", 1.0))
             n_copy = min(b, len(warp_res.sim.displacements))
             for fi in range(n_copy):
                 pt = warp_res.sim.displacements[fi].get("N3")
@@ -639,6 +679,13 @@ def _prepare_guide_context(
     det_j = float(warp_res.telemetry.get("min_det_j", 1.0))
     eff_cond = str(warp_res.telemetry.get("effective_condition", condition))
     is_still_mode = str(warp_res.telemetry.get("mode", "")) == "still_image_canvas"
+    # Keep REF line stationary on the static "Original (Reference)" panel in still-image mode!
+    if is_still_mode and "apex_y_static_px" in warp_res.telemetry:
+        src_anchor_y = np.full(b, float(warp_res.telemetry["apex_y_static_px"]), dtype=np.float32)
+    elif is_still_mode and src.shape[0] == 1:
+        src_anchor_y = np.full(b, float(anchor_y[0]), dtype=np.float32)
+    else:
+        src_anchor_y = anchor_y
     out_mask_max = (
         _compute_outside_mask_max_diff(src, dst, warp_res.bust_mask)
         if (warp_res.applied and not is_still_mode and src.shape[0] == b)
@@ -658,6 +705,7 @@ def _prepare_guide_context(
         "wave_h": wave_h,
         "anchor_x": anchor_x,
         "anchor_y": anchor_y,
+        "src_anchor_y": src_anchor_y,
         "dy_series": dy_series,
         "det_j": det_j,
         "eff_cond": eff_cond,
@@ -682,6 +730,7 @@ def _iter_guided_verification_frames_u8(
     wave_h = int(ctx["wave_h"])
     anchor_x = ctx["anchor_x"]
     anchor_y = ctx["anchor_y"]
+    src_anchor_y = ctx.get("src_anchor_y", anchor_y)
     dy_series = ctx["dy_series"]
     det_j = float(ctx["det_j"])
     eff_cond = str(ctx["eff_cond"])
@@ -712,6 +761,7 @@ def _iter_guided_verification_frames_u8(
         _draw_ruler_grid(p_src, y_top=44)
         _draw_ruler_grid(p_dst, y_top=44)
 
+        y_ref_src = int(round(float(src_anchor_y[f]) * sy))
         y_ref = int(round(float(anchor_y[f]) * sy))
         x_ref = int(round(float(anchor_x[f]) * sx))
         dy_f = float(dy_series[f])
@@ -727,9 +777,9 @@ def _iter_guided_verification_frames_u8(
             cv2.addWeighted(ov, 0.45, p_dst, 0.55, 0.0, dst=p_dst)
 
         # Yellow dashed REF line on both panels (locked to simulated N3 bust apex)
-        _draw_dashed_hline(p_src, y_ref, 10, pw - 10, (255, 230, 80), 2)
+        _draw_dashed_hline(p_src, y_ref_src, 10, pw - 10, (255, 230, 80), 2)
         _draw_dashed_hline(p_dst, y_ref, 10, pw - 10, (255, 230, 80), 2)
-        cv2.putText(p_src, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(p_src, "REF", (12, max(58, y_ref_src - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
         cv2.putText(p_dst, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
 
         # Magenta live dY guide line + arrow + |Diff|x6 heatmap PiP
@@ -778,9 +828,9 @@ def _iter_guided_verification_frames_u8(
         strip = np.full((wave_h, top.shape[1], 3), (18, 22, 28), dtype=np.uint8)
         cv2.rectangle(strip, (pl, pt), (pl + ww, pt + wh), (45, 52, 62), 1)
         cv2.line(strip, (pl, yz), (pl + ww, yz), (90, 100, 115), 1)
-        cv2.putText(strip, f"+{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(strip, f"-{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
         cv2.putText(strip, "  0px", (6, yz + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(strip, f"-{max_abs:.0f}px", (6, pt + wh), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(strip, f"+{max_abs:.0f}px", (6, pt + wh), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
         cv2.putText(
             strip,
             f"NatuPy Verified Bust dY (CLI standalone) | {volume_ml:g} mL {eff_cond} | dY={dy_f:+5.1f}px",
