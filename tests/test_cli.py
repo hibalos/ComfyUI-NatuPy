@@ -1132,17 +1132,153 @@ def test_v024_bg_lock_recentering_skin_patterns_and_fallbacks():
     fr_mono_g = np.repeat(cv2.cvtColor(fr_mono[0], cv2.COLOR_RGB2GRAY)[None, ..., None], 3, axis=-1)
     assert warp._estimate_torso_fg_roi(fr_mono_g[0], 192.0, anchor_y_base, 0.80, 0.0) is None
 
-    # 6. Core-integrity gate: contrasting torso outer shell with background-colored chest center -> fail-safe None
+    # 6. Core-integrity gate: contrasting center seed surrounded by exact textured background core_ring -> fail-safe None
     def _draw_hollow_core(img: np.ndarray, dy: float) -> np.ndarray:
         cy = int(round(anchor_y_base + dy))
         fg = np.zeros(img.shape[:2], dtype=np.uint8)
         cv2.rectangle(fg, (192 - 90, cy - 100), (192 + 90, cy + 140), 1, -1)
         m = fg > 0
-        img[m] = (232, 162, 178)
-        # Cut a large vertical stripe matching the green park background through the chest core
-        img[max(0, cy - 95) : min(h, cy + 120), 192 - 42 : 192 + 42] = img[max(0, cy - 95) : min(h, cy + 120), 8 : 92]
+        # Leave surrounding core_ring as exact textured green park background while painting only a
+        # contrasting pink strip inside GC_FGD so min_sep >> 18 passes and core_ring fails independently!
+        cv2.rectangle(img, (192 - 12, cy - 22), (192 + 12, cy + 26), (232, 162, 178), -1)
         return m
 
     fr_hol, _ = _make_textured_bg_video(4, h, w, _draw_hollow_core, bg_mode="green_park")
     assert warp._estimate_torso_fg_roi(fr_hol[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+
+
+def test_v024_r1_review_regressions():
+    """R1 regression suite for Devin Fusion + Opus 5.6 findings (skin BG-gate, carry-forward, smooth ramp, compact quant)."""
+    from natupy_comfy import warp
+    from natupy_comfy.tracker import ShotTrack, TrackAnalysisResult
+
+    n, h, w = 16, 384, 384
+    torso_cx_true = 212
+    anchor_x_biased = 184.0
+    anchor_y_base = 175.0
+    ppm = 0.90
+
+    def _draw_pink_torso(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (torso_cx_true - 96, cy - 105), (torso_cx_true + 96, cy + 145), 1, -1)
+        m = fg > 0
+        img[m] = (232, 162, 178)
+        for sy in range(cy - 90, cy + 130, 14):
+            cv2.line(img, (torso_cx_true - 92, sy), (torso_cx_true + 92, sy), (195, 112, 134), 2)
+        return m
+
+    # 1. Devin P1-1: Pink torso on beige skin-toned match_wall with cv2.setRNGSeed(1) -> 0 bg px changed, recenter ~= +28 px!
+    cv2.setRNGSeed(1)
+    fr_wall, bg_wall = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="match_wall")
+    tr_wall = _make_haar_front_track(fr_wall, anchor_x_biased, anchor_y_base, ppm=ppm)
+    res_wall = warp.warp_video_self_refine(
+        fr_wall,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_wall,
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert res_wall.applied is True and res_wall.telemetry["bg_lock_applied"] is True
+    assert float(res_wall.telemetry["median_torso_recenter_px"]) > 20.0
+    assert float(res_wall.telemetry["effective_disp_px"]) > 6.0
+    d_wall = np.max(np.abs(res_wall.images_rgb.astype(np.float32) - fr_wall.astype(np.float32)), axis=-1)
+    assert int((d_wall[bg_wall] > 0).sum()) == 0, f"Beige wall leaked {int((d_wall[bg_wall] > 0).sum())} px (max={float(d_wall[bg_wall].max())})"
+
+    # 2. Devin P1-2 & Opus P1-2: Single mid-shot grayscale flash frame -> carry-forward lock, 0 bg px changed on frame 7!
+    fr_flash, bg_flash = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
+    g7 = cv2.cvtColor(fr_flash[7], cv2.COLOR_RGB2GRAY)
+    fr_flash[7] = np.stack([g7, g7, g7], axis=-1)
+    tr_flash = _make_haar_front_track(fr_flash, anchor_x_biased, anchor_y_base, ppm=ppm)
+    for compact in (True, False):
+        inp_f = fr_flash if compact else (fr_flash.astype(np.float32) / 255.0)
+        res_f = warp.warp_video_self_refine(
+            inp_f,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_flash,
+            warp_mode="additive",
+            compact_output=compact,
+        )
+        assert res_f.applied is True
+        assert res_f.telemetry["bg_lock_carried_frames"] >= 1
+        assert res_f.telemetry["bg_lock_coverage"] == 1.0
+        df = np.max(np.abs(res_f.images_rgb[7].astype(np.float32) - inp_f[7].astype(np.float32)), axis=-1)
+        assert float(df[bg_flash[7]].max()) == 0.0
+
+    # 3. Opus P1-1: Smooth distanceTransform ramp must NOT crush displacement (<0.5x) via det J global clamp!
+    fr_ok, bg_ok = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
+    tr_ok_lock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm)
+    tr_ok_nolock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm, detection_method="manual")
+    res_lock = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_ok_lock, warp_mode="additive", compact_output=True,
+    )
+    res_nolock = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_ok_nolock, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_lock.telemetry["min_det_j"] >= 0.20
+    ratio_eff = float(res_lock.telemetry["effective_disp_px"]) / max(float(res_nolock.telemetry["effective_disp_px"]), 1e-3)
+    assert ratio_eff >= 0.75, f"Smooth ramp crushed displacement too hard: ratio={ratio_eff:.3f}"
+    d_ok = np.max(np.abs(res_lock.images_rgb.astype(np.float32) - fr_ok.astype(np.float32)), axis=-1)
+    assert float(d_ok[bg_ok].max()) == 0.0
+
+    # 4. Devin P2-1: Compact uint8 mask quantization gate at yaw=69.5 deg, softness=1.8, damping=0.5, strength=1.5
+    ts = np.arange(n, dtype=np.float64) / 24.0
+    dy_px = 14.0 * np.sin(2.0 * math.pi * 2.0 * ts)
+    shot_q = ShotTrack(
+        start=0,
+        end=n,
+        eligible=True,
+        detection_method="manual",
+        reason="quant_stress",
+        view_angle="side_right",
+        anchor_type="thorax_midline",
+        anchor_x_px=np.full(n, 175.0, dtype=np.float32),
+        anchor_y_px=(175.0 + dy_px).astype(np.float32),
+        px_per_mm=0.80,
+        chest_tilt_deg=-10.0,
+        yaw_rad=np.full(n, math.radians(69.5), dtype=np.float32),
+        w_track=np.ones(n, dtype=np.float32),
+        w_yaw=np.ones(n, dtype=np.float32),
+        w_visible=np.ones(n, dtype=np.float32),
+        w_pose=np.ones(n, dtype=np.float32),
+        drive_x_m=np.zeros(n, dtype=np.float64),
+        drive_y_m=((-dy_px / 0.80) * 0.001).astype(np.float64),
+        drive_z_m=np.zeros(n, dtype=np.float64),
+        observed_rel_y_px=np.zeros(n, dtype=np.float32),
+        observed_conf=np.zeros(n, dtype=np.float32),
+        occ_coverage=np.zeros(n, dtype=np.float32),
+        is_quasi_static_occ=np.zeros(n, dtype=bool),
+        has_external_matte=False,
+        tracker_noise_px=0.2,
+        camera_comp_method="none",
+        thorax_roi_f0=(95, 95, 255, 255),
+        person_count=1,
+        selected_track=0,
+    )
+    tr_q = TrackAnalysisResult(
+        frames=n, height=h, width=w, fps=24.0, shots=[shot_q],
+        occlusion_mask=np.zeros((n, h, w), dtype=np.uint8),
+        has_external_matte=False, has_eligible_subject=True, reason="ELIGIBLE",
+    )
+    res_q = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        softness=1.8, damping=0.5, warp_strength=1.5,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_q, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_q.applied is True
+    dq = np.max(np.abs(res_q.images_rgb.astype(np.float32) - fr_ok.astype(np.float32)), axis=-1)
+    assert int((dq[res_q.bust_mask == 0] > 0).sum()) == 0
 

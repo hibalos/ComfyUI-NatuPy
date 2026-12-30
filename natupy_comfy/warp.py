@@ -520,10 +520,12 @@ def _estimate_torso_fg_roi(
     gc_mask = np.full((sh, sw), cv2.GC_PR_BGD, dtype=np.uint8)
     pr_fg = (np.abs(xx - torso_cx) <= torso_rx) & (yy >= cy_s - 135.0 * ppm_s)
     gc_mask[pr_fg] = cv2.GC_PR_FGD
+    # Compact central hard GC_FGD seed so outer core_ring genuinely validates GrabCut independently
+    sure_fg_rx = max(2.0, 0.45 * core_rx)
     sure_fg = (
-        (np.abs(xx - core_cx) <= core_rx)
-        & (yy >= cy_s - 60.0 * ppm_s)
-        & (yy <= cy_s + 125.0 * ppm_s)
+        (np.abs(xx - core_cx) <= sure_fg_rx)
+        & (yy >= cy_s - 25.0 * ppm_s)
+        & (yy <= cy_s + 35.0 * ppm_s)
     )
     bg_dx = max(1.42 * torso_rx, 200.0 * ppm_s)
     sure_bg = np.abs(xx - torso_cx) >= bg_dx
@@ -537,6 +539,15 @@ def _estimate_torso_fg_roi(
     gc_mask[sure_fg] = cv2.GC_FGD
 
     # Guard: require meaningful color separation between core torso seed and outer border seed
+    # Use hysteresis once warm-started so gray-on-gray shots do not chatter at 18.0
+    use_warm = (
+        bgd_m is not None
+        and fgd_m is not None
+        and bgd_m.shape == (1, 65)
+        and fgd_m.shape == (1, 65)
+        and bool(np.any(bgd_m))
+        and bool(np.any(fgd_m))
+    )
     core_px = small_rgb[sure_fg]
     bg_seed_mask = gc_mask == cv2.GC_BGD
     if not np.any(bg_seed_mask):
@@ -549,18 +560,11 @@ def _estimate_torso_fg_roi(
         return None
     med_fg = np.median(core_px.astype(np.float32), axis=0)
     med_bg = np.median(bg_px.astype(np.float32), axis=0)
-    if float(np.linalg.norm(med_fg - med_bg)) < 18.0:
+    min_sep = 12.0 if use_warm else 18.0
+    if float(np.linalg.norm(med_fg - med_bg)) < min_sep:
         return None
 
     small_bgr = cv2.cvtColor(small_rgb, cv2.COLOR_RGB2BGR)
-    use_warm = (
-        bgd_m is not None
-        and fgd_m is not None
-        and bgd_m.shape == (1, 65)
-        and fgd_m.shape == (1, 65)
-        and bool(np.any(bgd_m))
-        and bool(np.any(fgd_m))
-    )
     try:
         if use_warm:
             bgd_next = bgd_m.copy()
@@ -594,14 +598,41 @@ def _estimate_torso_fg_roi(
         keep_lbl = int(vals[int(np.argmax(cnts))])
     torso_cc = (labels == keep_lbl).astype(np.uint8)
 
-    # Torso-interior skin rescue so exposed chest/cleavage/bikini-strap transitions never split the bust
-    # (arms outside 0.85 * torso_rx stay excluded).
+    # Narrow inner-chest skin rescue (cleavage/sternum/bikini transitions) gated against global,
+    # nearest-side, and sampled border background colors so beige walls / warm bokeh never leak!
     interior_band = (
-        (np.abs(xx - torso_cx) <= 0.85 * torso_rx)
-        & (yy >= cy_s - 95.0 * ppm_s)
-        & (yy <= cy_s + 115.0 * ppm_s)
+        (np.abs(xx - torso_cx) <= 0.65 * torso_rx)
+        & (yy >= cy_s - 85.0 * ppm_s)
+        & (yy <= cy_s + 95.0 * ppm_s)
+        & (gc_mask != cv2.GC_BGD)
     )
-    skin_interior = _skin_mask_ycrcb(small_rgb) & interior_band
+    skin_cand = _skin_mask_ycrcb(small_rgb) & interior_band
+    skin_interior = np.zeros((sh, sw), dtype=bool)
+    if np.any(skin_cand):
+        small_f = small_rgb.astype(np.float32)
+        left_bg_mask = bg_seed_mask & (xx < torso_cx)
+        right_bg_mask = bg_seed_mask & (xx >= torso_cx)
+        left_med = np.median(small_f[left_bg_mask], axis=0) if np.any(left_bg_mask) else med_bg
+        right_med = np.median(small_f[right_bg_mask], axis=0) if np.any(right_bg_mask) else med_bg
+        side_med = np.where((xx < torso_cx)[..., None], left_med, right_med)
+
+        dist_global = np.linalg.norm(small_f - med_bg[None, None, :], axis=-1)
+        dist_side = np.linalg.norm(small_f - side_med, axis=-1)
+        bg_ok = (dist_global >= 26.0) & (dist_side >= 26.0)
+
+        bg_pts = small_f[bg_seed_mask]
+        cand_ys, cand_xs = np.nonzero(skin_cand & bg_ok)
+        if cand_ys.size > 0 and bg_pts.shape[0] > 0:
+            pct_pts = np.percentile(bg_pts, [10, 25, 50, 75, 90], axis=0)
+            step_b = max(1, bg_pts.shape[0] // 48)
+            ref_pts = np.vstack([pct_pts, bg_pts[::step_b][:48]]).astype(np.float32)
+            cand_rgb = small_f[cand_ys, cand_xs]
+            d_refs = np.linalg.norm(cand_rgb[:, None, :] - ref_pts[None, :, :], axis=-1)
+            keep_c = np.min(d_refs, axis=1) >= 24.0
+            skin_interior[cand_ys[keep_c], cand_xs[keep_c]] = True
+        elif cand_ys.size > 0:
+            skin_interior[cand_ys, cand_xs] = True
+
     if np.any(skin_interior):
         combined_u8 = (torso_cc | skin_interior.astype(np.uint8)).astype(np.uint8)
         n_cl, c_labels = cv2.connectedComponents(combined_u8, connectivity=4)
@@ -623,7 +654,7 @@ def _estimate_torso_fg_roi(
     cv2.drawContours(fg_filled, contours, -1, 1, thickness=-1)
     fg_small = fg_filled.astype(np.float32)
 
-    # Core-integrity & area sanity gates (fail-safe for background-matching fabric like gray-on-gray)
+    # Core-integrity & area sanity gates evaluated on outer PR_FGD ring (excluding hard GC_FGD seed!)
     crop_fg_frac = float(fg_small.mean())
     if crop_fg_frac < 0.10 or crop_fg_frac > 0.94:
         return None
@@ -632,9 +663,11 @@ def _estimate_torso_fg_roi(
         & (yy >= cy_s - 45.0 * ppm_s)
         & (yy <= cy_s + 65.0 * ppm_s)
     )
-    if not np.any(core_box):
+    core_ring = core_box & (~sure_fg)
+    core_check = core_ring if int(core_ring.sum()) >= 8 else core_box
+    if not np.any(core_check):
         return None
-    if float(fg_small[core_box].mean()) < 0.65:
+    if float(fg_small[core_check].mean()) < 0.65:
         return None
 
     band = _measure_underbust_band(fg_small, seed_x, cy_s, ppm_s)
@@ -658,8 +691,11 @@ def _compute_bg_lock_keep_roi(
     x1: int,
     y1: int,
     yaw_rad: float,
+    *,
+    dx_roi: np.ndarray | None = None,
+    dy_roi: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Build smooth inward-tapered foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside torso)."""
+    """Build smooth distance-transform foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside torso)."""
     rh, rw = y1 - y0, x1 - x0
     fg_roi = np.zeros((rh, rw), dtype=np.float32)
     ix0, iy0 = max(x0, gc_x0), max(y0, gc_y0)
@@ -684,9 +720,13 @@ def _compute_bg_lock_keep_roi(
     else:
         k_sz = max(7, min(11, 2 * int(math.ceil(px_step)) + 1))
     bg_dil = cv2.dilate(bg_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz)))
-    bg_blur = cv2.GaussianBlur(bg_dil, (13, 13), 3.5)
-    bg_soft = np.maximum(bg_dil, bg_blur)
-    return np.clip(1.0 - bg_soft, 0.0, 1.0).astype(np.float32)
+    dist = cv2.distanceTransform((bg_dil == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    if dx_roi is not None and dy_roi is not None and dx_roi.size and dy_roi.size:
+        max_d = float(max(float(np.max(np.abs(dx_roi))), float(np.max(np.abs(dy_roi))), 1.0))
+    else:
+        max_d = 4.0
+    ramp_px = float(np.clip(2.2 * max_d + 8.0, 14.0, 34.0))
+    return _smoothstep(dist, 0.0, ramp_px).astype(np.float32)
 
 
 def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
@@ -1824,6 +1864,7 @@ def warp_video_self_refine(
             x_scale = 1.0
             mid_x_shift = np.zeros(n, dtype=np.float32)
             median_recenter_px = 0.0
+            first_fg_state: tuple[int, int, int, int, np.ndarray, float, float] | None = None
             if p_shot.detection_method != "manual" and roi_mode != "manual" and min(h, w) >= 180:
                 n_samp = min(n, 24)
                 samp_idxs = np.unique(np.linspace(0, n - 1, n_samp, dtype=int))
@@ -1851,7 +1892,9 @@ def warp_video_self_refine(
                     )
                     est = _estimate_torso_fg_roi(fr_u8_s, ox_s, oy_s, ppm, yaw_s, bgd_m=bgd_p, fgd_m=fgd_p)
                     if est is not None:
-                        _, _, _, _, _, mx_s, tw_s, bgd_p, fgd_p = est
+                        ex0, ey0, ex1, ey1, fg_s_e, mx_s, tw_s, bgd_p, fgd_p = est
+                        if first_fg_state is None:
+                            first_fg_state = (ex0, ey0, ex1, ey1, fg_s_e, ox_s, oy_s)
                         valid_lt.append(lt_s)
                         valid_dx.append(mx_s - ox_s)
                         valid_tw.append(tw_s)
@@ -1969,7 +2012,10 @@ def warp_video_self_refine(
                     "median_recenter_px": median_recenter_px,
                     "bg_lock_bgd": None,
                     "bg_lock_fgd": None,
+                    "last_fg_state": first_fg_state,
                     "bg_lock_frames": 0,
+                    "bg_lock_carried_frames": 0,
+                    "warped_frames": 0,
                 }
             )
 
@@ -2074,19 +2120,34 @@ def warp_video_self_refine(
                                 bgd_m=pl["bg_lock_bgd"],
                                 fgd_m=pl["bg_lock_fgd"],
                             )
+                            gc_mask_tuple: tuple[int, int, int, int, np.ndarray] | None = None
                             if fg_est is not None:
                                 gc_x0, gc_y0, gc_x1, gc_y1, fg_small, _, _, bgd_n, fgd_n = fg_est
                                 pl["bg_lock_bgd"] = bgd_n
                                 pl["bg_lock_fgd"] = fgd_n
+                                pl["last_fg_state"] = (gc_x0, gc_y0, gc_x1, gc_y1, fg_small, ox, oy)
                                 pl["bg_lock_frames"] += 1
-                                bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built
-                                keep_fg = _compute_bg_lock_keep_roi(
-                                    fg_small, gc_x0, gc_y0, gc_x1, gc_y1, bx0, by0, bx1, by1, yaw_t
-                                )
-                                bdx *= keep_fg
-                                bdy *= keep_fg
-                                bcm *= keep_fg
-                                built = (bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear)
+                                gc_mask_tuple = (gc_x0, gc_y0, gc_x1, gc_y1, fg_small)
+                            elif pl["last_fg_state"] is not None:
+                                prev_x0, prev_y0, prev_x1, prev_y1, prev_fg, prev_ox, prev_oy = pl["last_fg_state"]
+                                dx_sh = int(round(ox - prev_ox))
+                                dy_sh = int(round(oy - prev_oy))
+                                pl["bg_lock_carried_frames"] += 1
+                                gc_mask_tuple = (prev_x0 + dx_sh, prev_y0 + dy_sh, prev_x1 + dx_sh, prev_y1 + dy_sh, prev_fg)
+                            else:
+                                # Never revert to an unrestricted warp while background lock is enabled!
+                                continue
+
+                            bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built
+                            gx0, gy0, gx1, gy1, g_fg = gc_mask_tuple
+                            keep_fg = _compute_bg_lock_keep_roi(
+                                g_fg, gx0, gy0, gx1, gy1, bx0, by0, bx1, by1, yaw_t, dx_roi=bdx, dy_roi=bdy
+                            )
+                            bdx *= keep_fg
+                            bdy *= keep_fg
+                            bcm *= keep_fg
+                            built = (bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear)
+                        pl["warped_frames"] += 1
                         frame_parts.append((pl, ox, oy, built))
                         if pl["p_has_ext"]:
                             frame_has_ext = True
@@ -2142,12 +2203,12 @@ def warp_video_self_refine(
                 if sdy_box:
                     signed_dy_series[f] = float(sdy_box[0])
                 if use_u8_compact:
-                    # Copy ONLY modified ROI pixels back to uint8 output so outside-mask pixels stay bit-exact!
+                    # Quantize mask FIRST so out_buf writes only where bust_mask > 0 (bit-exact outside-mask guarantee!)
+                    cm_u8 = np.clip(np.rint(cm_f * 255.0), 0.0, 255.0).astype(np.uint8)
                     roi_u8 = np.clip(np.rint(out_frame_target[y0:y1, x0:x1] * 255.0), 0.0, 255.0).astype(np.uint8)
-                    roi_mask = cm_f[y0:y1, x0:x1] > 1e-6
+                    roi_mask = cm_u8[y0:y1, x0:x1] > 0
                     if roi_mask.any():
                         out_buf[f, y0:y1, x0:x1] = np.where(roi_mask[..., None], roi_u8, arr[f, y0:y1, x0:x1])
-                    cm_u8 = np.clip(np.rint(cm_f * 255.0), 0.0, 255.0).astype(np.uint8)
                     comp_masks[f] = np.maximum(comp_masks[f], cm_u8)
                 else:
                     comp_masks[f] = np.maximum(comp_masks[f], cm_f)
@@ -2241,8 +2302,15 @@ def warp_video_self_refine(
                         "max_hole_frac": round(pl["max_hole"], 4),
                         "profile_tear": pl["profile_tear"],
                         "camera_comp_method": p_shot.camera_comp_method,
-                        "bg_lock_applied": bool(pl["use_bg_lock"] and pl["bg_lock_frames"] > 0),
+                        "bg_lock_applied": bool(pl["use_bg_lock"] and (pl["bg_lock_frames"] + pl["bg_lock_carried_frames"]) > 0),
                         "bg_lock_frames": int(pl["bg_lock_frames"]),
+                        "bg_lock_carried_frames": int(pl["bg_lock_carried_frames"]),
+                        "bg_lock_coverage": round(
+                            float(pl["bg_lock_frames"] + pl["bg_lock_carried_frames"]) / float(max(pl["warped_frames"], 1)),
+                            4,
+                        )
+                        if bool(pl["use_bg_lock"])
+                        else 0.0,
                         "torso_x_scale": round(float(pl["x_scale"]), 3),
                         "median_torso_recenter_px": round(float(pl["median_recenter_px"]), 2),
                     }
@@ -2262,6 +2330,9 @@ def warp_video_self_refine(
                     "deadband_px": p0.get("deadband_px", 0.0),
                     "tracker_noise_px": p0.get("tracker_noise_px", 0.0),
                     "bg_lock_applied": False,
+                    "bg_lock_frames": 0,
+                    "bg_lock_carried_frames": 0,
+                    "bg_lock_coverage": 0.0,
                     "torso_x_scale": p0.get("torso_x_scale", 1.0),
                     "median_torso_recenter_px": p0.get("median_torso_recenter_px", 0.0),
                     "persons": shot_persons_tel,
@@ -2288,6 +2359,12 @@ def warp_video_self_refine(
                     "profile_tear": any(bool(p.get("profile_tear", False)) for p in shot_persons_tel),
                     "camera_comp_method": p_app["camera_comp_method"],
                     "bg_lock_applied": any(bool(p.get("bg_lock_applied", False)) for p in shot_persons_tel),
+                    "bg_lock_frames": sum(int(p.get("bg_lock_frames", 0)) for p in shot_persons_tel),
+                    "bg_lock_carried_frames": sum(int(p.get("bg_lock_carried_frames", 0)) for p in shot_persons_tel),
+                    "bg_lock_coverage": round(
+                        min((float(p.get("bg_lock_coverage", 0.0)) for p in shot_persons_tel if p.get("applied")), default=0.0),
+                        4,
+                    ),
                     "torso_x_scale": round(min(float(p.get("torso_x_scale", 1.0)) for p in shot_persons_tel), 3),
                     "median_torso_recenter_px": p_app.get("median_torso_recenter_px", 0.0),
                     "persons_applied": sum(1 for p in shot_persons_tel if p.get("applied")),
@@ -2338,6 +2415,12 @@ def warp_video_self_refine(
         "max_hole_frac": round(max_hole_frac, 4),
         "profile_tear": any_profile_tear,
         "bg_lock_applied": any(bool(st_d.get("bg_lock_applied", False)) for st_d in shot_telemetry if st_d.get("applied")),
+        "bg_lock_frames": sum(int(st_d.get("bg_lock_frames", 0)) for st_d in shot_telemetry if st_d.get("applied")),
+        "bg_lock_carried_frames": sum(int(st_d.get("bg_lock_carried_frames", 0)) for st_d in shot_telemetry if st_d.get("applied")),
+        "bg_lock_coverage": round(
+            min((float(st_d.get("bg_lock_coverage", 0.0)) for st_d in shot_telemetry if st_d.get("applied")), default=0.0),
+            4,
+        ),
         "torso_x_scale": first_applied.get("torso_x_scale", 1.0),
         "median_torso_recenter_px": first_applied.get("median_torso_recenter_px", 0.0),
         "needs_stage2": needs_stage2,
