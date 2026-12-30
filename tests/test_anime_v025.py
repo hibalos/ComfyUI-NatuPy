@@ -368,3 +368,350 @@ def test_manual_roi_defaults_front_and_locks_background():
         diff = np.max(np.abs(res.images_rgb.astype(np.float32) - inp.astype(np.float32)), axis=-1)
         assert float(diff[bg_mask].max()) == 0.0
         assert float(diff[res.bust_mask == 0].max()) == 0.0
+
+
+def test_compact_optional_masks_in_place_and_readonly_safety():
+    """Verify return_bust_mask=False, compute_latent_mask=False, in_place_compact, and read-only safety."""
+    n, h, w = 16, 384, 384
+    bg = _make_textured_park_bg(h, w, seed=41)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    torso_cx, anchor_y_base = 192, 175.0
+    for t in range(n):
+        fr = bg.copy()
+        dy = int(round(10.0 * math.sin(2.0 * math.pi * 2.0 * t / 24.0)))
+        cy = int(round(anchor_y_base + dy))
+        cv2.rectangle(fr, (torso_cx - 90, cy - 110), (torso_cx + 90, cy + 140), (232, 162, 178), -1)
+        for sy in range(cy - 100, cy + 126, 14):
+            cv2.line(fr, (torso_cx - 86, sy), (torso_cx + 86, sy), (195, 112, 134), 2)
+        frames[t] = fr
+
+    tr_dense = tracker.analyze_video_track(
+        frames,
+        fps=24.0,
+        roi_mode="manual",
+        view_angle="front",
+        manual_chest_x=torso_cx / w,
+        manual_chest_y=anchor_y_base / h,
+        manual_px_per_mm=0.90,
+        compact_output=True,
+        sparse_occlusion=False,
+    )
+    tr_sparse = tracker.analyze_video_track(
+        frames,
+        fps=24.0,
+        roi_mode="manual",
+        view_angle="front",
+        manual_chest_x=torso_cx / w,
+        manual_chest_y=anchor_y_base / h,
+        manual_px_per_mm=0.90,
+        compact_output=True,
+        sparse_occlusion=True,
+    )
+    assert tr_sparse.occlusion_mask.shape == (0, 0, 0)
+    assert tr_sparse.occ_patches is not None and len(tr_sparse.occ_patches) == n
+
+    # 1) Default in_place_compact=False MUST NOT mutate caller's input buffer
+    inp_keep = frames.copy()
+    cv2.setRNGSeed(7)
+    res_full = warp.warp_video_self_refine(
+        inp_keep,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_dense,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+        compute_latent_mask=True,
+        return_bust_mask=True,
+        in_place_compact=False,
+    )
+    assert res_full.applied is True
+    assert np.array_equal(inp_keep, frames), "in_place_compact=False must never mutate input buffer"
+    assert res_full.images_rgb is not inp_keep
+    assert res_full.bust_mask.shape == (n, h, w) and res_full.bust_mask.dtype == np.uint8
+    assert res_full.latent_mask.shape == (n, h, w) and res_full.latent_mask.dtype == np.uint8
+    assert int(res_full.latent_mask.max()) > 0
+
+    # 2) Optional mask skipping + in_place_compact=True + sparse_occlusion produces bit-identical pixels
+    inp_ip = frames.copy()
+    cv2.setRNGSeed(7)
+    res_ip = warp.warp_video_self_refine(
+        inp_ip,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_sparse,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+        compute_latent_mask=False,
+        return_bust_mask=False,
+        in_place_compact=True,
+    )
+    assert res_ip.applied is True
+    assert res_ip.images_rgb is inp_ip
+    assert res_ip.bust_mask.shape == (0, 0, 0)
+    assert res_ip.latent_mask.shape == (0, 0, 0)
+    assert np.array_equal(res_ip.images_rgb, res_full.images_rgb)
+
+    # 3) Read-only input with in_place_compact=True falls back cleanly to copy (never raises ValueError)
+    inp_ro = frames.copy()
+    inp_ro.setflags(write=False)
+    cv2.setRNGSeed(7)
+    res_ro = warp.warp_video_self_refine(
+        inp_ro,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_sparse,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+        compute_latent_mask=False,
+        return_bust_mask=False,
+        in_place_compact=True,
+    )
+    assert res_ro.applied is True
+    assert res_ro.images_rgb is not inp_ro
+    assert np.array_equal(res_ro.images_rgb, res_full.images_rgb)
+
+
+def test_binary_u8_external_occ_vs_compact_and_sparse_internal_occ():
+    """Preserve exact binary {0,1} uint8 external occlusion masks alongside compact [0..255] & sparse internal masks."""
+    n, h, w = 16, 384, 384
+    bg = _make_textured_park_bg(h, w, seed=47)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    torso_cx, anchor_y_base = 192, 175.0
+    for t in range(n):
+        fr = bg.copy()
+        dy = int(round(10.0 * math.sin(2.0 * math.pi * 2.0 * t / 24.0)))
+        cy = int(round(anchor_y_base + dy))
+        cv2.rectangle(fr, (torso_cx - 90, cy - 110), (torso_cx + 90, cy + 140), (232, 162, 178), -1)
+        for sy in range(cy - 100, cy + 126, 14):
+            cv2.line(fr, (torso_cx - 86, sy), (torso_cx + 86, sy), (195, 112, 134), 2)
+        frames[t] = fr
+
+    # Binary {0, 1} uint8 external occlusion covering right half of chest
+    ext_occ_bin = np.zeros((n, h, w), dtype=np.uint8)
+    ext_occ_bin[:, 120:260, 195:275] = 1
+
+    tr_bin = tracker.analyze_video_track(
+        frames,
+        fps=24.0,
+        occlusion_mask=ext_occ_bin,
+        roi_mode="manual",
+        view_angle="front",
+        manual_chest_x=torso_cx / w,
+        manual_chest_y=anchor_y_base / h,
+        manual_px_per_mm=0.90,
+        compact_output=True,
+    )
+    assert tr_bin.has_external_matte is True
+    assert tr_bin.occlusion_mask.dtype == np.uint8
+    assert int(tr_bin.occlusion_mask.max()) == 255
+    assert float(np.mean(tr_bin.shots[0].occ_coverage)) > 0.15
+
+    res_bin = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_bin,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert res_bin.applied is True
+    occ_diff = np.max(np.abs(res_bin.images_rgb.astype(np.int16) - frames.astype(np.int16)), axis=-1)
+    assert int(occ_diff[ext_occ_bin == 1].max()) == 0
+
+    # Also verify merging an explicit binary {0, 1} occlusion_mask onto a sparse precomputed track
+    tr_sparse = tracker.analyze_video_track(
+        frames,
+        fps=24.0,
+        roi_mode="manual",
+        view_angle="front",
+        manual_chest_x=torso_cx / w,
+        manual_chest_y=anchor_y_base / h,
+        manual_px_per_mm=0.90,
+        compact_output=True,
+        sparse_occlusion=True,
+    )
+    res_merged = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_sparse,
+        occlusion_mask=ext_occ_bin,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert res_merged.applied is True
+    merged_diff = np.max(np.abs(res_merged.images_rgb.astype(np.int16) - frames.astype(np.int16)), axis=-1)
+    assert int(merged_diff[ext_occ_bin == 1].max()) == 0
+
+
+def test_streamed_dis_flow_forward_and_back_propagation(monkeypatch):
+    """Verify streamed DIS optical flow handles both first_obs.frame_idx == 0 and > 0 back-propagation."""
+    n, h, w = 18, 320, 320
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    rng = np.random.default_rng(55)
+    shirt_tex = rng.integers(90, 210, size=(120, 120, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = np.full((h, w, 3), (45, 55, 65), dtype=np.uint8)
+        dy = int(round(3.0 * t))  # steady downward motion 3 px/frame
+        y0 = 80 + dy
+        fr[y0 : y0 + 120, 100:220] = shirt_tex
+        frames[t] = fr
+
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", lambda *a, **k: ([], 1))
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
+
+    # Case A: first_obs.frame_idx == 0
+    def _obs_f0(_f, view_hint="auto"):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in (0, 6, 12, 17):
+            cy = 180.0 + 3.0 * i
+            obs[i].append(_make_obs(i, (90.0, cy - 110.0, 230.0, cy + 50.0), (160.0, cy), 0.50, "opencv_haar"))
+        return obs, 6
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _obs_f0)
+    tr0 = tracker.analyze_video_track(frames, fps=24.0, camera_stabilize=False, compact_output=True)
+    assert tr0.has_eligible_subject is True
+    ay0 = tr0.shots[0].anchor_y_px
+    assert np.all(np.isfinite(ay0))
+    assert ay0[-1] - ay0[0] > 35.0
+
+    # Case B: first_obs.frame_idx == 6 > 0 (exercises backward DIS flow loop range(6, 0, -1)!)
+    def _obs_f6(_f, view_hint="auto"):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in (6, 12, 17):
+            cy = 180.0 + 3.0 * i
+            obs[i].append(_make_obs(i, (90.0, cy - 110.0, 230.0, cy + 50.0), (160.0, cy), 0.50, "opencv_haar"))
+        return obs, 6
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _obs_f6)
+    tr6 = tracker.analyze_video_track(frames, fps=24.0, camera_stabilize=False, compact_output=True)
+    assert tr6.has_eligible_subject is True
+    ay6 = tr6.shots[0].anchor_y_px
+    assert np.all(np.isfinite(ay6))
+    # Back-propagated frame 0 must track the true -18 px shift back from frame 6 cleanly!
+    assert abs(float(ay6[0]) - 180.0) < 6.0
+    assert float(ay6[6] - ay6[0]) > 12.0
+
+
+def test_fast_natupy_stepper_matches_reference_and_fallback_guard():
+    """Verify vectorized SwayModel stepper matches natupy.SwayModel.step to <1e-12 m and respects subclass guard."""
+    from natupy_comfy import physics
+
+    natupy = physics._import_natupy()
+    n = 48
+    dt = 1.0 / 120.0
+    t = np.arange(n, dtype=np.float64) * dt
+    drives = np.zeros((n, 9), dtype=np.float64)
+    drives[:, 0] = 2.5 * np.sin(2.0 * np.pi * 2.1 * t)
+    drives[:, 1] = 14.0 * np.cos(2.0 * np.pi * 2.7 * t)
+    drives[:, 2] = 3.0 * np.sin(2.0 * np.pi * 1.4 * t)
+    drives[:, 3] = 0.4 * np.sin(2.0 * np.pi * 1.8 * t)
+    drives[:, 4] = 0.6 * np.cos(2.0 * np.pi * 1.2 * t)
+    drives[:, 5] = 0.3 * np.sin(2.0 * np.pi * 2.3 * t)
+    drives[:, 6:] = np.gradient(drives[:, 3:6], dt, axis=0)
+    arms = 0.35 * np.sin(2.0 * np.pi * 2.0 * t)
+    sample_idx = list(range(0, n, 4))
+    pts = tuple(natupy.POINTS)
+
+    for vol in (200.0, 400.0, 743.54, 984.55):
+        for cond in ("none", "bra", "sports", "bikini"):
+            for side in ("L", "R"):
+                m_ref = natupy.SwayModel(vol, cond, adult=True, side=side, softness=1.15, damping=0.85)
+                m_fast = natupy.SwayModel(vol, cond, adult=True, side=side, softness=1.15, damping=0.85)
+                assert physics._can_use_fast_natupy_step(natupy, m_fast) is True
+
+                ref_out = []
+                sample_set = set(sample_idx)
+                for i in range(n):
+                    out = m_ref.step(dt, tuple(float(v) for v in drives[i]), arm=float(arms[i]))
+                    if i in sample_set:
+                        ref_out.append({k: tuple(float(c) for c in out[k]) for k in pts})
+                fast_out = physics._fast_step_natupy_model(m_fast, dt, drives, arms, sample_idx, pts)
+                assert len(fast_out) == len(ref_out)
+                max_err = max(
+                    abs(fast_out[fi][k][c] - ref_out[fi][k][c])
+                    for fi in range(len(ref_out))
+                    for k in pts
+                    for c in range(3)
+                )
+                assert max_err < 1e-12, f"Fast stepper drift {max_err} on vol={vol} cond={cond} side={side}"
+
+    # Subclassed/mocked SwayModel MUST bypass fast path and fall back to m.step()
+    class _CustomSway(natupy.SwayModel):
+        pass
+
+    assert physics._can_use_fast_natupy_step(natupy, _CustomSway(400.0, "bra", adult=True)) is False
+
+
+def test_multiperson_precomputed_detect_runs_detectors_once(monkeypatch):
+    """analyze_all_people=True must reuse precomputed detections & grays instead of re-running detectors K+1 times."""
+    n, h, w = 24, 480, 960
+    clip = np.repeat(_make_textured_park_bg(h, w, seed=61)[None, ...], n, axis=0)
+    sids = [int(i) for i in np.unique(np.linspace(0, n - 1, 8, dtype=int))]
+    calls = {"haar": 0, "anime": 0, "hog": 0}
+
+    def _spy_haar(_f, view_hint="auto"):
+        calls["haar"] += 1
+        return [], 1
+
+    def _spy_anime(_f, view_hint="auto"):
+        calls["anime"] += 1
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in sids:
+            obs[i].append(_make_obs(i, (40.0, 120.0, 320.0, 440.0), (180.0, 340.0), 0.70, "opencv_anime_lbp"))
+            obs[i].append(_make_obs(i, (540.0, 120.0, 820.0, 440.0), (680.0, 340.0), 0.70, "opencv_anime_lbp"))
+        return obs, max(1, sids[1] - sids[0])
+
+    def _spy_hog(_f, view_hint="auto"):
+        calls["hog"] += 1
+        return [], 1
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _spy_haar)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _spy_anime)
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", _spy_hog)
+
+    tr = tracker.analyze_video_track(clip, fps=24.0, analyze_all_people=True, compact_output=True, sparse_occlusion=True)
+    assert tr.has_eligible_subject is True
+    assert tr.shots[0].person_count == 2
+    assert len(tr.shots[0].sub_tracks) == 2
+    assert calls["haar"] == 1 and calls["anime"] == 1 and calls["hog"] == 1
+
+
+def test_closed_form_det_j_clamper_guarantees_floor():
+    """Verify closed-form quadratic det J clamper preserves valid fields and clamps severe folds >= 0.20."""
+    yy, xx = np.mgrid[0:80, 0:80].astype(np.float32)
+    # 1) Mild valid field -> untouched
+    dx_ok = 0.05 * np.sin(xx * 0.1)
+    dy_ok = 0.05 * np.cos(yy * 0.1)
+    dx_o, dy_o, cl_o, min_o = warp._clamp_pixel_det_j_roi(dx_ok, dy_ok, floor=0.20, target=0.205)
+    assert cl_o is False and min_o >= 0.20
+    assert dx_o is dx_ok and dy_o is dy_ok
+
+    # 2) Severe folding field (det J < -1.0) -> clamped strictly >= 0.20 verified by compute_pixel_det_j_min
+    dx_fold = 6.0 * np.exp(-((xx - 40.0) ** 2 + (yy - 40.0) ** 2) / 60.0)
+    dy_fold = -8.0 * np.exp(-((xx - 38.0) ** 2 + (yy - 42.0) ** 2) / 50.0)
+    assert warp.compute_pixel_det_j_min(dx_fold, dy_fold) < 0.0
+    dx_c, dy_c, cl_c, min_c = warp._clamp_pixel_det_j_roi(dx_fold, dy_fold, floor=0.20, target=0.205)
+    assert cl_c is True
+    assert min_c >= 0.20
+    assert warp.compute_pixel_det_j_min(dx_c, dy_c) >= 0.20

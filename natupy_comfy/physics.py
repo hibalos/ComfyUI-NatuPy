@@ -12,7 +12,7 @@ from typing import Any
 import cv2
 import numpy as np
 from scipy.interpolate import CubicSpline
-from scipy.signal import savgol_filter
+from scipy.signal import lfilter, savgol_filter
 
 GRAVITY: float = 9.80665
 
@@ -441,6 +441,386 @@ def _compute_metrics(
     }
 
 
+def _lag_vec(u: np.ndarray, dt: float, tau: float) -> np.ndarray:
+    """Exact vectorized first-order lag matching natupy.model._lag(y, u0, u1, dt, tau) with y[0] = u[0]."""
+    q = dt / tau
+    e = math.exp(-q)
+    m = -math.expm1(-q) / q
+    b = np.array([1.0 - m, m - e], dtype=np.float64)
+    a = np.array([1.0, -e], dtype=np.float64)
+    zi = (m * u[0:1]).copy()
+    out, _ = lfilter(b, a, u, axis=0, zi=zi)
+    return out
+
+
+_NATUPY_ARRAY_CACHE: dict[tuple[float, str, int], dict[str, Any]] = {}
+_FAST_SOLVE1 = getattr(getattr(np.linalg, "_umath_linalg", None), "solve1", None)
+
+
+def _get_natupy_arrays(m: Any, points: tuple[str, ...]) -> dict[str, Any]:
+    """Extract and cache float64 NumPy matrices for an unmodified natupy.SwayModel coefficient dict."""
+    c = m._c
+    key = (float(m.volume_ml), str(m.condition), id(c))
+    cached = _NATUPY_ARRAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    dyn_c = c["dynamics"]
+    straps = dyn_c["straps"]
+    r_pts = c["readout"]["points"]
+    pt_weights = tuple(np.asarray(r_pts[k]["weights"], dtype=np.float64) for k in points)
+    pt_limits = tuple(float(r_pts[k]["limit"]) for k in points)
+
+    arrs: dict[str, Any] = {
+        "center": np.asarray(dyn_c["center"], dtype=np.float64),
+        "force": np.asarray(dyn_c["force"], dtype=np.float64),
+        "spin": np.asarray(dyn_c["spin"], dtype=np.float64),
+        "spin_sq": np.asarray(dyn_c["spin_squared"], dtype=np.float64),
+        "arm_v": np.asarray(dyn_c["arm"], dtype=np.float64),
+        "corner": float(dyn_c["corner"]),
+        "stiffness_raw": np.asarray(dyn_c["stiffness"], dtype=np.float64),
+        "damping_raw": np.asarray(dyn_c["damping"], dtype=np.float64),
+        "stop_r": float(dyn_c["stop"]["radius"]),
+        "stop_k": float(dyn_c["stop"]["stiffness"]),
+        "S_dir_raw": np.asarray([s["direction"] for s in straps], dtype=np.float64),
+        "S_slack": np.asarray([s["slack"] for s in straps], dtype=np.float64),
+        "S_damp_raw": np.asarray([s["damping"] for s in straps], dtype=np.float64),
+        "W_hist": np.asarray(c["history"]["weights"], dtype=np.float64),
+        "cap_mm": float(c["history"]["cap_mm"]),
+        "bend_lim": float(c["readout"]["bend_limit"]),
+        "pt_weights": pt_weights,
+        "pt_limits": pt_limits,
+    }
+    if "readout400" in c:
+        r4 = c["readout400"]
+        arrs["r4"] = {
+            "taus": tuple(float(t) for t in r4["memory"]["tau"]),
+            "level": float(r4["memory"]["level"]),
+            "arm_weight": float(r4["memory"]["arm_weight"]),
+            "W_mem": np.asarray(r4["memory_weights"], dtype=np.float64),
+            "W_st": np.asarray(r4["state_weights"], dtype=np.float64),
+            "vertical": np.asarray(r4["vertical"], dtype=np.float64),
+            "vertical_level": float(r4["vertical_level"]),
+            "soften": float(r4["vertical_soften"]),
+        }
+    else:
+        arrs["r4"] = None
+
+    if len(_NATUPY_ARRAY_CACHE) >= 64:
+        _NATUPY_ARRAY_CACHE.clear()
+    _NATUPY_ARRAY_CACHE[key] = arrs
+    return arrs
+
+
+def _can_use_fast_natupy_step(natupy_mod: Any, m: Any) -> bool:
+    """Return True only when m is an unmodified natupy.SwayModel matching the verified dfc65a6 schema."""
+    sway_cls = getattr(natupy_mod, "SwayModel", None)
+    if sway_cls is None or type(m) is not sway_cls:
+        return False
+    model_mod = getattr(natupy_mod, "model", None)
+    if model_mod is None:
+        return False
+    if (
+        getattr(model_mod, "_MAX_STEP", None) != 0.002
+        or getattr(model_mod, "_DOF", None) != 5
+        or getattr(model_mod, "_REFERENCE_ML", None) != 743.54
+    ):
+        return False
+    c = getattr(m, "_c", None)
+    if not isinstance(c, dict):
+        return False
+    return all(k in c for k in ("dynamics", "readout", "history"))
+
+
+def _fast_step_natupy_model(
+    m: Any,
+    dt: float,
+    drives_arr: np.ndarray,
+    arms_arr: np.ndarray,
+    sample_indices: list[int],
+    points: tuple[str, ...],
+) -> list[dict[str, tuple[float, float, float]]]:
+    """Vectorized NumPy/SciPy exact stepper for natupy.SwayModel (<1e-15 m vs m.step(), ~7x faster)."""
+    n_steps = int(drives_arr.shape[0])
+    if n_steps == 0:
+        return []
+    if drives_arr.ndim != 2 or drives_arr.shape[1] != 9 or not (dt > 0.0) or not math.isfinite(dt):
+        raise ValueError("step() needs dt > 0 and nine finite drive values")
+    if not (np.all(np.isfinite(drives_arr)) and np.all(np.isfinite(arms_arr))):
+        raise ValueError("step() needs dt > 0 and nine finite drive values")
+    if np.any(np.abs(arms_arr) > 1.00001):
+        raise ValueError("arm must be within -1 to 1")
+
+    sign = 1.0 if m.side == "L" else -1.0
+    if m.side == "R":
+        D = drives_arr.copy()
+        D[:, [0, 4, 5, 7, 8]] *= -1.0
+        P = -arms_arr
+    else:
+        D = drives_arr
+        P = arms_arr
+
+    arrs = _get_natupy_arrays(m, points)
+    softness = float(m.softness)
+    damping = float(m.damping)
+    inv_sqrt_s = 1.0 / math.sqrt(softness)
+    center = arrs["center"]
+    force = arrs["force"]
+    spin = arrs["spin"]
+    spin_sq = arrs["spin_sq"]
+    arm_v = arrs["arm_v"]
+    corner = arrs["corner"]
+    corner2 = corner * corner
+    stiff = arrs["stiffness_raw"] / softness
+    damp_mat = arrs["damping_raw"] * damping
+    stop_r = arrs["stop_r"]
+    stop_k = arrs["stop_k"]
+
+    S_dir = arrs["S_dir_raw"] * inv_sqrt_s
+    S_dir_T = S_dir.T
+    S_slack = arrs["S_slack"]
+    S_damp = arrs["S_damp_raw"] * damping
+    S_preload = 0.5 * (-S_slack + np.sqrt(S_slack * S_slack + corner2))
+
+    n_sub = max(1, math.ceil(dt / 0.002 - 1e-9))
+    h = dt / n_sub
+    eye5_hd = np.eye(5, dtype=np.float64) + h * damp_mat
+    S_hd_coef = h * S_damp
+
+    has_rot = bool(np.any(D[:, 3:] != 0.0))
+
+    Z_all = np.zeros((n_steps, 5), dtype=np.float64)
+    V_all = np.zeros((n_steps, 5), dtype=np.float64)
+
+    if n_steps > 1:
+        qs = ((np.arange(n_sub, dtype=np.float64) + 0.5) / n_sub)[None, :, None]
+        D0 = D[:-1, None, :]
+        D_sub = (D0 + (D[1:, None, :] - D0) * qs).reshape(-1, 9)
+        P0 = P[:-1, None]
+        P_sub = (P0 + (P[1:, None] - P0) * qs[..., 0]).reshape(-1)
+
+        z = np.zeros(5, dtype=np.float64)
+        v = np.zeros(5, dtype=np.float64)
+        solve5 = _FAST_SOLVE1 if _FAST_SOLVE1 is not None else np.linalg.solve
+
+        if not has_rot:
+            U_sub = D_sub[:, :3].copy()
+            U_sub[:, 1] += GRAVITY
+            F_ext = U_sub @ force.T + P_sub[:, None] * arm_v[None, :]
+            idx_sub = 0
+            for t in range(1, n_steps):
+                for _ in range(n_sub):
+                    g = F_ext[idx_sub] - stiff @ z
+                    idx_sub += 1
+                    stretch = S_dir @ z - S_slack
+                    hyp = np.sqrt(stretch * stretch + corner2)
+                    tension = 0.5 * (stretch + hyp) - S_preload
+                    slope = 0.5 * (1.0 + stretch / hyp)
+                    g -= S_dir_T @ tension
+                    hd = S_hd_coef * slope
+                    M = eye5_hd + (S_dir_T * hd) @ S_dir
+                    size = math.sqrt(float(z @ z))
+                    if size > stop_r:
+                        g -= (stop_k * (size - stop_r) / size) * z
+                    v = solve5(M, v + h * g)
+                    z = z + h * v
+                Z_all[t] = z
+                V_all[t] = v
+        else:
+            idx_sub = 0
+            for t in range(1, n_steps):
+                for _ in range(n_sub):
+                    dr = D_sub[idx_sub]
+                    ar = float(P_sub[idx_sub])
+                    idx_sub += 1
+                    f_v = dr[:3]
+                    w_v = dr[3:6]
+                    a_v = dr[6:9]
+                    r = center + z @ force
+                    rv = v @ force
+                    euler = np.cross(a_v, r)
+                    centr = np.cross(w_v, np.cross(w_v, r))
+                    cori = np.cross(w_v, rv)
+                    u = f_v - euler - centr - 2.0 * cori
+                    u[1] += GRAVITY
+                    ww = np.array(
+                        [
+                            w_v[0] * w_v[0],
+                            w_v[1] * w_v[1],
+                            w_v[2] * w_v[2],
+                            w_v[0] * w_v[1],
+                            w_v[1] * w_v[2],
+                            w_v[0] * w_v[2],
+                        ],
+                        dtype=np.float64,
+                    )
+                    g = arm_v * ar + spin_sq @ ww + force @ u + spin @ a_v - stiff @ z
+                    stretch = S_dir @ z - S_slack
+                    hyp = np.sqrt(stretch * stretch + corner2)
+                    tension = 0.5 * (stretch + hyp) - S_preload
+                    slope = 0.5 * (1.0 + stretch / hyp)
+                    g -= S_dir_T @ tension
+                    hd = S_hd_coef * slope
+                    M = eye5_hd + (S_dir_T * hd) @ S_dir
+                    size = math.sqrt(float(z @ z))
+                    if size > stop_r:
+                        g -= (stop_k * (size - stop_r) / size) * z
+                    v = solve5(M, v + h * g)
+                    z = z + h * v
+                Z_all[t] = z
+                V_all[t] = v
+
+    is_ref = float(m.volume_ml) == 743.54
+    Force_all: np.ndarray | None = None
+    if not is_ref:
+        if not has_rot:
+            f_rest = D[:, :3].copy()
+            f_rest[:, 1] += GRAVITY
+        else:
+            w_all = D[:, 3:6]
+            a_all = D[:, 6:9]
+            r_c = np.broadcast_to(center, (n_steps, 3))
+            f_rest = D[:, :3] - np.cross(a_all, r_c) - np.cross(w_all, np.cross(w_all, r_c))
+            f_rest[:, 1] += GRAVITY
+        q_f = dt / 0.015
+        e_f = math.exp(-q_f)
+        m_f = -math.expm1(-q_f) / q_f
+        b_f = np.array([1.0 - m_f, m_f - e_f], dtype=np.float64)
+        a_f = np.array([1.0, -e_f], dtype=np.float64)
+        zi_f = (-(1.0 - m_f) * f_rest[0:1]).copy()
+        Force_all, _ = lfilter(b_f, a_f, f_rest, axis=0, zi=zi_f)
+        Force_all[0] = 0.0
+
+    def _sat(val: np.ndarray) -> np.ndarray:
+        return val / np.sqrt(1.0 + val * val)
+
+    a_h = _sat(D[:, 0] / 5.0)
+    b_h = _sat((D[:, 1] + GRAVITY) / 5.0)
+    c_h = _sat(D[:, 2] / 5.0)
+    p_h = P
+    u_h = _sat(D[:, 3] / 2.5)
+    v_h = _sat(D[:, 4] / 2.5)
+    w_h = _sat(D[:, 5] / 2.5)
+    x_h = _sat(D[:, 6] / 25.0)
+    y_h = _sat(D[:, 7] / 25.0)
+    z_h = _sat(D[:, 8] / 25.0)
+    F_hist = np.column_stack(
+        [
+            a_h, b_h, c_h, p_h, p_h * np.abs(p_h), p_h * p_h, b_h * np.abs(b_h), a_h * a_h, c_h * c_h, b_h * p_h,
+            u_h, v_h, w_h, x_h, y_h, z_h,
+            v_h * v_h, v_h * w_h, u_h * v_h, u_h * u_h, w_h * w_h, y_h * y_h, y_h * v_h, v_h * p_h, y_h * p_h, u_h * p_h, w_h * p_h,
+            v_h * a_h, v_h * b_h, v_h * c_h, y_h * a_h, y_h * b_h, y_h * c_h, np.abs(v_h) * v_h, np.abs(y_h) * y_h, y_h * z_h, v_h * z_h, y_h * w_h, x_h * v_h,
+            v_h * v_h * v_h, v_h * v_h * y_h, y_h * y_h * v_h, b_h * b_h, b_h * c_h, a_h * c_h, a_h * b_h, p_h * a_h, p_h * c_h, p_h * y_h * y_h,
+        ]
+    )
+
+    s0 = _lag_vec(F_hist, dt, 0.018)
+    s1 = _lag_vec(F_hist, dt, 0.075)
+    s2 = _lag_vec(F_hist, dt, 0.24)
+    t0 = _lag_vec(F_hist, dt, 0.030)
+    t1 = _lag_vec(t0, dt, 0.030)
+    t2 = _lag_vec(t1, dt, 0.030)
+
+    s_idx = np.asarray(sample_indices, dtype=np.intp)
+    H_samp = np.concatenate([s0[s_idx], s1[s_idx], s2[s_idx], t2[s_idx]], axis=1)
+    cap_mm = arrs["cap_mm"]
+    hist_add = 0.001 * np.clip(H_samp @ arrs["W_hist"].T, -cap_mm, cap_mm)
+
+    Z_s = Z_all[s_idx]
+    P_s = P[s_idx]
+    bend_lim = arrs["bend_lim"]
+    bent = Z_s / np.sqrt(1.0 + (Z_s / bend_lim) ** 2)
+    quad_cols = [bent[:, i] * bent[:, j] for i in range(5) for j in range(i, 5)]
+    if is_ref:
+        F_read = np.column_stack([Z_s, P_s, *quad_cols])
+    else:
+        assert Force_all is not None
+        V_s = V_all[s_idx]
+        Force_s = Force_all[s_idx]
+        F_read = np.column_stack(
+            [
+                Z_s,
+                P_s,
+                *quad_cols,
+                P_s * np.abs(P_s),
+                P_s * P_s,
+                V_s / np.sqrt(1.0 + (V_s / 0.9) ** 2),
+                Force_s / np.sqrt(1.0 + (Force_s / 23.0) ** 2),
+            ]
+        )
+
+    m_cnt = len(s_idx)
+    out = np.empty((m_cnt, 57), dtype=np.float64)
+    for i_pt, (W_pt, cap_pt) in enumerate(zip(arrs["pt_weights"], arrs["pt_limits"])):
+        d_pt = F_read @ W_pt.T
+        sz = np.sqrt(np.sum(d_pt * d_pt, axis=1))
+        over = sz > cap_pt
+        if np.any(over):
+            sz_o = sz[over]
+            scale_o = (cap_pt + 0.5 * cap_pt * (1.0 - np.exp(-(sz_o - cap_pt) / (0.5 * cap_pt)))) / sz_o
+            d_pt[over] *= scale_o[:, None]
+        out[:, 3 * i_pt : 3 * i_pt + 3] = d_pt
+
+    r4 = arrs["r4"]
+    if r4 is not None:
+        X4 = np.column_stack([P, D[:, 0], D[:, 1] + GRAVITY, D[:, 2], D[:, 6] * 0.1, D[:, 7] * 0.1, D[:, 8] * 0.1])
+        E_raw = np.sum(X4[:, 1:] ** 2, axis=1) + r4["arm_weight"] * (P * P)
+        Q_all = _lag_vec(E_raw[:, None], dt, 0.13)[:, 0]
+        taus = r4["taus"]
+        L0 = _lag_vec(X4, dt, taus[0])[s_idx]
+        L1 = _lag_vec(X4, dt, taus[1])[s_idx]
+        L2 = _lag_vec(X4, dt, taus[2])[s_idx]
+        Q_s = Q_all[s_idx]
+        q_pos = np.maximum(0.0, Q_s)
+        gate = 1.0 / (1.0 + q_pos / (r4["level"] ** 2))
+        arm4 = np.column_stack([L0[:, 0], L1[:, 0], L2[:, 0], P_s - L0[:, 0]])
+        f_mem = np.column_stack(
+            [
+                arm4,
+                L0[:, 0] * np.abs(L0[:, 0]),
+                L1[:, 0] * np.abs(L1[:, 0]),
+                L2[:, 0] * np.abs(L2[:, 0]),
+                L0[:, 0] ** 2,
+                L1[:, 0] ** 2,
+                L2[:, 0] ** 2,
+                gate[:, None] * arm4,
+                (gate * 0.1)[:, None] * L0[:, 1:],
+                (gate * 0.1)[:, None] * L1[:, 1:],
+            ]
+        )
+        xyz_base = out.copy()
+        out = xyz_base + 0.001 * (f_mem @ r4["W_mem"].T)
+
+        wt_v = 1.0 / (1.0 + (q_pos / (r4["vertical_level"] ** 2)) ** 2)
+        ys_idx = np.arange(1, 57, 3)
+        out[:, ys_idx] += wt_v[:, None] * ((1.0 + r4["vertical"][None, :]) * xyz_base[:, ys_idx] - out[:, ys_idx])
+
+        V_s = V_all[s_idx]
+        f_st = np.column_stack(
+            [
+                _sat(Z_s / 0.009),
+                _sat(V_s / 0.28),
+                P_s,
+                L0[:, 0],
+                L1[:, 0],
+                L2[:, 0],
+                np.abs(P_s) * P_s,
+                P_s * P_s,
+                0.1 * L0[:, 1:],
+                0.1 * L1[:, 1:],
+            ]
+        )
+        out = out + 0.001 * (f_st @ r4["W_st"].T)
+        ratio = 1.0 - r4["soften"] / (1.0 + (Q_s / 16.0) ** 2)
+        out[:, ys_idx] *= ratio[:, None]
+
+    out += hist_add
+    if sign < 0.0:
+        out[:, 0::3] *= -1.0
+
+    return [{k: (row[3 * i], row[3 * i + 1], row[3 * i + 2]) for i, k in enumerate(points)} for row in out.tolist()]
+
+
 def _step_dual_from_drives(
     drives: list[list[float]],
     positions: list[tuple[float, float, float]],
@@ -481,6 +861,15 @@ def _step_dual_from_drives(
     sim_fps_int = int(round(float(sim_fps)))
     points = natupy.POINTS
 
+    drives_arr = np.asarray(drives, dtype=np.float64)
+    arms_arr = np.asarray(arms, dtype=np.float64)
+    is_symmetric_lr = bool(
+        drives_arr.ndim == 2
+        and drives_arr.shape[1] == 9
+        and not np.any(drives_arr[:, [0, 4, 5, 7, 8]])
+        and not np.any(arms_arr)
+    )
+
     def _run_one_side(side_name: str):
         if not bucket_weights:
             # 0 mL: borrow 100 mL rest frame geometry for ROI anchoring, with exact 0.0 displacement
@@ -519,23 +908,44 @@ def _step_dual_from_drives(
             rz = sum((w / w_rest_sum) * m.rest[pt][2] for m, w in models)
             rest_blended[pt] = (rx, ry, rz)
 
-        per_model_sim = [
-            [m.step(dt, d, arm=a) for d, a in zip(drives, arms)]
-            for m, _ in models
-        ]
+        per_model_sampled: list[list[dict[str, tuple[float, float, float]]]] = []
+        for m, _ in models:
+            if _can_use_fast_natupy_step(natupy, m):
+                per_model_sampled.append(_fast_step_natupy_model(m, dt, drives_arr, arms_arr, sample_indices, points))
+            else:
+                full_sim = [m.step(dt, d, arm=a) for d, a in zip(drives, arms)]
+                per_model_sampled.append([full_sim[s_idx] for s_idx in sample_indices])
+
+        if len(models) == 1 and abs(models[0][1] - 1.0) <= 1e-12:
+            return rest_blended, per_model_sampled[0]
+
         disps: list[dict[str, tuple[float, float, float]]] = []
-        for s_idx in sample_indices:
+        for f_i in range(len(sample_indices)):
             blended_frame: dict[str, tuple[float, float, float]] = {}
             for pt in points:
-                dx = sum(w * sim_list[s_idx][pt][0] for sim_list, (_, w) in zip(per_model_sim, models))
-                dy = sum(w * sim_list[s_idx][pt][1] for sim_list, (_, w) in zip(per_model_sim, models))
-                dz = sum(w * sim_list[s_idx][pt][2] for sim_list, (_, w) in zip(per_model_sim, models))
+                dx = sum(w * sim_list[f_i][pt][0] for sim_list, (_, w) in zip(per_model_sampled, models))
+                dy = sum(w * sim_list[f_i][pt][1] for sim_list, (_, w) in zip(per_model_sampled, models))
+                dz = sum(w * sim_list[f_i][pt][2] for sim_list, (_, w) in zip(per_model_sampled, models))
                 blended_frame[pt] = (dx, dy, dz)
             disps.append(blended_frame)
         return rest_blended, disps
 
     rest_L, disps_L = _run_one_side("L")
-    rest_R, disps_R = _run_one_side("R")
+    if is_symmetric_lr and _can_use_fast_natupy_step(
+        natupy,
+        natupy.SwayModel(
+            bucket_weights[0][0] if bucket_weights else MIN_OFFICIAL_VOLUME_ML,
+            condition,
+            adult=True,
+            side="R",
+            softness=softness,
+            damping=damping,
+        ),
+    ):
+        rest_R = {pt: (-xyz[0], xyz[1], xyz[2]) for pt, xyz in rest_L.items()}
+        disps_R = [{pt: (-xyz[0], xyz[1], xyz[2]) for pt, xyz in fr.items()} for fr in disps_L]
+    else:
+        rest_R, disps_R = _run_one_side("R")
 
     rest_primary = rest_L if side == "L" else rest_R
     disps_primary = disps_L if side == "L" else disps_R
