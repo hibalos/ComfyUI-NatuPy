@@ -1857,15 +1857,17 @@ def warp_video_self_refine(
             ppm = float(p_shot.px_per_mm)
 
             # Fast shot-level torso segmentation pre-pass (<=24 frames, warm-started GrabCut):
-            # - Skipped cleanly for manual detections & small/synthetic monochrome frames.
-            # - Enables background-locked deformation on all natural-color views (incl. side).
-            # - Computes smoothed underbust midline recenter & horizontal x_scale on frontal/3-4 shots.
+            # - Skipped cleanly for tiny/synthetic monochrome frames.
+            # - Enables background-locked deformation on all natural-color views (incl. side & manual ROI).
+            # - Computes smoothed underbust midline recenter on auto frontal/3-4 shots (manual keeps user X exact)
+            #   and fits horizontal x_scale to torso width on frontal/3-4 shots.
+            is_manual_mode = p_shot.detection_method == "manual" or roi_mode == "manual"
             use_bg_lock = False
             x_scale = 1.0
             mid_x_shift = np.zeros(n, dtype=np.float32)
             median_recenter_px = 0.0
             first_fg_state: tuple[int, int, int, int, np.ndarray, float, float] | None = None
-            if p_shot.detection_method != "manual" and roi_mode != "manual" and min(h, w) >= 180:
+            if min(h, w) >= 180:
                 n_samp = min(n, 24)
                 samp_idxs = np.unique(np.linspace(0, n - 1, n_samp, dtype=int))
                 bgd_p: np.ndarray | None = None
@@ -1906,34 +1908,35 @@ def warp_video_self_refine(
                     med_yaw_deg = abs(float(np.median(np.degrees(p_shot.yaw_rad))))
                     if med_yaw_deg < 50.0 and p_shot.detection_method != "openpose_keypoints":
                         med_tw = float(np.median(valid_tw))
-                        clamp_dx = 0.35 * med_tw
-                        interp_dx = np.interp(
-                            np.arange(n, dtype=np.float64),
-                            np.asarray(valid_lt, dtype=np.float64),
-                            np.clip(np.asarray(valid_dx, dtype=np.float64), -clamp_dx, clamp_dx),
-                        ).astype(np.float32)
-                        if n >= 5:
-                            k_sm = min(9, n if n % 2 == 1 else n - 1)
-                            if k_sm >= 3:
-                                win = np.hanning(k_sm + 2)[1:-1].astype(np.float32)
-                                win /= float(np.sum(win))
-                                pad = k_sm // 2
-                                interp_dx = np.convolve(
-                                    np.pad(interp_dx, pad, mode="edge"), win, mode="valid"
-                                ).astype(np.float32)
-                        mid_x_shift = interp_dx
-                        if first_fg_state is not None and first_fg_lt is not None:
-                            s0 = first_fg_state
-                            first_fg_state = (
-                                s0[0],
-                                s0[1],
-                                s0[2],
-                                s0[3],
-                                s0[4],
-                                s0[5] + float(mid_x_shift[first_fg_lt]),
-                                s0[6],
-                            )
-                        median_recenter_px = float(np.median(mid_x_shift))
+                        if not is_manual_mode:
+                            clamp_dx = 0.35 * med_tw
+                            interp_dx = np.interp(
+                                np.arange(n, dtype=np.float64),
+                                np.asarray(valid_lt, dtype=np.float64),
+                                np.clip(np.asarray(valid_dx, dtype=np.float64), -clamp_dx, clamp_dx),
+                            ).astype(np.float32)
+                            if n >= 5:
+                                k_sm = min(9, n if n % 2 == 1 else n - 1)
+                                if k_sm >= 3:
+                                    win = np.hanning(k_sm + 2)[1:-1].astype(np.float32)
+                                    win /= float(np.sum(win))
+                                    pad = k_sm // 2
+                                    interp_dx = np.convolve(
+                                        np.pad(interp_dx, pad, mode="edge"), win, mode="valid"
+                                    ).astype(np.float32)
+                            mid_x_shift = interp_dx
+                            if first_fg_state is not None and first_fg_lt is not None:
+                                s0 = first_fg_state
+                                first_fg_state = (
+                                    s0[0],
+                                    s0[1],
+                                    s0[2],
+                                    s0[3],
+                                    s0[4],
+                                    s0[5] + float(mid_x_shift[first_fg_lt]),
+                                    s0[6],
+                                )
+                            median_recenter_px = float(np.median(mid_x_shift))
                         n3_x_abs_mm = 0.5 * (abs(sim.rest_L["N3"][0]) + abs(sim.rest_R["N3"][0])) * 1000.0
                         x_scale = float(np.clip(min(1.0, (0.28 * med_tw) / max(n3_x_abs_mm * ppm, 1.0)), 0.55, 1.0))
 

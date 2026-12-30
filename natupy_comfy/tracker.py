@@ -38,6 +38,15 @@ def _find_haarcascade_dir() -> pathlib.Path | None:
     return None
 
 
+def _find_anime_cascade_path() -> pathlib.Path | None:
+    if not hasattr(cv2, "CascadeClassifier"):
+        return None
+    p = pathlib.Path(__file__).resolve().parent / "data" / "lbpcascade_animeface.xml"
+    if p.is_file():
+        return p
+    return None
+
+
 def _zero_phase_bandpass(x: np.ndarray, fps: float, lo_hz: float, hi_hz: float) -> np.ndarray:
     """Zero-phase Butterworth bandpass filter with safe handling for short clips."""
     arr = np.asarray(x, dtype=np.float64)
@@ -669,6 +678,120 @@ def _detect_haar_shot(
     return (obs_by_frame if any_found else [], sample_stride)
 
 
+def _detect_anime_face_shot(
+    shot_frames_u8: np.ndarray,
+    view_hint: str,
+) -> tuple[list[list[_PersonObs]], int]:
+    """Tier 2.2: Bundled MIT lbpcascade_animeface.xml detector for anime/stylized characters."""
+    xml_path = _find_anime_cascade_path()
+    if xml_path is None:
+        return ([], 1)
+    cascade = cv2.CascadeClassifier(str(xml_path))
+    if hasattr(cascade, "empty") and cascade.empty():
+        return ([], 1)
+
+    n, h, w = shot_frames_u8.shape[:3]
+    sample_ids = np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int))
+    sample_stride = int(np.max(np.diff(sample_ids))) if len(sample_ids) >= 2 else 1
+    min_sz = (max(24, int(min(h, w) * 0.05)), max(24, int(min(h, w) * 0.05)))
+
+    f0 = shot_frames_u8[0]
+    is_color_clip = bool(int(np.max(np.abs(f0[..., 0].astype(np.int16) - f0[..., 2].astype(np.int16)))) >= 18)
+
+    obs_by_frame: list[list[_PersonObs]] = [[] for _ in range(n)]
+    any_found = False
+
+    for idx in sample_ids:
+        frame = shot_frames_u8[int(idx)]
+        gray = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
+        gray_eq = cv2.equalizeHist(gray)
+        hits = cascade.detectMultiScale(gray_eq, scaleFactor=1.1, minNeighbors=5, minSize=min_sz)
+        if len(hits) == 0:
+            continue
+
+        raw_boxes: list[tuple[float, float, float, float]] = []
+        for fx_i, fy_i, fw_i, fh_i in hits:
+            fx, fy, fw, fh = float(fx_i), float(fy_i), float(fw_i), float(fh_i)
+            x0_c, y0_c = max(0, int(fx_i)), max(0, int(fy_i))
+            x1_c, y1_c = min(w, int(fx_i + fw_i)), min(h, int(fy_i + fh_i))
+            gray_crop = gray[y0_c:y1_c, x0_c:x1_c]
+            if gray_crop.size < 400 or float(np.std(gray_crop)) < 16.0:
+                continue
+            gx = cv2.Sobel(gray_crop.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(gray_crop.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+            gmag = np.hypot(gx, gy)
+            if float(np.percentile(gmag, 90)) < 28.0 or float((gmag >= 25.0).mean()) < 0.06:
+                continue
+            if is_color_clip:
+                rgb_crop = frame[y0_c:y1_c, x0_c:x1_c]
+                hsv_crop = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2HSV)
+                green_m = (hsv_crop[..., 0] >= 35) & (hsv_crop[..., 0] <= 88) & (hsv_crop[..., 1] >= 70) & (hsv_crop[..., 2] >= 35)
+                blue_m = (hsv_crop[..., 0] >= 92) & (hsv_crop[..., 0] <= 130) & (hsv_crop[..., 1] >= 70) & (hsv_crop[..., 2] >= 60)
+                ch, cw = hsv_crop.shape[:2]
+                cy0, cy1 = int(0.30 * ch), max(int(0.30 * ch) + 1, int(0.85 * ch))
+                cx0, cx1 = int(0.18 * cw), max(int(0.18 * cw) + 1, int(0.82 * cw))
+                if float(green_m.mean()) > 0.72 and float(green_m[cy0:cy1, cx0:cx1].mean()) > 0.70:
+                    continue
+                if float(blue_m.mean()) > 0.80 and float(blue_m[cy0:cy1, cx0:cx1].mean()) > 0.80:
+                    continue
+            raw_boxes.append((fx, fy, fw, fh))
+
+        if not raw_boxes:
+            continue
+
+        kept: list[tuple[float, float, float, float]] = []
+        raw_boxes.sort(key=lambda r: r[2] * r[3], reverse=True)
+        for cx0, cy0, cw0, ch0 in raw_boxes:
+            cb = (cx0, cy0, cx0 + cw0, cy0 + ch0)
+            ccx, ccy = cx0 + 0.5 * cw0, cy0 + 0.5 * ch0
+            c_area = max(cw0 * ch0, 1e-6)
+            is_dup = False
+            for kx0, ky0, kw0, kh0 in kept:
+                kb = (kx0, ky0, kx0 + kw0, ky0 + kh0)
+                kcx, kcy = kx0 + 0.5 * kw0, ky0 + 0.5 * kh0
+                ix0, iy0 = max(cx0, kx0), max(cy0, ky0)
+                ix1, iy1 = min(cx0 + cw0, kx0 + kw0), min(cy0 + ch0, ky0 + kh0)
+                inter_a = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                io_min = inter_a / max(min(c_area, max(kw0 * kh0, 1e-6)), 1e-6)
+                if (
+                    _box_iou(cb, kb) >= 0.25
+                    or io_min >= 0.50
+                    or (abs(ccx - kcx) <= 0.60 * max(cw0, kw0) and abs(ccy - kcy) <= 0.65 * max(ch0, kh0))
+                ):
+                    is_dup = True
+                    break
+            if not is_dup:
+                kept.append((cx0, cy0, cw0, ch0))
+
+        eff_v = "front" if view_hint == "auto" else view_hint
+        yaw = math.pi * 0.5 if eff_v == "side_right" else (-math.pi * 0.5 if eff_v == "side_left" else 0.0)
+        for fx, fy, fw, fh in kept:
+            any_found = True
+            face_cx = fx + 0.5 * fw
+            ppm = float(np.clip(fh / 270.0, 0.25, 3.0))
+            if eff_v == "side_right":
+                thorax_x = face_cx - 0.35 * fw
+            elif eff_v == "side_left":
+                thorax_x = face_cx + 0.35 * fw
+            else:
+                thorax_x = face_cx
+            thorax_y = fy + 1.44 * fh
+            bbox = (fx - 0.55 * fw, fy - 0.10 * fh, fx + 1.55 * fw, fy + 2.30 * fh)
+            obs_by_frame[int(idx)].append(
+                _PersonObs(
+                    frame_idx=int(idx),
+                    bbox=bbox,
+                    torso_xy=(thorax_x, thorax_y),
+                    anchor_type="thorax_midline",
+                    px_per_mm=ppm,
+                    yaw_rad=yaw,
+                    confidence=0.80,
+                    method="opencv_anime_lbp",
+                )
+            )
+    return (obs_by_frame if any_found else [], sample_stride)
+
+
 def _detect_hog_people_shot(
     shot_frames_u8: np.ndarray,
     view_hint: str,
@@ -898,7 +1021,7 @@ def _detect_skin_heuristic_shot(
     head_zone = cv2.morphologyEx(head_zone, cv2.MORPH_CLOSE, k_close)
 
     num_l, cc_labels, stats, centroids = cv2.connectedComponentsWithStats(head_zone, connectivity=8)
-    raw_cands: list[tuple[int, int, int, int, int, _PersonObs]] = []
+    eval_comps: list[tuple[np.ndarray, int, int, int, int, int, float]] = []
     for lbl in range(1, num_l):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         hx = int(stats[lbl, cv2.CC_STAT_LEFT])
@@ -907,15 +1030,58 @@ def _detect_skin_heuristic_shot(
         hh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         aspect = hh / max(hw, 1)
         frac = area / float(h * w)
-        if not (area >= 1000 and hw >= 22 and hh >= 24 and 0.0021 <= frac <= 0.14 and 0.50 <= aspect <= 4.5):
+        if not (area >= 1000 and hw >= 22 and hh >= 24):
             continue
+        if frac > 0.14 or (hw > 0.55 * w and frac > 0.08):
+            # Split warm brown hair/ponytail merged into a brighter anime/stylized face core
+            comp_mask = cc_labels[hy : hy + hh, hx : hx + hw] == lbl
+            blob_y = ycrcb[hy : hy + hh, hx : hx + hw, 0][comp_mask]
+            y_thr = max(120, int(np.percentile(blob_y, 55)))
+            sub_mask = ((ycrcb[hy : hy + hh, hx : hx + hw, 0] >= y_thr) & comp_mask).astype(np.uint8) * 255
+            sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, k_open)
+            sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_CLOSE, k_close)
+            s_num, s_cc, s_stats, s_centroids = cv2.connectedComponentsWithStats(sub_mask, connectivity=8)
+            for slbl in range(1, s_num):
+                s_area = int(s_stats[slbl, cv2.CC_STAT_AREA])
+                sx = int(s_stats[slbl, cv2.CC_STAT_LEFT])
+                sy = int(s_stats[slbl, cv2.CC_STAT_TOP])
+                sw = int(s_stats[slbl, cv2.CC_STAT_WIDTH])
+                sh = int(s_stats[slbl, cv2.CC_STAT_HEIGHT])
+                s_aspect = sh / max(sw, 1)
+                s_frac = s_area / float(h * w)
+                if s_area >= 1000 and sw >= 22 and sh >= 24 and 0.0021 <= s_frac <= 0.14 and 0.50 <= s_aspect <= 4.5:
+                    eval_comps.append(
+                        (
+                            s_cc[sy : sy + sh, sx : sx + sw] == slbl,
+                            s_area,
+                            hx + sx,
+                            hy + sy,
+                            sw,
+                            sh,
+                            float(hx + s_centroids[slbl][0]),
+                        )
+                    )
+        elif 0.0021 <= frac <= 0.14 and 0.50 <= aspect <= 4.5:
+            eval_comps.append(
+                (
+                    cc_labels[hy : hy + hh, hx : hx + hw] == lbl,
+                    area,
+                    hx,
+                    hy,
+                    hw,
+                    hh,
+                    float(centroids[lbl][0]),
+                )
+            )
 
+    raw_cands: list[tuple[int, int, int, int, int, _PersonObs]] = []
+    for comp_box, area, hx, hy, hw, hh, cx_raw in eval_comps:
+        aspect = hh / max(hw, 1)
         # Only slice the upper head crown when an elongated skin blob (aspect > 2.2) merges bare
         # chest/midriff below the face; normal faces/heads (aspect <= 2.2) keep their full height!
         if aspect > 2.2:
-            comp_box = cc_labels[hy : hy + hh, hx : hx + hw] == lbl
             top_n = max(4, min(hh, int(round(0.28 * hh))))
-            top_widths = [int(np.count_nonzero(comp_box[r])) for r in range(top_n) if np.any(comp_box[r])]
+            top_widths = [int(np.count_nonzero(comp_mask_r)) for comp_mask_r in comp_box[:top_n] if np.any(comp_mask_r)]
             head_w = float(np.median(top_widths)) if top_widths else float(hw)
             hh_eff = min(hh, max(24, int(round(1.65 * max(head_w, 20.0)))))
             head_slice = comp_box[:hh_eff, :]
@@ -929,7 +1095,7 @@ def _detect_skin_heuristic_shot(
             hh_eff = hh
             hw_eff = hw
             hx_eff = hx
-            hcx = float(centroids[lbl][0])
+            hcx = cx_raw
 
         torso_y0 = min(h - 10, hy + hh_eff)
         torso_y1 = min(h, hy + int(2.6 * hh_eff))
@@ -1638,7 +1804,7 @@ def _analyze_single_shot(
                 shot_occ,
             )
 
-        va = "side_right" if view_angle == "auto" else view_angle
+        va = "front" if view_angle == "auto" else view_angle
         yaw0 = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
         ppm = float(manual_px_per_mm) if manual_px_per_mm > 0.05 else default_ppm
         cx = float(np.clip(manual_chest_x, 0.05, 0.95) * w)
@@ -1742,26 +1908,29 @@ def _analyze_single_shot(
                     all_people_boxes[obs.frame_idx].append(obs.bbox)
         anchor_type = "thorax_midline"
     else:
-        # Tier 2: OpenCV Haar cascades (ALL cascades run; filtered for skin sanity, persistence, and 180-deg turn continuity)
-        haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint=view_angle)
-        if haar_obs:
-            haar_max_stale = max(30, haar_stride * 2 + 2)
-            raw_haar_tracks = _match_tracklets(haar_obs, w, h, max_stale_frames=haar_max_stale)
+        def _link_and_relink_face_tracks(
+            obs_by_f: list[list[_PersonObs]],
+            stride_f: int,
+        ) -> list[list[_PersonObs]]:
+            if not obs_by_f:
+                return []
+            max_stale_f = max(30, stride_f * 2 + 2)
+            raw_t = _match_tracklets(obs_by_f, w, h, max_stale_frames=max_stale_f)
             # Filter transient 1-frame flicker hits on long clips (n >= 16) when persistent tracks exist
             if n >= 16:
-                pers_haar = [tr for tr in raw_haar_tracks if len(tr) >= 2]
-                tracks = pers_haar if pers_haar else raw_haar_tracks
+                pers_t = [tr for tr in raw_t if len(tr) >= 2]
+                t_list = pers_t if pers_t else raw_t
             else:
-                tracks = raw_haar_tracks
+                t_list = raw_t
 
             # Re-link temporally disjoint segments of the SAME person turning 180 deg away and back
             # (never merges co-occurring people; requires close spatial position and compatible scale!)
-            if len(tracks) >= 2:
-                tracks.sort(key=lambda tr: tr[0].frame_idx)
-                relinked: list[list[_PersonObs]] = []
-                for tr in tracks:
+            if len(t_list) >= 2:
+                t_list.sort(key=lambda tr: tr[0].frame_idx)
+                relinked_t: list[list[_PersonObs]] = []
+                for tr in t_list:
                     merged_into = False
-                    for prev in relinked:
+                    for prev in relinked_t:
                         if prev[-1].frame_idx < tr[0].frame_idx:
                             dist = math.hypot(
                                 prev[-1].torso_xy[0] - tr[0].torso_xy[0],
@@ -1774,29 +1943,138 @@ def _analyze_single_shot(
                                 merged_into = True
                                 break
                     if not merged_into:
-                        relinked.append(list(tr))
-                relinked.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
-                tracks = relinked
+                        relinked_t.append(list(tr))
+                relinked_t.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
+                t_list = relinked_t
 
-            # Recompute same-frame peak strictly on surviving filtered tracks (never on discarded 1-frame ghosts!)
-            frame_counts: dict[int, int] = {}
-            for tr in tracks:
-                for o in tr:
-                    frame_counts[o.frame_idx] = frame_counts.get(o.frame_idx, 0) + 1
-            max_same_f = max(frame_counts.values(), default=0)
+            # Drop if only a 1-frame hit survived on a long clip so subsequent tiers can evaluate cleanly
+            if n >= 16 and t_list and all(len(tr) < 2 for tr in t_list):
+                return []
+            return t_list
 
-            # Drop Haar if only a 1-frame hit survived on a long clip so HOG/skin can evaluate cleanly
-            if n >= 16 and tracks and all(len(tr) < 2 for tr in tracks):
-                tracks = []
+        def _haar_track_has_secondary_face(h_tr: list[_PersonObs]) -> bool:
+            hc_dir = _find_haarcascade_dir()
+            if hc_dir is None:
+                return True
+            alt2_p = hc_dir / "haarcascade_frontalface_alt2.xml"
+            eye_p = hc_dir / "haarcascade_eye.xml"
+            if not alt2_p.exists() or not eye_p.exists():
+                return True
+            alt2_c = cv2.CascadeClassifier(str(alt2_p))
+            eye_c = cv2.CascadeClassifier(str(eye_p))
+            if (hasattr(alt2_c, "empty") and alt2_c.empty()) or (hasattr(eye_c, "empty") and eye_c.empty()):
+                return True
+            for o in h_tr:
+                if not (0 <= o.frame_idx < n):
+                    continue
+                # Invert Haar bbox back to the raw face square:
+                # frontal: (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.2*fh) -> bw=2.6*fw, bh=3.4*fh
+                # profile: (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.85*fh) -> bh=4.05*fh (approx fw = bw/2.6)
+                bx0, by0, bx1, by1 = o.bbox
+                fw_r = max(16.0, (bx1 - bx0) / 2.6)
+                fh_r = fw_r
+                fx0 = max(0, int(round(bx0 + 0.8 * fw_r)))
+                fy0 = max(0, int(round(by0 + 0.2 * fh_r)))
+                fx1 = min(w, int(round(fx0 + fw_r)))
+                fy1 = min(h, int(round(fy0 + fh_r)))
+                if fx1 - fx0 < 16 or fy1 - fy0 < 16:
+                    continue
+                crop_g = cv2.cvtColor(shot_u8[o.frame_idx, fy0:fy1, fx0:fx1], cv2.COLOR_RGB2GRAY)
+                if len(alt2_c.detectMultiScale(crop_g, 1.10, 3)) > 0:
+                    return True
+                eye_crop = crop_g
+                if min(fx1 - fx0, fy1 - fy0) < 90:
+                    sc = 96.0 / max(min(fx1 - fx0, fy1 - fy0), 1)
+                    eye_crop = cv2.resize(
+                        crop_g,
+                        (max(16, int(round(crop_g.shape[1] * sc))), max(16, int(round(crop_g.shape[0] * sc)))),
+                        interpolation=cv2.INTER_LINEAR,
+                    )
+                if len(eye_c.detectMultiScale(eye_crop, 1.08, 3)) > 0:
+                    return True
+            return False
 
-        else:
-            tracks = []
-            max_same_f = 0
+        def _is_haar_subsumed_by_anime(h_tr: list[_PersonObs], a_tr: list[_PersonObs]) -> bool:
+            hx0 = float(np.median([o.bbox[0] for o in h_tr]))
+            hy0 = float(np.median([o.bbox[1] for o in h_tr]))
+            hx1 = float(np.median([o.bbox[2] for o in h_tr]))
+            hy1 = float(np.median([o.bbox[3] for o in h_tr]))
+            h_bbox = (hx0, hy0, hx1, hy1)
+            h_fx = 0.5 * (hx0 + hx1)
+            h_fy = hy0 + 0.21 * (hy1 - hy0)
+            h_tx = float(np.median([o.torso_xy[0] for o in h_tr]))
+            h_ty = float(np.median([o.torso_xy[1] for o in h_tr]))
+            h_ppm = float(np.median([o.px_per_mm for o in h_tr]))
+
+            ax0 = float(np.median([o.bbox[0] for o in a_tr]))
+            ay0 = float(np.median([o.bbox[1] for o in a_tr]))
+            ax1 = float(np.median([o.bbox[2] for o in a_tr]))
+            ay1 = float(np.median([o.bbox[3] for o in a_tr]))
+            a_bbox = (ax0, ay0, ax1, ay1)
+            aw, ah = ax1 - ax0, ay1 - ay0
+            ex0, ex1 = ax0 - 0.10 * aw, ax1 + 0.10 * aw
+            ey0, ey1 = ay0 - 0.05 * ah, ay1 + 0.10 * ah
+            a_fw, a_fh = aw / 2.1, ah / 2.4
+            afx0, afy0 = ax0 + 0.55 * a_fw, ay0 + 0.10 * a_fh
+            afx1, afy1 = afx0 + a_fw, afy0 + a_fh
+            a_ppm = float(np.median([o.px_per_mm for o in a_tr]))
+
+            face_in_exp = ex0 <= h_fx <= ex1 and ey0 <= h_fy <= ey1
+            torso_in_exp = ex0 <= h_tx <= ex1 and ey0 <= h_ty <= ey1
+            face_in_face = afx0 <= h_fx <= afx1 and afy0 <= h_fy <= afy1
+            if (face_in_exp or _box_iou(h_bbox, a_bbox) >= 0.15) and h_ppm <= 0.65 * a_ppm:
+                return True
+            if len(h_tr) <= 2 and (face_in_exp or torso_in_exp):
+                return True
+            if face_in_face and h_ppm <= 1.40 * a_ppm:
+                return True
+            if (
+                len(h_tr) <= 2
+                and h_ppm <= 0.65 * a_ppm
+                and ax0 <= h_fx <= ax1
+                and ey1 < h_fy <= ay1 + 0.35 * ah
+                and not _haar_track_has_secondary_face(h_tr)
+            ):
+                return True
+            return False
+
+        # Tier 2: OpenCV Haar cascades (ALL cascades run; filtered for skin sanity, persistence, and 180-deg turn continuity)
+        haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint=view_angle)
+        tracks = _link_and_relink_face_tracks(haar_obs, haar_stride)
+        det_method = "opencv_haar"
+
+        # Tier 2.2: Bundled MIT lbpcascade_animeface.xml when Haar misses, is weak/sporadic,
+        # or reports multiple tracks (guards against Haar hallucinating extra FPs on anime characters).
+        n_samp_face = len(np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int)))
+        min_strong_len = max(3, math.ceil(0.5 * n_samp_face))
+        max_haar_len = max((len(tr) for tr in tracks), default=0)
+        if not tracks or (n >= 16 and (max_haar_len < min_strong_len or len(tracks) >= 2)):
+            anime_obs, anime_stride = _detect_anime_face_shot(shot_u8, view_hint=view_angle)
+            anime_tracks = _link_and_relink_face_tracks(anime_obs, anime_stride)
+            if not tracks and anime_tracks:
+                tracks = anime_tracks
+                det_method = "opencv_anime_lbp"
+            elif tracks and anime_tracks:
+                max_anime_len = max((len(tr) for tr in anime_tracks), default=0)
+                if max_anime_len >= min_strong_len:
+                    independent_haar = [
+                        h_tr for h_tr in tracks if not any(_is_haar_subsumed_by_anime(h_tr, a_tr) for a_tr in anime_tracks)
+                    ]
+                    tracks = anime_tracks + independent_haar
+                    tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
+                    det_method = "opencv_anime_lbp"
+
+        # Recompute same-frame peak strictly on surviving filtered tracks (never on discarded 1-frame ghosts!)
+        frame_counts: dict[int, int] = {}
+        for tr in tracks:
+            for o in tr:
+                frame_counts[o.frame_idx] = frame_counts.get(o.frame_idx, 0) + 1
+        max_same_f = max(frame_counts.values(), default=0)
 
         if tracks:
-            # Cross-check with persistent HOG standing people outside accepted Haar tracks so a 2nd person
+            # Cross-check with persistent HOG standing people outside accepted face tracks so a 2nd person
             # under blue/neon/desaturated lighting (or facing away, or standing shoulder-to-shoulder)
-            # is NEVER hidden by the Haar skin check or absorbed by a single Haar track!
+            # is NEVER hidden by the skin check or absorbed by a single face track!
             hog_cross_obs, hog_cross_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
             if hog_cross_obs:
                 hc_max_stale = max(30, hog_cross_stride * 2 + 2)
@@ -1824,37 +2102,36 @@ def _analyze_single_shot(
                             hc_relinked.append(list(tr_h))
                     hc_tracks = hc_relinked
 
-                # Greedy 1-to-1 temporal matching: each Haar track may cover AT MOST ONE co-occurring HOG track,
-                # so two shoulder-to-shoulder adults within one Haar distance threshold are NEVER collapsed into one!
-                haar_fx = [float(np.median([o.torso_xy[0] for o in tr_f])) for tr_f in tracks]
+                # Greedy 1-to-1 temporal matching: each face track may cover AT MOST ONE co-occurring HOG track,
+                # so two shoulder-to-shoulder adults within one distance threshold are NEVER collapsed into one!
+                face_fx = [float(np.median([o.torso_xy[0] for o in tr_f])) for tr_f in tracks]
                 hog_spans = [(tr_h[0].frame_idx, tr_h[-1].frame_idx) for tr_h in hc_tracks]
                 pairs: list[tuple[float, int, int]] = []
                 for hi, tr_h in enumerate(hc_tracks):
                     hx_med = float(np.median([o.torso_xy[0] for o in tr_h]))
                     bw_med = float(np.median([o.bbox[2] - o.bbox[0] for o in tr_h]))
                     thresh = max(0.60 * bw_med, 0.14 * w)
-                    for fi, fx_med in enumerate(haar_fx):
+                    for fi, fx_med in enumerate(face_fx):
                         dist_x = abs(hx_med - fx_med)
                         if dist_x <= thresh:
                             pairs.append((dist_x, hi, fi))
                 pairs.sort(key=lambda item: item[0])
                 matched_hog: set[int] = set()
-                haar_covered_spans: list[list[tuple[int, int]]] = [[] for _ in tracks]
+                face_covered_spans: list[list[tuple[int, int]]] = [[] for _ in tracks]
                 for _, hi, fi in pairs:
                     if hi in matched_hog:
                         continue
                     hs, he = hog_spans[hi]
-                    if any(not (he < cs or hs > ce) for cs, ce in haar_covered_spans[fi]):
+                    if any(not (he < cs or hs > ce) for cs, ce in face_covered_spans[fi]):
                         continue
                     matched_hog.add(hi)
-                    haar_covered_spans[fi].append((hs, he))
+                    face_covered_spans[fi].append((hs, he))
 
                 extra_hog = [tr_h for hi, tr_h in enumerate(hc_tracks) if hi not in matched_hog]
                 if extra_hog:
                     tracks = tracks + extra_hog
                     tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
 
-            det_method = "opencv_haar"
             detected_people_f0 = _summarize_detected_people(tracks)
             if analyze_all_people and len(tracks) > 1:
                 return _build_all_people_shot(tracks, det_method, max(max_same_f, len(tracks)))
@@ -2290,10 +2567,10 @@ def _analyze_single_shot(
                     coherence = 1.0 / (1.0 + mad_v / 2.5)
                     obs_conf[t] = float(np.clip(edge_snr * coherence, 0.0, 1.0))
 
-    # Smooth drift-anchor correction for periodically sampled HOG / Haar tracks:
+    # Smooth drift-anchor correction for periodically sampled HOG / Haar / Anime LBP tracks:
     # preserves 100% frame-to-frame DIS smoothness (and pure DIS physics drive) while preventing
     # cumulative vertical/lateral flow drift during 180-degree turns or long clips!
-    if det_method in ("opencv_hog", "opencv_haar") and len(valid_obs) >= 2:
+    if det_method in ("opencv_hog", "opencv_haar", "opencv_anime_lbp") and len(valid_obs) >= 2:
         anchor_obs = list(valid_obs)
         # If a Haar track has a large interior gap (e.g. subject turned 180 deg away from camera),
         # bridge the gap with matching HOG standing-body anchors so DIS does not drift during the spin!
@@ -2482,8 +2759,13 @@ def _analyze_single_shot(
         hh_px = max(20.0, 245.0 * px_per_mm)
         # Bust apex (anchor_y) sits ~335 mm below face center for calibrated Haar/HOG (~136 mm face box),
         # vs ~260 mm for skin fallback.
-        is_cal = det_method in ("opencv_haar", "opencv_hog")
-        hy_mult = 1.37 if is_cal else 1.05
+        is_cal = det_method in ("opencv_haar", "opencv_hog", "opencv_anime_lbp")
+        if det_method == "opencv_anime_lbp":
+            hy_mult = 1.04
+        elif is_cal:
+            hy_mult = 1.37
+        else:
+            hy_mult = 1.05
         hx_off_mm = 65.0 if det_method == "opencv_haar" else 64.0
         r_face_x = 0.30 if is_cal else 0.38
         r_face_y = 0.30 if is_cal else 0.36
