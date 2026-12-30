@@ -347,6 +347,15 @@ def test_cli_real_video_audio_passthrough_and_guide(tmp_path: Path, capsys: pyte
         assert "audio" in probe.stdout
 
 
+def _count_frames(p: Path) -> int:
+    cap = cv2.VideoCapture(str(p))
+    n = 0
+    while cap.read()[0]:
+        n += 1
+    cap.release()
+    return n
+
+
 def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -437,14 +446,6 @@ def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
         )
         assert mk.returncode == 0, mk.stderr.decode("utf-8", errors="replace")
 
-        def _count_frames(p: Path) -> int:
-            cap = cv2.VideoCapture(str(p))
-            n = 0
-            while cap.read()[0]:
-                n += 1
-            cap.release()
-            return n
-
         # Full 48-frame clip with 0.5 s audio -> MUST keep all 48 video frames!
         out_48 = tmp_path / "out_short_aud_48.mp4"
         rc_48 = cli.main(
@@ -531,3 +532,344 @@ def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
         dsil = json.loads(capsys.readouterr().out)
         assert _count_frames(out_silent) == 16
         assert dsil["outputs"]["video"]["audio_muxed"] is False
+
+
+def test_v023_n3_apex_telemetry_lowmem_compact_and_cli_hardening(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """Verify v0.2.3 N3 apex REF telemetry, compact uint8 CLI path, MKV duration parsing, frame bounds, and extension checks."""
+    src = tmp_path / "src24.mp4"
+    _make_synthetic_video(src, frames=24)
+
+    # 1. Huge frame args and unsupported video output extension (including .webm) must exit 2 cleanly!
+    assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "9" * 400]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "100000000"]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "bad.txt"), "--confirm-adult", "--confirm-cg"]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "bad.webm"), "--confirm-adult", "--confirm-cg"]) == 2
+    assert cli.main([str(src), "--guide-out", str(tmp_path / "bad.log"), "--confirm-adult", "--confirm-cg"]) == 2
+
+    # 2. MKV HH:MM:SS.ffffff DURATION tag parser
+    assert abs((cli._parse_ffprobe_duration_sec("00:00:01.500000000") or 0.0) - 1.5) < 1e-6
+    assert abs((cli._parse_ffprobe_duration_sec("01:02:03.25") or 0.0) - 3723.25) < 1e-6
+    assert cli._parse_ffprobe_duration_sec("N/A") is None
+
+    # 3. End-to-end compact uint8 CLI warp + streaming guide must emit N3 apex & signed dY series with zero outside-mask diff
+    out_mp4 = tmp_path / "v023_out.mp4"
+    out_gde = tmp_path / "v023_guide.mp4"
+    rc = cli.main(
+        [
+            str(src),
+            "-o",
+            str(out_mp4),
+            "--guide-out",
+            str(out_gde),
+            "--roi-mode",
+            "manual",
+            "--view-angle",
+            "front",
+            "--volume",
+            "743.54",
+            "--condition",
+            "none",
+            "--warp-mode",
+            "additive",
+            "--confirm-adult",
+            "--confirm-cg",
+            "--print-json",
+        ]
+    )
+    assert rc == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["applied"] is True
+    assert d["outside_mask_max_diff"] == 0.0
+    assert len(d["telemetry"]["signed_dy_series_px"]) == 24
+    assert len(d["telemetry"]["apex_y_series_px"]) == 24
+    assert len(d["telemetry"]["apex_x_series_px"]) == 24
+    assert _count_frames(out_mp4) == 24
+    assert _count_frames(out_gde) == 24
+
+    # 4. Real MKV with 0.5 s audio + --start-frame 20 (past audio EOF) -> MUST report audio_muxed == False and keep all 28 frames!
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        raw_48 = tmp_path / "raw_48_mkv.mp4"
+        _make_synthetic_video(raw_48, frames=48, h=240, w=320, fps=24.0)
+        short_mkv = tmp_path / "short_audio_48f.mkv"
+        mk = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(raw_48),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(short_mkv),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert mk.returncode == 0, mk.stderr.decode("utf-8", errors="replace")
+        out_mkv_28 = tmp_path / "out_mkv_28.mp4"
+        rc_mkv = cli.main(
+            [
+                str(short_mkv),
+                "-o",
+                str(out_mkv_28),
+                "--start-frame",
+                "20",
+                "--roi-mode",
+                "manual",
+                "--view-angle",
+                "side_right",
+                "--volume",
+                "400",
+                "--condition",
+                "none",
+                "--warp-mode",
+                "additive",
+                "--confirm-adult",
+                "--confirm-cg",
+                "--print-json",
+            ]
+        )
+        assert rc_mkv == 0
+        dmkv = json.loads(capsys.readouterr().out)
+        assert _count_frames(out_mkv_28) == 28
+        assert dmkv["outputs"]["video"]["audio_muxed"] is False
+
+
+def test_v023_haar_ear_ponytail_dedup_preserves_two_adults(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Unconfirmed ear/hair ghosts are suppressed only when alt2+eye reject them; real background/side-by-side adults stay distinct."""
+    from natupy_comfy import tracker
+
+    # Synthetic grayscale clip (skips skin check) 720x1280 with 6 frames
+    frames_u8 = np.full((6, 1280, 720, 3), 120, dtype=np.uint8)
+    fake_dir = tmp_path / "fake_haar"
+    fake_dir.mkdir()
+    for xml_name in (
+        "haarcascade_frontalface_default.xml",
+        "haarcascade_frontalface_alt2.xml",
+        "haarcascade_eye.xml",
+    ):
+        (fake_dir / xml_name).write_text("<xml/>", encoding="utf-8")
+
+    class _FakeCascade:
+        _boxes: list[list[int]] = []
+        _alt2_hits: list[list[int]] = []
+        _eye_hits: list[list[int]] = []
+
+        def __init__(self, xml_path: str):
+            self.kind = (
+                "alt2"
+                if "alt2" in xml_path
+                else ("eye" if "eye" in xml_path else ("frontal" if "frontal" in xml_path else "profile"))
+            )
+
+        def detectMultiScale(self, gray, *args, **kwargs):
+            if self.kind == "frontal":
+                return np.asarray(self._boxes, dtype=np.int32)
+            if self.kind == "alt2":
+                return np.asarray(self._alt2_hits, dtype=np.int32) if self._alt2_hits else np.zeros((0, 4), dtype=np.int32)
+            if self.kind == "eye":
+                return np.asarray(self._eye_hits, dtype=np.int32) if self._eye_hits else np.zeros((0, 4), dtype=np.int32)
+            return np.zeros((0, 4), dtype=np.int32)
+
+    monkeypatch.setattr(tracker, "_find_haarcascade_dir", lambda: fake_dir)
+    monkeypatch.setattr(tracker.cv2, "CascadeClassifier", _FakeCascade)
+
+    # Case A: Primary face (211x211) + unconfirmed ear/ponytail ghost (56x56, alt2=0, eye=0) -> collapses to 1!
+    _FakeCascade._boxes = [[237, 332, 211, 211], [478, 389, 56, 56]]
+    _FakeCascade._alt2_hits = []
+    _FakeCascade._eye_hits = []
+    obs_a, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_a and len(obs_a[0]) == 1
+    assert abs(obs_a[0][0].px_per_mm - (211.0 / 185.0)) < 1e-3
+
+    # Case B: Foreground adult (227x227) + real 0.35x background adult (80x80) confirmed by eye/alt2 -> MUST keep 2!
+    _FakeCascade._boxes = [[232, 330, 227, 227], [110, 385, 80, 80]]
+    _FakeCascade._alt2_hits = [[10, 10, 60, 60]]
+    _FakeCascade._eye_hits = [[15, 20, 16, 16]]
+    obs_b, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_b and len(obs_b[0]) == 2
+
+    # Case C: Two real adults standing side by side (140x140 and 136x136) -> MUST keep 2 even if alt2/eye empty!
+    _FakeCascade._boxes = [[120, 300, 140, 140], [400, 305, 136, 136]]
+    _FakeCascade._alt2_hits = []
+    _FakeCascade._eye_hits = []
+    obs_c, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_c and len(obs_c[0]) == 2
+
+    # Case D: Secondary cascades missing -> fail closed and KEEP 2 even for tiny box!
+    (fake_dir / "haarcascade_eye.xml").unlink()
+    _FakeCascade._boxes = [[237, 332, 211, 211], [478, 389, 56, 56]]
+    obs_d, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_d and len(obs_d[0]) == 2
+
+
+def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Regression suite for R1 Devin Fusion + Opus 5.6 blockers (P1-2..P1-5, P2-1..P2-4)."""
+    import stat
+    import time
+    from natupy_comfy import physics, tracker, warp
+
+    # 1. P1-4: compute_latent_mask=False MUST preserve empty (0,0,0) latent_mask (0 bytes, no 675 MiB alloc!)
+    dummy_u8 = np.broadcast_to(np.zeros((1, 1, 1, 3), dtype=np.uint8), (192, 1280, 720, 3))
+    res_pass = warp.warp_video_self_refine(
+        dummy_u8, compact_output=True, compute_latent_mask=False, enable_gate=False
+    )
+    assert res_pass.latent_mask.shape == (0, 0, 0) and res_pass.latent_mask.nbytes == 0
+
+    # 2. P1-5 & R2 P1: normalize_external_occlusion_mask MUST preserve binary {0,1} uint8 masks as 1.0
+    # while scaling [0..255] uint8 mattes (max > 1) by 1/255.0!
+    m_u8 = np.full((4, 32, 32), 26, dtype=np.uint8)
+    m_f32 = tracker.normalize_external_occlusion_mask(m_u8, 4, 32, 32)
+    assert m_f32 is not None and abs(float(m_f32.mean()) - (26.0 / 255.0)) < 1e-4
+    m_bin = np.ones((4, 32, 32), dtype=np.uint8)
+    m_bin_f32 = tracker.normalize_external_occlusion_mask(m_bin, 4, 32, 32)
+    assert m_bin_f32 is not None and float(m_bin_f32.min()) == 1.0 and float(m_bin_f32.max()) == 1.0
+
+    # End-to-end protection check: all-ones binary uint8 mask MUST preserve 100% of pixels during warp!
+    synth_f32 = np.zeros((12, 240, 320, 3), dtype=np.float32)
+    for fi in range(12):
+        cy = int(120 + 18 * np.sin(2.0 * np.pi * fi / 6.0))
+        cv2.circle(synth_f32[fi], (160, cy), 45, (0.85, 0.55, 0.45), -1)
+    res_bin_occ = warp.warp_video_self_refine(
+        synth_f32,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        warp_mode="additive",
+        roi_mode="manual",
+        view_angle="front",
+        occlusion_mask=np.ones((240, 320), dtype=np.uint8),
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+    )
+    assert float(np.max(np.abs(res_bin_occ.images_rgb - synth_f32))) == 0.0
+
+    # 3. P2-4: Still-image signed_dy_series_px MUST reflect warp_strength=0 vs 1 and keep static REF on Original!
+    still_img = np.full((1, 240, 320, 3), 0.5, dtype=np.float32)
+    sim12 = physics.simulate_from_activity(
+        volume_ml=400.0, condition="none", activity="jump_rope", frames=12, fps=24.0, confirm_adult_character=True
+    )
+    res_s0 = warp.warp_still_image_canvas(
+        still_img, sim12, confirm_adult_character=True, confirm_generated_or_cg=True,
+        roi_mode="manual", view_angle="front", warp_strength=0.0,
+    )
+    res_s1 = warp.warp_still_image_canvas(
+        still_img, sim12, confirm_adult_character=True, confirm_generated_or_cg=True,
+        roi_mode="manual", view_angle="front", warp_strength=1.0,
+    )
+    assert len(res_s0.telemetry["signed_dy_series_px"]) == 12
+    assert max(abs(x) for x in res_s0.telemetry["signed_dy_series_px"]) < 1e-4
+    assert max(abs(x) for x in res_s1.telemetry["signed_dy_series_px"]) > 1.0
+    assert "apex_y_static_px" in res_s1.telemetry
+    ctx_s1 = cli._prepare_guide_context(still_img, res_s1, None, volume_ml=400.0, condition="none", fps=24.0)
+    assert float(np.ptp(ctx_s1["src_anchor_y"])) == 0.0  # Static Original panel REF never moves!
+
+    # 4. P1-2 & Opus P3-1: Watchdog MUST kill even a non-exec shell wrapper spawning a background sleeper!
+    stall_ff = tmp_path / "stall_ffmpeg.sh"
+    stall_ff.write_text("#!/bin/sh\nsleep 30 &\nwait\n", encoding="utf-8")
+    stall_ff.chmod(stall_ff.stat().st_mode | stat.S_IXUSR)
+    orig_which = cli.shutil.which
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(stall_ff) if name == "ffmpeg" else orig_which(name))
+    big_frames = np.full((6, 480, 640, 3), 128, dtype=np.uint8)  # 5.5 MiB >> OS pipe buffer -> blocks stdin.write!
+    out_stall = tmp_path / "stall_fallback.mp4"
+    t0 = time.monotonic()
+    meta_stall = cli._write_video_stream_atomic(
+        lambda: (big_frames[i] for i in range(6)),
+        num_frames=6, width=640, height=480, out_path=out_stall, fps=24.0, timeout_s_override=1.2,
+    )
+    elapsed = time.monotonic() - t0
+    assert elapsed < 5.0, f"Watchdog failed to interrupt blocked stdin write (took {elapsed:.2f}s)"
+    assert meta_stall["encoder"] == "opencv_mp4v"
+    assert _count_frames(out_stall) == 6
+    assert not list(tmp_path.glob(".natupy_tmp_*"))
+
+    # 5. P1-3 & Devin R2 P2-1: Even tiny buffered 3-frame 32x32 input where ffmpeg writes 1 frame and exits 0
+    # MUST be rejected by _probe_encoded_video_frames and fall back to OpenCV writing all 3 frames!
+    real_ff = orig_which("ffmpeg")
+    if real_ff is not None:
+        trunc1_ff = tmp_path / "trunc1_ffmpeg.sh"
+        trunc1_ff.write_text(
+            f"#!/bin/sh\n"
+            f"# Inject -frames:v 1 right before the output path (last argument) to simulate silent 1-frame truncation\n"
+            f"args=''\n"
+            f"for a in \"$@\"; do last=\"$a\"; done\n"
+            f"set --\n"
+            f"exec \"{real_ff}\" -y -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s 32x32 -r 24 -i - -frames:v 1 -c:v libx264 -pix_fmt yuv420p \"$last\"\n",
+            encoding="utf-8",
+        )
+        trunc1_ff.chmod(trunc1_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc1_ff) if name == "ffmpeg" else orig_which(name))
+        tiny3 = np.full((3, 32, 32, 3), 120, dtype=np.uint8)
+        out_tiny = tmp_path / "tiny3_fallback.mp4"
+        meta_tiny = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_tiny, fps=24.0,
+        )
+        assert meta_tiny["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_tiny) == 3
+
+        # Also verify when ffprobe is UNAVAILABLE -> OpenCV grab() fallback MUST STILL catch 1-frame truncation!
+        monkeypatch.setattr(
+            cli.shutil,
+            "which",
+            lambda name: str(trunc1_ff) if name == "ffmpeg" else (None if name == "ffprobe" else orig_which(name)),
+        )
+        out_tiny_noprobe = tmp_path / "tiny3_noprobe.mp4"
+        meta_np = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_tiny_noprobe, fps=24.0,
+        )
+        assert meta_np["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_tiny_noprobe) == 3
+
+        # Verify ffmpeg -frames:v 0 (invalid 0-frame output) -> MUST NOT promote invalid output!
+        trunc0_ff = tmp_path / "trunc0_ffmpeg.sh"
+        trunc0_ff.write_text(
+            f"#!/bin/sh\n"
+            f"for a in \"$@\"; do last=\"$a\"; done\n"
+            f"exec \"{real_ff}\" -y -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s 32x32 -r 24 -i - -frames:v 0 -c:v libx264 -pix_fmt yuv420p \"$last\"\n",
+            encoding="utf-8",
+        )
+        trunc0_ff.chmod(trunc0_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc0_ff) if name == "ffmpeg" else orig_which(name))
+        out_zero = tmp_path / "tiny3_zero.mp4"
+        meta_z = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_zero, fps=24.0,
+        )
+        assert meta_z["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_zero) == 3
+
+        # Verify stdin-draining wrapper exiting 0 with 0-byte output NEVER overwrites existing destination with empty file!
+        drain0_ff = tmp_path / "drain0_ffmpeg.sh"
+        drain0_ff.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        drain0_ff.chmod(drain0_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(drain0_ff) if name == "ffmpeg" else orig_which(name))
+        meta_d0 = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_zero, fps=24.0,
+        )
+        assert meta_d0["encoder"] == "opencv_mp4v"
+        assert out_zero.stat().st_size > 0 and _count_frames(out_zero) == 3
+
+    trunc_ff = tmp_path / "trunc_ffmpeg.sh"
+    trunc_ff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    trunc_ff.chmod(trunc_ff.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc_ff) if name == "ffmpeg" else orig_which(name))
+    out_trunc = tmp_path / "trunc_fallback.mp4"
+    meta_trunc = cli._write_video_stream_atomic(
+        lambda: (big_frames[i] for i in range(6)),
+        num_frames=6, width=640, height=480, out_path=out_trunc, fps=24.0,
+    )
+    assert meta_trunc["encoder"] == "opencv_mp4v"
+    assert _count_frames(out_trunc) == 6
