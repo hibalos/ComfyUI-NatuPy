@@ -267,7 +267,7 @@ def test_example_workflows_positional_widgets_strict_and_confirm_false():
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     wf_files = sorted((repo_root / "examples").glob("*.json"))
     assert len(wf_files) == 3
-    built_in = {"PreviewImage", "CLIPTextEncode"}
+    built_in = {"PreviewImage", "CLIPTextEncode", "Reroute", "Note"}
 
     for wf in wf_files:
         data = json.loads(wf.read_text(encoding="utf-8"))

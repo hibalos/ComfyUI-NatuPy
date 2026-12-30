@@ -1,31 +1,215 @@
 {
-  "last_node_id": 4,
-  "last_link_id": 2,
+  "id": "bfcf3551-12a6-446d-b8b8-b985fbeddcc2",
+  "revision": 0,
+  "last_node_id": 7,
+  "last_link_id": 3,
   "nodes": [
     {
       "id": 1,
       "type": "NatuPyPromptGateAndInject",
-      "pos": [80, 120],
-      "size": [420, 380],
+      "pos": [
+        30,
+        55
+      ],
+      "size": [
+        435,
+        512
+      ],
       "flags": {},
       "order": 0,
       "mode": 0,
-      "outputs": [
-        {"name": "prompt", "type": "STRING", "links": [], "slot_index": 0},
-        {"name": "applied", "type": "BOOLEAN", "links": [], "slot_index": 1},
-        {"name": "gate_reason", "type": "STRING", "links": [], "slot_index": 2},
-        {"name": "physics_clause", "type": "STRING", "links": [], "slot_index": 3},
-        {"name": "metrics_json", "type": "STRING", "links": [], "slot_index": 4}
+      "properties": {
+        "Node name for S&R": "NatuPyPromptGateAndInject"
+      },
+      "inputs": [
+        {
+          "localized_name": "prompt",
+          "name": "prompt",
+          "type": "STRING",
+          "widget": {
+            "name": "prompt"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "volume_ml",
+          "name": "volume_ml",
+          "type": "FLOAT",
+          "widget": {
+            "name": "volume_ml"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "condition",
+          "name": "condition",
+          "type": "COMBO",
+          "widget": {
+            "name": "condition"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "activity",
+          "name": "activity",
+          "type": "COMBO",
+          "widget": {
+            "name": "activity"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "confirm_adult_character",
+          "name": "confirm_adult_character",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "confirm_adult_character"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "softness",
+          "name": "softness",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "softness"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "damping",
+          "name": "damping",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "damping"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "volume_mode",
+          "name": "volume_mode",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "volume_mode"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "fallback_condition",
+          "name": "fallback_condition",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "fallback_condition"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "fallback_activity",
+          "name": "fallback_activity",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "fallback_activity"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "preserve_garment_text",
+          "name": "preserve_garment_text",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "preserve_garment_text"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "gate_mode",
+          "name": "gate_mode",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "gate_mode"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "llm_base_url",
+          "name": "llm_base_url",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "llm_base_url"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "llm_model",
+          "name": "llm_model",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "llm_model"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "allow_male_subjects",
+          "name": "allow_male_subjects",
+          "shape": 7,
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "allow_male_subjects"
+          },
+          "link": null
+        }
       ],
-      "properties": {"Node name for S&R": "NatuPyPromptGateAndInject"},
+      "outputs": [
+        {
+          "localized_name": "prompt",
+          "name": "prompt",
+          "type": "STRING",
+          "links": [
+            3
+          ]
+        },
+        {
+          "localized_name": "applied",
+          "name": "applied",
+          "type": "BOOLEAN",
+          "links": null
+        },
+        {
+          "localized_name": "gate_reason",
+          "name": "gate_reason",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "localized_name": "physics_clause",
+          "name": "physics_clause",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "localized_name": "metrics_json",
+          "name": "metrics_json",
+          "type": "STRING",
+          "links": null
+        }
+      ],
       "widgets_values": [
-        "One continuous side-profile medium close-up shot of a young adult woman in her twenties wearing a fitted navy athletic jersey, happily jumping rope in a sunlit gym, locked-off tripod camera.",
-        400.0,
+        "Adult woman in her twenties jumping rope in a sunlit park.",
+        400,
         "auto",
         "auto",
         false,
-        1.0,
-        1.0,
+        1,
+        1,
         "interpolate",
         "bra",
         "walk",
@@ -34,83 +218,462 @@
         "",
         "",
         false
-      ]
+      ],
+      "widgets_values_named": {
+        "prompt": "Adult woman in her twenties jumping rope in a sunlit park.",
+        "volume_ml": 400,
+        "condition": "auto",
+        "activity": "auto",
+        "confirm_adult_character": false,
+        "softness": 1,
+        "damping": 1,
+        "volume_mode": "interpolate",
+        "fallback_condition": "bra",
+        "fallback_activity": "walk",
+        "preserve_garment_text": true,
+        "gate_mode": "rule",
+        "llm_base_url": "",
+        "llm_model": "",
+        "allow_male_subjects": false
+      },
+      "color": "#524069",
+      "bgcolor": "#352e43"
     },
     {
       "id": 2,
       "type": "NatuPySimulate",
-      "pos": [80, 560],
-      "size": [360, 340],
+      "pos": [
+        30,
+        650
+      ],
+      "size": [
+        435,
+        392
+      ],
       "flags": {},
       "order": 1,
       "mode": 0,
-      "outputs": [
-        {"name": "motion", "type": "NATUPY_MOTION", "links": [1], "slot_index": 0},
-        {"name": "metrics_json", "type": "STRING", "links": [], "slot_index": 1},
-        {"name": "summary", "type": "STRING", "links": [], "slot_index": 2}
+      "properties": {
+        "Node name for S&R": "NatuPySimulate"
+      },
+      "inputs": [
+        {
+          "localized_name": "volume_ml",
+          "name": "volume_ml",
+          "type": "FLOAT",
+          "widget": {
+            "name": "volume_ml"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "condition",
+          "name": "condition",
+          "type": "COMBO",
+          "widget": {
+            "name": "condition"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "activity",
+          "name": "activity",
+          "type": "COMBO",
+          "widget": {
+            "name": "activity"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "frames",
+          "name": "frames",
+          "type": "INT",
+          "widget": {
+            "name": "frames"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "fps",
+          "name": "fps",
+          "type": "FLOAT",
+          "widget": {
+            "name": "fps"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "confirm_adult_character",
+          "name": "confirm_adult_character",
+          "type": "BOOLEAN",
+          "widget": {
+            "name": "confirm_adult_character"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "softness",
+          "name": "softness",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "softness"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "damping",
+          "name": "damping",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "damping"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "side",
+          "name": "side",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "side"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "volume_mode",
+          "name": "volume_mode",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "volume_mode"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "sim_fps",
+          "name": "sim_fps",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "sim_fps"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "frequency_hz",
+          "name": "frequency_hz",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "frequency_hz"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "amplitude_scale",
+          "name": "amplitude_scale",
+          "shape": 7,
+          "type": "FLOAT",
+          "widget": {
+            "name": "amplitude_scale"
+          },
+          "link": null
+        }
       ],
-      "properties": {"Node name for S&R": "NatuPySimulate"},
+      "outputs": [
+        {
+          "localized_name": "motion",
+          "name": "motion",
+          "type": "NATUPY_MOTION",
+          "links": [
+            1
+          ]
+        },
+        {
+          "localized_name": "metrics_json",
+          "name": "metrics_json",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "localized_name": "summary",
+          "name": "summary",
+          "type": "STRING",
+          "links": null
+        }
+      ],
       "widgets_values": [
-        400.0,
+        400,
         "bra",
         "jump_rope",
         124,
-        24.0,
+        24,
         false,
-        1.0,
-        1.0,
+        1,
+        1,
         "L",
         "interpolate",
         120,
-        0.0,
-        1.0
-      ]
+        0,
+        1
+      ],
+      "widgets_values_named": {
+        "volume_ml": 400,
+        "condition": "bra",
+        "activity": "jump_rope",
+        "frames": 124,
+        "fps": 24,
+        "confirm_adult_character": false,
+        "softness": 1,
+        "damping": 1,
+        "side": "L",
+        "volume_mode": "interpolate",
+        "sim_fps": 120,
+        "frequency_hz": 0,
+        "amplitude_scale": 1
+      },
+      "color": "#304b68",
+      "bgcolor": "#273647"
     },
     {
       "id": 3,
       "type": "NatuPyMotionPreview",
-      "pos": [500, 560],
-      "size": [300, 140],
+      "pos": [
+        650,
+        650
+      ],
+      "size": [
+        380,
+        135
+      ],
       "flags": {},
-      "order": 2,
+      "order": 5,
       "mode": 0,
+      "properties": {
+        "Node name for S&R": "NatuPyMotionPreview"
+      },
       "inputs": [
-        {"name": "motion", "type": "NATUPY_MOTION", "link": 1}
+        {
+          "localized_name": "motion",
+          "name": "motion",
+          "type": "NATUPY_MOTION",
+          "link": 1
+        },
+        {
+          "localized_name": "width",
+          "name": "width",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": null
+        },
+        {
+          "localized_name": "height",
+          "name": "height",
+          "shape": 7,
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": null
+        }
       ],
       "outputs": [
-        {"name": "image", "type": "IMAGE", "links": [2], "slot_index": 0},
-        {"name": "summary", "type": "STRING", "links": [], "slot_index": 1},
-        {"name": "metrics_json", "type": "STRING", "links": [], "slot_index": 2}
+        {
+          "localized_name": "image",
+          "name": "image",
+          "type": "IMAGE",
+          "links": [
+            2
+          ]
+        },
+        {
+          "localized_name": "summary",
+          "name": "summary",
+          "type": "STRING",
+          "links": null
+        },
+        {
+          "localized_name": "metrics_json",
+          "name": "metrics_json",
+          "type": "STRING",
+          "links": null
+        }
       ],
-      "properties": {"Node name for S&R": "NatuPyMotionPreview"},
-      "widgets_values": [960, 540]
+      "widgets_values": [
+        960,
+        540
+      ],
+      "widgets_values_named": {
+        "width": 960,
+        "height": 540
+      },
+      "color": "#225450",
+      "bgcolor": "#203a39"
     },
     {
       "id": 4,
       "type": "PreviewImage",
-      "pos": [860, 560],
-      "size": [480, 340],
+      "pos": [
+        1160,
+        650
+      ],
+      "size": [
+        620,
+        395
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "properties": {
+        "Node name for S&R": "PreviewImage"
+      },
+      "inputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "link": 2
+        }
+      ],
+      "outputs": [
+        {
+          "localized_name": "images",
+          "name": "images",
+          "type": "IMAGE",
+          "links": null
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "type": "Reroute",
+      "pos": [
+        695,
+        55
+      ],
+      "size": [
+        90.4,
+        26
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "properties": {
+        "showOutputText": true,
+        "horizontal": false
+      },
+      "inputs": [
+        {
+          "name": "",
+          "type": "*",
+          "link": 3
+        }
+      ],
+      "outputs": [
+        {
+          "name": "STRING",
+          "type": "STRING",
+          "links": null
+        }
+      ],
+      "title": "Enhanced Prompt -> T2V / V2V Encoder"
+    },
+    {
+      "id": 7,
+      "type": "Note",
+      "pos": [
+        1160,
+        188
+      ],
+      "size": [
+        493,
+        169
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "properties": {},
+      "inputs": [],
+      "outputs": [],
+      "title": "Dual-side waveform preview",
+      "widgets_values": [
+        "The simulator computes both sides. The side setting selects which traces to plot.\n\nFor this adult example, enable confirm_adult_character on the simulator and run the workflow."
+      ],
+      "widgets_values_named": {
+        "text": "The simulator computes both sides. The side setting selects which traces to plot.\n\nFor this adult example, enable confirm_adult_character on the simulator and run the workflow."
+      },
+      "color": "#644e31",
+      "bgcolor": "#403829"
+    },
+    {
+      "id": 6,
+      "type": "Note",
+      "pos": [
+        650,
+        188
+      ],
+      "size": [
+        440,
+        169
+      ],
       "flags": {},
       "order": 3,
       "mode": 0,
-      "inputs": [
-        {"name": "images", "type": "IMAGE", "link": 2}
+      "properties": {},
+      "inputs": [],
+      "outputs": [],
+      "title": "Enhanced Prompt -> T2V / V2V Encoder",
+      "widgets_values": [
+        "Connect STRING to the encoder prompt input.\n\nThe gate reads English or Japanese (EN/JA). Set confirm_adult_character to true only after verifying that the character is an adult."
       ],
-      "properties": {"Node name for S&R": "PreviewImage"}
+      "widgets_values_named": {
+        "text": "Connect STRING to the encoder prompt input.\n\nThe gate reads English or Japanese (EN/JA). Set confirm_adult_character to true only after verifying that the character is an adult."
+      },
+      "color": "#644e31",
+      "bgcolor": "#403829"
     }
   ],
   "links": [
-    [1, 2, 0, 3, 0, "NATUPY_MOTION"],
-    [2, 3, 0, 4, 0, "IMAGE"]
+    [
+      1,
+      2,
+      0,
+      3,
+      0,
+      "NATUPY_MOTION"
+    ],
+    [
+      2,
+      3,
+      0,
+      4,
+      0,
+      "IMAGE"
+    ],
+    [
+      3,
+      1,
+      0,
+      5,
+      0,
+      "STRING"
+    ]
   ],
-  "groups": [
-    {
-      "title": "ComfyUI-NatuPy v0.2: Auto-Gated Prompt Physics + Dual-Side Motion Preview (Enable confirm_adult_character after verifying adult character subject)",
-      "bounding": [40, 60, 1340, 880],
-      "color": "#2a486b"
-    }
-  ],
+  "groups": [],
   "config": {},
-  "extra": {},
+  "extra": {
+    "ds": {
+      "scale": 0.9725490196078431,
+      "offset": [
+        82.09677419354841,
+        20.241935483870975
+      ]
+    }
+  },
   "version": 0.4
 }
