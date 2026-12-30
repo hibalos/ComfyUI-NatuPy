@@ -2378,15 +2378,17 @@ def _analyze_single_shot(
             if face_in_face and h_ppm <= 1.40 * a_ppm:
                 return True
 
-            # 2) Outside the anime face square, NEVER subsume any persistent Haar track (len >= 3)!
-            if len(h_tr) >= 3:
+            # 2) Outside the anime face square, NEVER subsume any persistent Haar track (len >= 3)
+            #    or any detection on short/still clips (n < 16, where 1-2 hits is full-clip persistence)!
+            if n < 16 or len(h_tr) >= 3:
                 return False
 
-            # 3) Short (<=2 hit) Haar track strictly inside the anime character's tight torso column is subsumed
-            #    ONLY when secondary face cascades (padded alt2/eye/profile) do NOT confirm a genuine face.
+            # 3) Short (<=2 hit) sporadic Haar FP strictly BELOW the anime face inside the character's
+            #    lower-torso column (e.g. bare midriff / shirt fold) is subsumed ONLY when secondary
+            #    face cascades (padded alt2/eye/profile) do NOT confirm a genuine face.
             in_tight_torso_col = (
-                abs(h_fcx - a_fcx) <= 0.85 * a_fw
-                and afy0 <= h_fcy <= afy1 + 1.8 * a_fh
+                abs(h_fcx - a_fcx) <= 0.75 * a_fw
+                and afy1 <= h_fcy <= afy1 + 1.8 * a_fh
             )
             if in_tight_torso_col and not _haar_track_has_secondary_face(h_tr):
                 return True
@@ -2395,13 +2397,17 @@ def _analyze_single_shot(
         def _is_anime_distinct_from_haar(a_tr: list[_PersonObs], h_tr: list[_PersonObs]) -> bool:
             afx0, afy0, afx1, afy1, a_fcx, a_fcy, a_fw, a_fh = _anime_face_square(a_tr)
             hfx0, hfy0, hfx1, hfy1, h_fcx, h_fcy, h_fw, h_fh = _haar_face_square(h_tr)
+            # Non-overlapping face squares are always spatially distinct regardless of scale ratio.
+            if min(afx1, hfx1) <= max(afx0, hfx0) or min(afy1, hfy1) <= max(afy0, hfy0):
+                return True
             center_in_haar = hfx0 <= a_fcx <= hfx1 and hfy0 <= a_fcy <= hfy1
+            center_in_anime = afx0 <= h_fcx <= afx1 and afy0 <= h_fcy <= afy1
             face_iou = _box_iou((afx0, afy0, afx1, afy1), (hfx0, hfy0, hfx1, hfy1))
             far_apart = (
                 abs(a_fcx - h_fcx) > 0.75 * max(a_fw, h_fw)
                 or abs(a_fcy - h_fcy) > 0.80 * max(a_fh, h_fh)
             )
-            return (not center_in_haar) and (face_iou < 0.15) and far_apart
+            return (not center_in_haar) and (not center_in_anime) and (face_iou < 0.15) and far_apart
 
         # Tier 2: OpenCV Haar cascades (ALL cascades run; filtered for skin sanity, persistence, and 180-deg turn continuity)
         haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint=view_angle)

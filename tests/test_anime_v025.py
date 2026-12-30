@@ -1129,3 +1129,71 @@ def test_r1_p2_honest_outside_mask_and_physics_canonical_guard(tmp_path: Path, m
         physics._fast_step_natupy_model(
             m_chk, 1.0 / 120.0, np.zeros((10, 9)), np.zeros((5,)), [0, 5], tuple(natupy.POINTS)
         )
+
+
+def test_r2_non_overlapping_adjacent_faces_and_jacobian_cancellation_guard(monkeypatch):
+    """Devin R2 P0 & P1: non-overlapping unequal-scale faces never collapse; fast Jacobian check catches cancellation."""
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", lambda *a, **k: ([], 1))
+
+    # 1) R2 P0: Adjacent non-overlapping faces (353 px anime face at x=[136..489] vs 75 px Haar face at x=[536..611],
+    #    47 px horizontal gap, center dist 261 < 0.75 * 353 = 264.75) MUST fail closed for BOTH n=1 and n=16!
+    for n_f in (1, 16):
+        clip = np.repeat(_make_textured_park_bg(1280, 720, seed=91)[None, ...], n_f, axis=0)
+        sids = [int(i) for i in np.unique(np.linspace(0, n_f - 1, min(n_f, 8), dtype=int))]
+
+        def _adj_haar(*a, _n=n_f, _sids=sids, **k):
+            obs: list[list[tracker._PersonObs]] = [[] for _ in range(_n)]
+            fx, fy, fw, fh = 536.0, 434.0, 75.0, 75.0
+            for i in _sids:
+                obs[i].append(
+                    _make_obs(
+                        i,
+                        (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
+                        (fx + 0.5 * fw, fy + 2.42 * fh),
+                        fh / 185.0,
+                        "opencv_haar",
+                    )
+                )
+            return obs, max(1, _sids[1] - _sids[0]) if len(_sids) >= 2 else 1
+
+        def _adj_anime(*a, _n=n_f, _sids=sids, **k):
+            obs: list[list[tracker._PersonObs]] = [[] for _ in range(_n)]
+            fx, fy, fw, fh = 136.0, 295.0, 353.0, 353.0
+            for i in _sids:
+                obs[i].append(
+                    _make_obs(
+                        i,
+                        (fx - 0.55 * fw, fy - 0.10 * fh, fx + 1.55 * fw, fy + 2.30 * fh),
+                        (fx + 0.5 * fw, fy + 1.44 * fh),
+                        fh / 270.0,
+                        "opencv_anime_lbp",
+                    )
+                )
+            return obs, max(1, _sids[1] - _sids[0]) if len(_sids) >= 2 else 1
+
+        monkeypatch.setattr(tracker, "_detect_haar_shot", _adj_haar)
+        monkeypatch.setattr(tracker, "_detect_anime_face_shot", _adj_anime)
+        res = tracker.analyze_video_track(clip, fps=24.0, compact_output=True)
+        assert res.has_eligible_subject is False, f"n={n_f}: adjacent non-overlapping faces must fail closed!"
+        assert res.shots[0].person_count == 2
+        assert "SKIPPED_MULTI_PERSON_NO_TARGET" in res.shots[0].reason
+
+    # 2) R2 P1a: Catastrophic float32 cancellation with |disp| <= 2048 (float32 det=+0.25, true float64 det=-0.0868)
+    dx_cat = np.array([[303.1522, -1556.8373], [1855.0322, -500.0]], dtype=np.float32).repeat(8, 0).repeat(8, 1)
+    dy_cat = np.array([[-184.31023, 1929.9857], [-1946.4226, -500.0]], dtype=np.float32).repeat(8, 0).repeat(8, 1)
+    assert warp.compute_pixel_det_j_min(dx_cat, dy_cat) >= 0.24
+    assert warp.compute_pixel_det_j_min(dx_cat.astype(np.float64), dy_cat.astype(np.float64)) < 0.0
+    u_c, v_c, cl_c, rep_c = warp._clamp_pixel_det_j_roi(dx_cat, dy_cat, floor=0.20, target=0.205)
+    assert cl_c is True and math.isfinite(rep_c) and rep_c >= 0.20
+    assert warp.compute_pixel_det_j_min(u_c, v_c) >= 0.20
+    assert warp.compute_pixel_det_j_min(u_c.astype(np.float64), v_c.astype(np.float64)) >= 0.20
+
+    # 3) R2 P1b: Subpixel boundary field where float32 rounds to >= 0.20 while exact float64 det is 0.1999999927
+    yy, xx = np.mgrid[:8, :8].astype(np.float32)
+    dx_sub = np.float32(0.14) * xx
+    dy_sub = np.float32(0.76744187) * yy
+    assert warp.compute_pixel_det_j_min(dx_sub.astype(np.float64), dy_sub.astype(np.float64)) < 0.20
+    u_s, v_s, cl_s, rep_s = warp._clamp_pixel_det_j_roi(dx_sub, dy_sub, floor=0.20, target=0.205)
+    assert cl_s is True and math.isfinite(rep_s) and rep_s >= 0.20
+    assert warp.compute_pixel_det_j_min(u_s, v_s) >= 0.20
+    assert warp.compute_pixel_det_j_min(u_s.astype(np.float64), v_s.astype(np.float64)) >= 0.20

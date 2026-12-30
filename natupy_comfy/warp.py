@@ -913,8 +913,14 @@ def _clamp_pixel_det_j_roi(
 
     min_j = _finite_min(m_tl, m_tr, m_bl, m_br, m_cen)
     if math.isfinite(min_j) and min_j >= floor:
-        # Guard against float32 cancellation on extreme magnitudes (> 2048 px)
-        if max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy)))) <= 2048.0:
+        # Mathematically conservative IEEE-754 float32 rounding + cancellation error bound for
+        # det(I - J) = (1 - ux)(1 - vy) - uy*vx on float32 displacements bounded by max_abs_disp:
+        # worst-case total rounding error is < 40 * 2^-24 * (1 + M)^2; use 128 * 2^-24 * (1 + M)^2
+        # (>3x safety margin) so normal physical warps stay on the fast path while any catastrophic
+        # cancellation or subpixel floor-boundary field unconditionally verifies in float64.
+        max_abs_disp = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
+        err_bound = (128.0 * (2.0**-24)) * ((1.0 + max_abs_disp) ** 2) if max_abs_disp < 1e6 else float("inf")
+        if math.isfinite(err_bound) and (min_j - err_bound) >= floor:
             return (dx_roi, dy_roi, False, min_j)
         min_j_64 = compute_pixel_det_j_min(dx.astype(np.float64), dy.astype(np.float64))
         if math.isfinite(min_j_64) and min_j_64 >= floor:
