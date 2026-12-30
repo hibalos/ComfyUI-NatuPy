@@ -749,14 +749,14 @@ def _draw_ruler_grid(panel: np.ndarray, step_px: int = 36, y_top: int = 44) -> N
 def _compute_outside_mask_max_diff(
     orig_rgb: np.ndarray,
     dst_rgb: np.ndarray,
-    bust_mask: np.ndarray,
-) -> float:
-    """Compute max absolute RGB difference [0, 1] outside bust_mask frame-by-frame with near-zero RAM."""
-    if orig_rgb is dst_rgb:
-        return 0.0
+    bust_mask: np.ndarray | None,
+) -> float | None:
+    """Compute max absolute RGB difference [0, 1] outside bust_mask frame-by-frame, or None if unmeasurable."""
+    if orig_rgb is dst_rgb or bust_mask is None:
+        return None
     b, h, w = dst_rgb.shape[:3]
     if orig_rgb.shape[:3] != (b, h, w) or bust_mask.shape[:3] != (b, h, w):
-        return 0.0
+        return None
     src_u8 = orig_rgb.dtype == np.uint8
     dst_u8 = dst_rgb.dtype == np.uint8
     mask_u8 = bust_mask.dtype == np.uint8
@@ -857,7 +857,7 @@ def _prepare_guide_context(
     out_mask_max = (
         _compute_outside_mask_max_diff(src, dst, warp_res.bust_mask)
         if (warp_res.applied and not is_still_mode and src.shape[0] == b)
-        else 0.0
+        else (0.0 if not warp_res.applied else None)
     )
     max_abs = max(10.0, float(np.max(np.abs(dy_series))) * 1.2)
     return {
@@ -902,7 +902,8 @@ def _iter_guided_verification_frames_u8(
     dy_series = ctx["dy_series"]
     det_j = float(ctx["det_j"])
     eff_cond = str(ctx["eff_cond"])
-    out_mask_max = float(ctx["out_mask_max"])
+    out_mask_raw = ctx.get("out_mask_max")
+    out_mask_str = f"{float(out_mask_raw):.4f}" if out_mask_raw is not None else "N/A"
     max_abs = float(ctx["max_abs"])
     volume_ml = float(ctx["volume_ml"])
     fps = float(ctx["fps"])
@@ -1003,7 +1004,7 @@ def _iter_guided_verification_frames_u8(
         cv2.putText(p_dst_view, hdr, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 90, 210), 1, cv2.LINE_AA)
         cv2.putText(
             p_dst_view,
-            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_max:.4f}",
+            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_str}",
             (10, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.38,
@@ -1601,6 +1602,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         reason_str = gate_block_reason if (not enable_gate and gate_block_reason) else warp_res.reason
         audio_src = None if (is_still or args.no_audio or fps_changed) else in_path
         outputs_written = {}
+        guide_out_mask_checked = False
         guide_out_mask_max: float | None = None
 
         if args.output:
@@ -1669,7 +1671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 condition=eff_condition,
                 fps=fps,
             )
-            guide_out_mask_max = float(g_ctx["out_mask_max"])
+            guide_out_mask_checked = True
+            guide_out_mask_max = g_ctx["out_mask_max"]
             outputs_written["guide"] = _write_video_stream_atomic(
                 lambda: _iter_guided_verification_frames_u8(frames_u8, warp_res, g_ctx),
                 num_frames=int(g_ctx["b"]),
@@ -1683,12 +1686,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 audio_fps=src_fps,
             )
 
-        if guide_out_mask_max is not None:
+        if guide_out_mask_checked:
             out_mask_max = guide_out_mask_max
-        elif warp_res.applied and not is_still and warp_res.bust_mask.size > 0 and warp_res.images_rgb is not frames_u8:
+        elif not warp_res.applied:
+            out_mask_max = 0.0
+        elif not is_still and warp_res.bust_mask.size > 0 and warp_res.images_rgb is not frames_u8:
             out_mask_max = _compute_outside_mask_max_diff(frames_u8, warp_res.images_rgb, warp_res.bust_mask)
         else:
-            out_mask_max = 0.0
+            out_mask_max = None
 
         summary = {
             "mode": "still_image_canvas" if is_still else "video_self_refine",
@@ -1696,7 +1701,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "applied": bool(warp_res.applied),
             "reason": reason_str,
             "needs_stage2": bool(warp_res.needs_stage2),
-            "outside_mask_max_diff": round(out_mask_max, 6),
+            "outside_mask_checked": out_mask_max is not None,
+            "outside_mask_max_diff": round(out_mask_max, 6) if out_mask_max is not None else None,
             "telemetry": warp_res.telemetry,
             "outputs": outputs_written,
         }
@@ -1714,10 +1720,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
         elif warp_res.applied:
+            out_m_str = f"{out_mask_max:.4f}" if out_mask_max is not None else "unmeasured"
             print(
                 f"[natupy-warp] detJ>={warp_res.telemetry.get('min_det_j', 1.0):.2f} | "
                 f"eff_disp={warp_res.telemetry.get('effective_disp_px', 0.0):.1f}px | "
-                f"outside_mask={out_mask_max:.4f}",
+                f"outside_mask={out_m_str}",
                 file=sys.stderr,
             )
         for k_out, info in outputs_written.items():

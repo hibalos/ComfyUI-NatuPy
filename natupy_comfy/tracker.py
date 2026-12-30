@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import pathlib
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -13,7 +14,7 @@ import numpy as np
 from scipy.signal import butter, medfilt, sosfiltfilt
 
 _ORIG_CASCADE_CLASSIFIER = getattr(cv2, "CascadeClassifier", None)
-_CASCADE_CACHE: dict[tuple[str, int, int], Any] = {}
+_CASCADE_CACHE_LOCAL = threading.local()
 _ELLIPSE_3X3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _ELLIPSE_7X7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
@@ -22,7 +23,7 @@ _ELLIPSE_11X11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
 
 
 def _load_cascade_cached(xml_path: pathlib.Path) -> Any:
-    """Load an OpenCV CascadeClassifier with safe mtime caching (respects monkeypatches in tests)."""
+    """Load an OpenCV CascadeClassifier with thread-local mtime caching (thread-safe & respects monkeypatches)."""
     cls = getattr(cv2, "CascadeClassifier", None)
     if cls is None:
         return None
@@ -31,13 +32,17 @@ def _load_cascade_cached(xml_path: pathlib.Path) -> Any:
         try:
             st = xml_path.stat()
             key = (p_str, st.st_mtime_ns, st.st_size)
-            cached = _CASCADE_CACHE.get(key)
+            cache: dict[tuple[str, int, int], Any] | None = getattr(_CASCADE_CACHE_LOCAL, "cache", None)
+            if cache is None:
+                cache = {}
+                _CASCADE_CACHE_LOCAL.cache = cache
+            cached = cache.get(key)
             if cached is not None:
                 return cached
             inst = cls(p_str)
-            if len(_CASCADE_CACHE) >= 16:
-                _CASCADE_CACHE.clear()
-            _CASCADE_CACHE[key] = inst
+            if len(cache) >= 16:
+                cache.clear()
+            cache[key] = inst
             return inst
         except OSError:
             pass
@@ -638,7 +643,7 @@ def _detect_haar_shot(
         # Also suppress small contained boxes (IoMin >= 0.50) and secondary-cascade-rejected ear/hair ghosts
         # sitting directly beside a much larger primary face (real background adults pass alt2/eye verification).
         kept: list[tuple[str, float, float, float, float]] = []
-        filtered_boxes.sort(key=lambda r: (1 if r[0] == "front" else 0, r[3] * r[4]), reverse=True)
+        filtered_boxes.sort(key=lambda r: (1 if r[0] == "front" else 0, r[3] * r[4], -r[1], -r[2]), reverse=True)
         for cand in filtered_boxes:
             c_lbl, cx0, cy0, cw0, ch0 = cand
             cb = (cx0, cy0, cx0 + cw0, cy0 + ch0)
@@ -774,7 +779,7 @@ def _detect_anime_face_shot(
             continue
 
         kept: list[tuple[float, float, float, float]] = []
-        raw_boxes.sort(key=lambda r: r[2] * r[3], reverse=True)
+        raw_boxes.sort(key=lambda r: (r[2] * r[3], -r[0], -r[1]), reverse=True)
         for cx0, cy0, cw0, ch0 in raw_boxes:
             cb = (cx0, cy0, cx0 + cw0, cy0 + ch0)
             ccx, ccy = cx0 + 0.5 * cw0, cy0 + 0.5 * ch0
@@ -1080,26 +1085,43 @@ def _detect_skin_heuristic_shot(
         if not (area >= 1000 and hw >= 22 and hh >= 24):
             continue
         if frac > 0.14 or (hw > 0.55 * w and frac > 0.08):
-            # Split warm brown hair/ponytail merged into a brighter anime/stylized face core
+            # Split warm brown hair/ponytail merged into a brighter anime/stylized face core ONLY when
+            # the blob shows clear luminance bimodality AND the bright core has real internal facial structure.
             comp_mask = cc_labels[hy : hy + hh, hx : hx + hw] == lbl
             blob_y = ycrcb[hy : hy + hh, hx : hx + hw, 0][comp_mask]
-            y_thr = max(120, int(np.percentile(blob_y, 55)))
-            sub_mask = ((ycrcb[hy : hy + hh, hx : hx + hw, 0] >= y_thr) & comp_mask).astype(np.uint8) * 255
-            sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, k_open)
-            sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_CLOSE, k_close)
-            s_num, s_cc, s_stats, s_centroids = cv2.connectedComponentsWithStats(sub_mask, connectivity=8)
-            for slbl in range(1, s_num):
-                s_area = int(s_stats[slbl, cv2.CC_STAT_AREA])
-                sx = int(s_stats[slbl, cv2.CC_STAT_LEFT])
-                sy = int(s_stats[slbl, cv2.CC_STAT_TOP])
-                sw = int(s_stats[slbl, cv2.CC_STAT_WIDTH])
-                sh = int(s_stats[slbl, cv2.CC_STAT_HEIGHT])
-                s_aspect = sh / max(sw, 1)
-                s_frac = s_area / float(h * w)
-                if s_area >= 1000 and sw >= 22 and sh >= 24 and 0.0021 <= s_frac <= 0.14 and 0.50 <= s_aspect <= 4.5:
+            is_bimodal = bool(blob_y.size > 0 and float(np.percentile(blob_y, 90) - np.percentile(blob_y, 20)) >= 35.0)
+            split_added = False
+            if is_bimodal:
+                y_thr = max(120, int(np.percentile(blob_y, 55)))
+                sub_mask = ((ycrcb[hy : hy + hh, hx : hx + hw, 0] >= y_thr) & comp_mask).astype(np.uint8) * 255
+                sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_OPEN, k_open)
+                sub_mask = cv2.morphologyEx(sub_mask, cv2.MORPH_CLOSE, k_close)
+                s_num, s_cc, s_stats, s_centroids = cv2.connectedComponentsWithStats(sub_mask, connectivity=8)
+                for slbl in range(1, s_num):
+                    s_area = int(s_stats[slbl, cv2.CC_STAT_AREA])
+                    sx = int(s_stats[slbl, cv2.CC_STAT_LEFT])
+                    sy = int(s_stats[slbl, cv2.CC_STAT_TOP])
+                    sw = int(s_stats[slbl, cv2.CC_STAT_WIDTH])
+                    sh = int(s_stats[slbl, cv2.CC_STAT_HEIGHT])
+                    s_aspect = sh / max(sw, 1)
+                    s_frac = s_area / float(h * w)
+                    if not (s_area >= 1000 and sw >= 22 and sh >= 24 and 0.0021 <= s_frac <= 0.14 and 0.50 <= s_aspect <= 4.5):
+                        continue
+                    # Require internal facial contrast & Sobel gradient structure (rejects uniform sofas/cushions/clouds)
+                    core_mask = s_cc[sy : sy + sh, sx : sx + sw] == slbl
+                    core_gray = cv2.cvtColor(frame[hy + sy : hy + sy + sh, hx + sx : hx + sx + sw], cv2.COLOR_RGB2GRAY)
+                    core_vals = core_gray[core_mask]
+                    if core_vals.size < 400 or float(np.std(core_vals)) < 14.0:
+                        continue
+                    cg_f = core_gray.astype(np.float32)
+                    gx_c = cv2.Sobel(cg_f, cv2.CV_32F, 1, 0, ksize=3)
+                    gy_c = cv2.Sobel(cg_f, cv2.CV_32F, 0, 1, ksize=3)
+                    gmag_c = np.hypot(gx_c, gy_c)[core_mask]
+                    if float(np.percentile(gmag_c, 90)) < 24.0 or float((gmag_c >= 20.0).mean()) < 0.05:
+                        continue
                     eval_comps.append(
                         (
-                            s_cc[sy : sy + sh, sx : sx + sw] == slbl,
+                            core_mask,
                             s_area,
                             hx + sx,
                             hy + sy,
@@ -1108,6 +1130,20 @@ def _detect_skin_heuristic_shot(
                             float(hx + s_centroids[slbl][0]),
                         )
                     )
+                    split_added = True
+            # Preserve v0.2.4 detection for non-bimodal / dark-skin blobs with 0.08 < frac <= 0.14
+            if (not split_added) and frac <= 0.14 and 0.50 <= aspect <= 4.5:
+                eval_comps.append(
+                    (
+                        comp_mask,
+                        area,
+                        hx,
+                        hy,
+                        hw,
+                        hh,
+                        float(centroids[lbl][0]),
+                    )
+                )
         elif 0.0021 <= frac <= 0.14 and 0.50 <= aspect <= 4.5:
             eval_comps.append(
                 (
@@ -2239,33 +2275,51 @@ def _analyze_single_shot(
                 return True
             alt2_p = hc_dir / "haarcascade_frontalface_alt2.xml"
             eye_p = hc_dir / "haarcascade_eye.xml"
+            profile_p = hc_dir / "haarcascade_profileface.xml"
             if not alt2_p.exists() or not eye_p.exists():
                 return True
-            alt2_c = cv2.CascadeClassifier(str(alt2_p))
-            eye_c = cv2.CascadeClassifier(str(eye_p))
-            if (hasattr(alt2_c, "empty") and alt2_c.empty()) or (hasattr(eye_c, "empty") and eye_c.empty()):
+            alt2_c = _load_cascade_cached(alt2_p)
+            eye_c = _load_cascade_cached(eye_p)
+            if (
+                alt2_c is None
+                or eye_c is None
+                or (hasattr(alt2_c, "empty") and alt2_c.empty())
+                or (hasattr(eye_c, "empty") and eye_c.empty())
+            ):
                 return True
+            profile_c = _load_cascade_cached(profile_p) if profile_p.exists() else None
+            profile_ok = profile_c is not None and not (hasattr(profile_c, "empty") and profile_c.empty())
+            is_consistent_profile = bool(
+                h_tr
+                and all(abs(float(o.yaw_rad)) >= 0.5 for o in h_tr)
+                and all(float(o.yaw_rad) * float(h_tr[0].yaw_rad) > 0.0 for o in h_tr)
+            )
+            profile_hits = 0
+            valid_obs_cnt = 0
             for o in h_tr:
                 if not (0 <= o.frame_idx < n):
                     continue
                 # Invert Haar bbox back to the raw face square:
-                # frontal: (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.2*fh) -> bw=2.6*fw, bh=3.4*fh
-                # profile: (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.85*fh) -> bh=4.05*fh (approx fw = bw/2.6)
+                # (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.2*fh) -> bw=2.6*fw, bh=3.4*fh
                 bx0, by0, bx1, by1 = o.bbox
                 fw_r = max(16.0, (bx1 - bx0) / 2.6)
-                fh_r = fw_r
-                fx0 = max(0, int(round(bx0 + 0.8 * fw_r)))
-                fy0 = max(0, int(round(by0 + 0.2 * fh_r)))
-                fx1 = min(w, int(round(fx0 + fw_r)))
-                fy1 = min(h, int(round(fy0 + fh_r)))
+                fh_r = max(16.0, (by1 - by0) / 3.4)
+                raw_x0 = bx0 + 0.8 * fw_r
+                raw_y0 = by0 + 0.2 * fh_r
+                pad = max(8, int(round(0.25 * max(fw_r, fh_r))))
+                fx0 = max(0, int(round(raw_x0)) - pad)
+                fy0 = max(0, int(round(raw_y0)) - pad)
+                fx1 = min(w, int(round(raw_x0 + fw_r)) + pad)
+                fy1 = min(h, int(round(raw_y0 + fh_r)) + pad)
                 if fx1 - fx0 < 16 or fy1 - fy0 < 16:
                     continue
+                valid_obs_cnt += 1
                 crop_g = cv2.cvtColor(shot_u8[o.frame_idx, fy0:fy1, fx0:fx1], cv2.COLOR_RGB2GRAY)
                 if len(alt2_c.detectMultiScale(crop_g, 1.10, 3)) > 0:
                     return True
                 eye_crop = crop_g
-                if min(fx1 - fx0, fy1 - fy0) < 90:
-                    sc = 96.0 / max(min(fx1 - fx0, fy1 - fy0), 1)
+                if min(fw_r, fh_r) < 90.0:
+                    sc = 96.0 / max(min(fw_r, fh_r), 1.0)
                     eye_crop = cv2.resize(
                         crop_g,
                         (max(16, int(round(crop_g.shape[1] * sc))), max(16, int(round(crop_g.shape[0] * sc)))),
@@ -2273,77 +2327,132 @@ def _analyze_single_shot(
                     )
                 if len(eye_c.detectMultiScale(eye_crop, 1.08, 3)) > 0:
                     return True
+                if is_consistent_profile:
+                    if not profile_ok:
+                        return True
+                    assert profile_c is not None
+                    if (
+                        len(profile_c.detectMultiScale(crop_g, 1.08, 5)) > 0
+                        or len(profile_c.detectMultiScale(cv2.flip(crop_g, 1), 1.08, 5)) > 0
+                    ):
+                        profile_hits += 1
+            if is_consistent_profile and valid_obs_cnt > 0 and profile_hits >= valid_obs_cnt:
+                return True
             return False
+
+        def _haar_face_square(tr: list[_PersonObs]) -> tuple[float, float, float, float, float, float, float, float]:
+            hx0 = float(np.median([o.bbox[0] for o in tr]))
+            hy0 = float(np.median([o.bbox[1] for o in tr]))
+            hx1 = float(np.median([o.bbox[2] for o in tr]))
+            hy1 = float(np.median([o.bbox[3] for o in tr]))
+            h_fw = max(1.0, (hx1 - hx0) / 2.6)
+            h_fh = max(1.0, (hy1 - hy0) / 3.4)
+            hfx0 = hx0 + 0.8 * h_fw
+            hfy0 = hy0 + 0.2 * h_fh
+            hfx1 = hfx0 + h_fw
+            hfy1 = hfy0 + h_fh
+            return (hfx0, hfy0, hfx1, hfy1, hfx0 + 0.5 * h_fw, hfy0 + 0.5 * h_fh, h_fw, h_fh)
+
+        def _anime_face_square(tr: list[_PersonObs]) -> tuple[float, float, float, float, float, float, float, float]:
+            ax0 = float(np.median([o.bbox[0] for o in tr]))
+            ay0 = float(np.median([o.bbox[1] for o in tr]))
+            ax1 = float(np.median([o.bbox[2] for o in tr]))
+            ay1 = float(np.median([o.bbox[3] for o in tr]))
+            a_fw = max(1.0, (ax1 - ax0) / 2.1)
+            a_fh = max(1.0, (ay1 - ay0) / 2.4)
+            afx0 = ax0 + 0.55 * a_fw
+            afy0 = ay0 + 0.10 * a_fh
+            afx1 = afx0 + a_fw
+            afy1 = afy0 + a_fh
+            return (afx0, afy0, afx1, afy1, afx0 + 0.5 * a_fw, afy0 + 0.5 * a_fh, a_fw, a_fh)
 
         def _is_haar_subsumed_by_anime(h_tr: list[_PersonObs], a_tr: list[_PersonObs]) -> bool:
-            hx0 = float(np.median([o.bbox[0] for o in h_tr]))
-            hy0 = float(np.median([o.bbox[1] for o in h_tr]))
-            hx1 = float(np.median([o.bbox[2] for o in h_tr]))
-            hy1 = float(np.median([o.bbox[3] for o in h_tr]))
-            h_bbox = (hx0, hy0, hx1, hy1)
-            h_fx = 0.5 * (hx0 + hx1)
-            h_fy = hy0 + 0.21 * (hy1 - hy0)
-            h_tx = float(np.median([o.torso_xy[0] for o in h_tr]))
-            h_ty = float(np.median([o.torso_xy[1] for o in h_tr]))
+            _, _, _, _, h_fcx, h_fcy, _, _ = _haar_face_square(h_tr)
             h_ppm = float(np.median([o.px_per_mm for o in h_tr]))
-
-            ax0 = float(np.median([o.bbox[0] for o in a_tr]))
-            ay0 = float(np.median([o.bbox[1] for o in a_tr]))
-            ax1 = float(np.median([o.bbox[2] for o in a_tr]))
-            ay1 = float(np.median([o.bbox[3] for o in a_tr]))
-            a_bbox = (ax0, ay0, ax1, ay1)
-            aw, ah = ax1 - ax0, ay1 - ay0
-            ex0, ex1 = ax0 - 0.10 * aw, ax1 + 0.10 * aw
-            ey0, ey1 = ay0 - 0.05 * ah, ay1 + 0.10 * ah
-            a_fw, a_fh = aw / 2.1, ah / 2.4
-            afx0, afy0 = ax0 + 0.55 * a_fw, ay0 + 0.10 * a_fh
-            afx1, afy1 = afx0 + a_fw, afy0 + a_fh
+            afx0, afy0, afx1, afy1, a_fcx, _, a_fw, a_fh = _anime_face_square(a_tr)
             a_ppm = float(np.median([o.px_per_mm for o in a_tr]))
 
-            face_in_exp = ex0 <= h_fx <= ex1 and ey0 <= h_fy <= ey1
-            torso_in_exp = ex0 <= h_tx <= ex1 and ey0 <= h_ty <= ey1
-            face_in_face = afx0 <= h_fx <= afx1 and afy0 <= h_fy <= afy1
-            if (face_in_exp or _box_iou(h_bbox, a_bbox) >= 0.15) and h_ppm <= 0.65 * a_ppm:
-                return True
-            if len(h_tr) <= 2 and (face_in_exp or torso_in_exp):
-                return True
+            # 1) Unconditional subsumption ONLY when Haar face center lies strictly inside the anime face square
+            #    at compatible/smaller scale (same anime head duplicate or ear/eye/cheek FP inside the face).
+            face_in_face = afx0 <= h_fcx <= afx1 and afy0 <= h_fcy <= afy1
             if face_in_face and h_ppm <= 1.40 * a_ppm:
                 return True
-            if (
-                len(h_tr) <= 2
-                and h_ppm <= 0.65 * a_ppm
-                and ax0 <= h_fx <= ax1
-                and ey1 < h_fy <= ay1 + 0.35 * ah
-                and not _haar_track_has_secondary_face(h_tr)
-            ):
+
+            # 2) Outside the anime face square, NEVER subsume any persistent Haar track (len >= 3)!
+            if len(h_tr) >= 3:
+                return False
+
+            # 3) Short (<=2 hit) Haar track strictly inside the anime character's tight torso column is subsumed
+            #    ONLY when secondary face cascades (padded alt2/eye/profile) do NOT confirm a genuine face.
+            in_tight_torso_col = (
+                abs(h_fcx - a_fcx) <= 0.85 * a_fw
+                and afy0 <= h_fcy <= afy1 + 1.8 * a_fh
+            )
+            if in_tight_torso_col and not _haar_track_has_secondary_face(h_tr):
                 return True
             return False
+
+        def _is_anime_distinct_from_haar(a_tr: list[_PersonObs], h_tr: list[_PersonObs]) -> bool:
+            afx0, afy0, afx1, afy1, a_fcx, a_fcy, a_fw, a_fh = _anime_face_square(a_tr)
+            hfx0, hfy0, hfx1, hfy1, h_fcx, h_fcy, h_fw, h_fh = _haar_face_square(h_tr)
+            center_in_haar = hfx0 <= a_fcx <= hfx1 and hfy0 <= a_fcy <= hfy1
+            face_iou = _box_iou((afx0, afy0, afx1, afy1), (hfx0, hfy0, hfx1, hfy1))
+            far_apart = (
+                abs(a_fcx - h_fcx) > 0.75 * max(a_fw, h_fw)
+                or abs(a_fcy - h_fcy) > 0.80 * max(a_fh, h_fh)
+            )
+            return (not center_in_haar) and (face_iou < 0.15) and far_apart
 
         # Tier 2: OpenCV Haar cascades (ALL cascades run; filtered for skin sanity, persistence, and 180-deg turn continuity)
         haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint=view_angle)
         tracks = _link_and_relink_face_tracks(haar_obs, haar_stride)
         det_method = "opencv_haar"
 
-        # Tier 2.2: Bundled MIT lbpcascade_animeface.xml when Haar misses, is weak/sporadic,
-        # or reports multiple tracks (guards against Haar hallucinating extra FPs on anime characters).
+        # Tier 2.2: Always cross-check bundled MIT lbpcascade_animeface.xml so:
+        #   (a) anime subjects missed/weakly detected/multi-FP'd by Haar promote anime LBP to primary, AND
+        #   (b) strong Haar or short-clip (n < 16) detections NEVER hide an additional spatially distinct anime person!
         n_samp_face = len(np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int)))
-        min_strong_len = max(3, math.ceil(0.5 * n_samp_face))
+        min_strong_len = max(3, math.ceil(0.5 * n_samp_face)) if n >= 16 else max(1, math.ceil(0.5 * n_samp_face))
         max_haar_len = max((len(tr) for tr in tracks), default=0)
-        if not tracks or (n >= 16 and (max_haar_len < min_strong_len or len(tracks) >= 2)):
-            anime_obs, anime_stride = _detect_anime_face_shot(shot_u8, view_hint=view_angle)
-            anime_tracks = _link_and_relink_face_tracks(anime_obs, anime_stride)
-            if not tracks and anime_tracks:
-                tracks = anime_tracks
+        anime_obs, anime_stride = _detect_anime_face_shot(shot_u8, view_hint=view_angle)
+        anime_tracks = _link_and_relink_face_tracks(anime_obs, anime_stride)
+
+        if not tracks and anime_tracks:
+            tracks = anime_tracks
+            det_method = "opencv_anime_lbp"
+        elif tracks and anime_tracks:
+            max_anime_len = max((len(tr) for tr in anime_tracks), default=0)
+            max_haar_ppm = max((float(np.median([o.px_per_mm for o in tr])) for tr in tracks), default=0.0)
+            max_anime_ppm = max((float(np.median([o.px_per_mm for o in tr])) for tr in anime_tracks), default=0.0)
+            promote_long = (
+                n >= 16
+                and (max_haar_len < min_strong_len or len(tracks) >= 2)
+                and max_anime_len >= min_strong_len
+            )
+            promote_short = (
+                n < 16
+                and max_anime_len >= min_strong_len
+                and (max_haar_len < max_anime_len or len(tracks) >= 2 or max_haar_ppm <= 0.85 * max_anime_ppm)
+                and all(any(_is_haar_subsumed_by_anime(h_tr, a_tr) for a_tr in anime_tracks) for h_tr in tracks)
+            )
+            if promote_long or promote_short:
+                independent_haar = [
+                    h_tr for h_tr in tracks if not any(_is_haar_subsumed_by_anime(h_tr, a_tr) for a_tr in anime_tracks)
+                ]
+                tracks = anime_tracks + independent_haar
+                tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
                 det_method = "opencv_anime_lbp"
-            elif tracks and anime_tracks:
-                max_anime_len = max((len(tr) for tr in anime_tracks), default=0)
-                if max_anime_len >= min_strong_len:
-                    independent_haar = [
-                        h_tr for h_tr in tracks if not any(_is_haar_subsumed_by_anime(h_tr, a_tr) for a_tr in anime_tracks)
-                    ]
-                    tracks = anime_tracks + independent_haar
+            else:
+                # Haar stays primary: append any spatially distinct surviving anime LBP track as an extra person!
+                min_extra_len = 2 if n >= 16 else 1
+                extra_anime = [
+                    a_tr
+                    for a_tr in anime_tracks
+                    if len(a_tr) >= min_extra_len and all(_is_anime_distinct_from_haar(a_tr, h_tr) for h_tr in tracks)
+                ]
+                if extra_anime:
+                    tracks = tracks + extra_anime
                     tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
-                    det_method = "opencv_anime_lbp"
 
         # Recompute same-frame peak strictly on surviving filtered tracks (never on discarded 1-frame ghosts!)
         frame_counts: dict[int, int] = {}

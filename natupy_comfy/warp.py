@@ -787,6 +787,17 @@ def _fast_grad_step(arr: np.ndarray, step_v: float, step_u: float) -> tuple[np.n
     return (gy, gx)
 
 
+def _finite_min(*vals: float) -> float:
+    """NaN-safe minimum that propagates NaN/non-finite values instead of Python min() silently dropping them."""
+    best = float("inf")
+    for v in vals:
+        if not math.isfinite(v):
+            return float("nan")
+        if v < best:
+            best = v
+    return best
+
+
 def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
     """Compute true minimum Jacobian determinant across ALL 4 bilinear pixel-cell corners + central differences.
 
@@ -794,6 +805,8 @@ def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
     continuous minimum over every pixel cell occurs at one of the 4 corners:
       1. TL: (dx_f, dy_f)  2. TR: (dx_f, dy_b)  3. BL: (dx_b, dy_f)  4. BR: (dx_b, dy_b)
     """
+    if dx_roi.size and dy_roi.size and not (np.isfinite(dx_roi).all() and np.isfinite(dy_roi).all()):
+        return float("nan")
     h, w = dx_roi.shape[:2]
     if h < 3 or w < 3:
         return 1.0
@@ -817,9 +830,11 @@ def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
         np.multiply(ox, oy, out=buf)
         np.multiply(u_y, v_x, out=prod)
         np.subtract(buf, prod, out=buf)
+        if not np.isfinite(buf).all():
+            return float("nan")
         return float(buf.min())
 
-    m_4 = min(
+    m_4 = _finite_min(
         _corner_min(om_x[:-1, :], om_y[:, :-1], uy_all[:, :-1], vx_all[:-1, :]),
         _corner_min(om_x[:-1, :], om_y[:, 1:], uy_all[:, 1:], vx_all[:-1, :]),
         _corner_min(om_x[1:, :], om_y[:, :-1], uy_all[:, :-1], vx_all[1:, :]),
@@ -833,8 +848,8 @@ def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
     np.multiply(ddx_dx_c, ddy_dy_c, out=ddx_dx_c)
     np.multiply(ddx_dy_c, ddy_dx_c, out=ddx_dy_c)
     np.subtract(ddx_dx_c, ddx_dy_c, out=ddx_dx_c)
-    m_cen = float(ddx_dx_c.min())
-    return float(min(m_4, m_cen))
+    m_cen = float(ddx_dx_c.min()) if np.isfinite(ddx_dx_c).all() else float("nan")
+    return _finite_min(m_4, m_cen)
 
 
 def _clamp_pixel_det_j_roi(
@@ -844,7 +859,10 @@ def _clamp_pixel_det_j_roi(
     floor: float = 0.20,
     target: float = 0.205,
 ) -> tuple[np.ndarray, np.ndarray, bool, float]:
-    """Single-pass 4-corner + central det J check with exact closed-form quadratic clamper (~8x faster than bisection)."""
+    """Single-pass 4-corner + central det J check with exact closed-form quadratic clamper & float32/64 verification."""
+    if not (np.isfinite(dx_roi).all() and np.isfinite(dy_roi).all()):
+        z = np.zeros(dx_roi.shape, dtype=np.float32)
+        return (z, z.copy(), True, 1.0)
     h, w = dx_roi.shape[:2]
     if h < 3 or w < 3:
         return (dx_roi, dy_roi, False, 1.0)
@@ -875,6 +893,8 @@ def _clamp_pixel_det_j_roi(
         np.multiply(ox, oy, out=buf)
         np.multiply(u_y, v_x, out=prod)
         np.subtract(buf, prod, out=buf)
+        if not np.isfinite(buf).all():
+            return float("nan")
         return float(buf.min())
 
     m_tl = _corner_min(om_x[:-1, :], om_y[:, :-1], uy_l, vx_t)
@@ -889,38 +909,48 @@ def _clamp_pixel_det_j_roi(
     np.multiply(buf_c, prod_c, out=buf_c)
     np.multiply(uy_c, vx_c, out=prod_c)
     np.subtract(buf_c, prod_c, out=buf_c)
-    m_cen = float(buf_c.min())
+    m_cen = float(buf_c.min()) if np.isfinite(buf_c).all() else float("nan")
 
-    min_j = float(min(m_tl, m_tr, m_bl, m_br, m_cen))
-    if min_j >= floor:
-        return (dx_roi, dy_roi, False, min_j)
+    min_j = _finite_min(m_tl, m_tr, m_bl, m_br, m_cen)
+    if math.isfinite(min_j) and min_j >= floor:
+        # Guard against float32 cancellation on extreme magnitudes (> 2048 px)
+        if max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy)))) <= 2048.0:
+            return (dx_roi, dy_roi, False, min_j)
+        min_j_64 = compute_pixel_det_j_min(dx.astype(np.float64), dy.astype(np.float64))
+        if math.isfinite(min_j_64) and min_j_64 >= floor:
+            return (dx_roi, dy_roi, False, _finite_min(min_j, min_j_64))
 
     # Exact closed-form smallest positive root of det(s) = a*s^2 - b*s + 1 >= target over violating pixels
+    # Evaluate quadratic coefficients in float64 so catastrophic cancellation (e.g. dx=128*(x+y)) never drops roots!
     c = 1.0 - float(target)
-    c_f32 = np.float32(c)
-    four_c_f32 = np.float32(4.0 * c)
     s_best = 1.0
-    stencils = (
-        (ux_t, uy_l, vx_t, vy_l, m_tl),
-        (ux_t, uy_r, vx_t, vy_r, m_tr),
-        (ux_b, uy_l, vx_b, vy_l, m_bl),
-        (ux_b, uy_r, vx_b, vy_r, m_br),
-        (ux_c, uy_c, vx_c, vy_c, m_cen),
+    dx64 = dx.astype(np.float64)
+    dy64 = dy.astype(np.float64)
+    ux64_all = dx64[:, 1:] - dx64[:, :-1]
+    uy64_all = dx64[1:, :] - dx64[:-1, :]
+    vx64_all = dy64[:, 1:] - dy64[:, :-1]
+    vy64_all = dy64[1:, :] - dy64[:-1, :]
+    uy64_c, ux64_c = _fast_grad_1px(dx64)
+    vy64_c, vx64_c = _fast_grad_1px(dy64)
+    stencils64 = (
+        (ux64_all[:-1, :], uy64_all[:, :-1], vx64_all[:-1, :], vy64_all[:, :-1]),
+        (ux64_all[:-1, :], uy64_all[:, 1:], vx64_all[:-1, :], vy64_all[:, 1:]),
+        (ux64_all[1:, :], uy64_all[:, :-1], vx64_all[1:, :], vy64_all[:, :-1]),
+        (ux64_all[1:, :], uy64_all[:, 1:], vx64_all[1:, :], vy64_all[:, 1:]),
+        (ux64_c, uy64_c, vx64_c, vy64_c),
     )
-    for ux, uy, vx, vy, m_st in stencils:
-        # Even if m_st >= target at s=1, a concave-up parabola with a > 0 could dip below target for s in (0, 1);
-        # still check all stencils cheaply with reused buffers.
+    for ux, uy, vx, vy in stencils64:
         b_term = ux + vy
         a_term = ux * vy - uy * vx
-        bad = (a_term - b_term + c_f32 < np.float32(0.0)) | (
-            (a_term > np.float32(0.0))
-            & (b_term > np.float32(0.0))
-            & (b_term < np.float32(2.0) * a_term)
-            & (b_term * b_term > four_c_f32 * a_term)
+        bad = (a_term - b_term + c < 0.0) | (
+            (a_term > 0.0)
+            & (b_term > 0.0)
+            & (b_term < 2.0 * a_term)
+            & (b_term * b_term > (4.0 * c) * a_term)
         )
         if np.any(bad):
-            ab = a_term[bad].astype(np.float64)
-            bb = b_term[bad].astype(np.float64)
+            ab = a_term[bad]
+            bb = b_term[bad]
             disc = np.maximum(0.0, bb * bb - 4.0 * ab * c)
             sq = np.sqrt(disc)
             pos_b = bb >= 0.0
@@ -928,42 +958,31 @@ def _clamp_pixel_det_j_roi(
             roots[pos_b] = (2.0 * c) / (bb[pos_b] + sq[pos_b])
             roots[~pos_b] = (bb[~pos_b] - sq[~pos_b]) / (2.0 * ab[~pos_b])
             s_min = float(roots.min())
-            if s_min < s_best:
+            if math.isfinite(s_min) and s_min < s_best:
                 s_best = s_min
 
     s_scale = max(0.0, min(1.0, s_best * (1.0 - 1e-5)))
-    s_f32 = np.float32(s_scale)
-    dx_s = (dx * s_f32).astype(np.float32)
-    dy_s = (dy * s_f32).astype(np.float32)
+    dx_s = (dx * np.float32(s_scale)).astype(np.float32)
+    dy_s = (dy * np.float32(s_scale)).astype(np.float32)
 
-    # Analytical post-scale minimum using already-computed derivatives (avoids full recompute unless near floor!)
-    ux_all *= s_f32
-    uy_all *= s_f32
-    vx_all *= s_f32
-    vy_all *= s_f32
-    np.subtract(one, ux_all, out=om_x)
-    np.subtract(one, vy_all, out=om_y)
-    min_j_est = min(
-        _corner_min(om_x[:-1, :], om_y[:, :-1], uy_l, vx_t),
-        _corner_min(om_x[:-1, :], om_y[:, 1:], uy_r, vx_t),
-        _corner_min(om_x[1:, :], om_y[:, :-1], uy_l, vx_b),
-        _corner_min(om_x[1:, :], om_y[:, 1:], uy_r, vx_b),
+    # Unconditionally recompute actual post-scale det J in BOTH float32 and float64; iteratively shrink if rounding dips < floor
+    min_j_after = _finite_min(
+        compute_pixel_det_j_min(dx_s, dy_s),
+        compute_pixel_det_j_min(dx_s.astype(np.float64), dy_s.astype(np.float64)),
     )
-    ux_c *= s_f32
-    uy_c *= s_f32
-    vx_c *= s_f32
-    vy_c *= s_f32
-    np.subtract(one, ux_c, out=buf_c)
-    np.subtract(one, vy_c, out=prod_c)
-    np.multiply(buf_c, prod_c, out=buf_c)
-    np.multiply(uy_c, vx_c, out=prod_c)
-    np.subtract(buf_c, prod_c, out=buf_c)
-    min_j_after = float(min(min_j_est, float(buf_c.min())))
-    if min_j_after < floor + 0.002:
-        min_j_after = compute_pixel_det_j_min(dx_s, dy_s)
-    if min_j_after < floor:
-        dx_s.fill(0.0)
-        dy_s.fill(0.0)
+    for _ in range(16):
+        if math.isfinite(min_j_after) and min_j_after >= floor:
+            break
+        s_scale *= 0.94
+        dx_s = (dx * np.float32(s_scale)).astype(np.float32)
+        dy_s = (dy * np.float32(s_scale)).astype(np.float32)
+        min_j_after = _finite_min(
+            compute_pixel_det_j_min(dx_s, dy_s),
+            compute_pixel_det_j_min(dx_s.astype(np.float64), dy_s.astype(np.float64)),
+        )
+    if not (math.isfinite(min_j_after) and min_j_after >= floor):
+        dx_s = np.zeros_like(dx)
+        dy_s = np.zeros_like(dy)
         min_j_after = 1.0
     return (dx_s, dy_s, True, min_j_after)
 
@@ -1515,22 +1534,35 @@ def _finalize_and_remap_roi(
 
     if frame_is_u8 and out_is_u8 and not (has_external_matte and has_occ):
         # Fast direct uint8 ROI remap + AVX2 cv2.copyTo (zero fancy-index scatter copies!)
-        src_crop_u8 = frame_img[sy0:sy1, sx0:sx1].copy() if in_place_src else frame_img[sy0:sy1, sx0:sx1]
+        src_view_u8 = frame_img[sy0:sy1, sx0:sx1]
+        src_crop_u8 = (
+            np.ascontiguousarray(src_view_u8)
+            if (not frame_img.flags.c_contiguous)
+            else (src_view_u8.copy() if in_place_src else src_view_u8)
+        )
         warped_u8 = cv2.remap(src_crop_u8, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
         cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
         moved = (mag2 > np.float32(1e-8)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
         write_mask = (cm_roi_u8 > 0) & moved
         if write_mask.any():
             out_roi_view = out_frame[y0:y1, x0:x1]
-            cv2.copyTo(warped_u8, write_mask.view(np.uint8), out_roi_view)
+            if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
+                cv2.copyTo(warped_u8, write_mask.view(np.uint8), out_roi_view)
+            else:
+                out_roi_view[write_mask] = warped_u8[write_mask]
         if comp_mask_dst is not None:
             np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi_u8, out=comp_mask_dst[y0:y1, x0:x1])
     else:
         if frame_is_u8:
-            src_crop = frame_img[sy0:sy1, sx0:sx1].astype(np.float32) * np.float32(1.0 / 255.0)
+            src_crop = np.ascontiguousarray(frame_img[sy0:sy1, sx0:sx1]).astype(np.float32) * np.float32(1.0 / 255.0)
             orig_roi = src_crop[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
         else:
-            src_crop = frame_img[sy0:sy1, sx0:sx1].copy() if in_place_src else frame_img[sy0:sy1, sx0:sx1]
+            src_view_f = frame_img[sy0:sy1, sx0:sx1]
+            src_crop = (
+                np.ascontiguousarray(src_view_f)
+                if (not frame_img.flags.c_contiguous)
+                else (src_view_f.copy() if in_place_src else src_view_f)
+            )
             orig_roi = src_crop[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
 
         if has_external_matte and has_occ and occ_roi is not None:
@@ -1567,10 +1599,13 @@ def _finalize_and_remap_roi(
             occ_a = np.clip(occ_roi, np.float32(0.0), np.float32(1.0))[..., None]
             out_roi = warped_clean * (np.float32(1.0) - occ_a) + orig_roi * occ_a
             out_roi = np.clip(np.where(occ_a >= 0.999, orig_roi, out_roi), np.float32(0.0), np.float32(1.0))
+            if not out_is_u8:
+                out_roi = np.where((cm_roi > np.float32(1e-6))[..., None], out_roi, orig_roi)
         else:
             warped_roi = cv2.remap(src_crop, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
             moved = (mag2 > np.float32(1e-8)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
-            out_roi = np.where(moved[..., None], np.clip(warped_roi, np.float32(0.0), np.float32(1.0)), orig_roi)
+            write_f32 = moved if out_is_u8 else ((cm_roi > np.float32(1e-6)) & moved)
+            out_roi = np.where(write_f32[..., None], np.clip(warped_roi, np.float32(0.0), np.float32(1.0)), orig_roi)
 
         if out_is_u8:
             cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
@@ -1578,7 +1613,10 @@ def _finalize_and_remap_roi(
             roi_mask = cm_roi_u8 > 0
             if roi_mask.any():
                 out_roi_view = out_frame[y0:y1, x0:x1]
-                cv2.copyTo(roi_u8_out, roi_mask.view(np.uint8), out_roi_view)
+                if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
+                    cv2.copyTo(roi_u8_out, roi_mask.view(np.uint8), out_roi_view)
+                else:
+                    out_roi_view[roi_mask] = roi_u8_out[roi_mask]
             if comp_mask_dst is not None:
                 np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi_u8, out=comp_mask_dst[y0:y1, x0:x1])
         else:
@@ -2056,7 +2094,7 @@ def warp_video_self_refine(
         per_shot_occ_override = [(s.occ_coverage, s.is_quasi_static_occ, s.has_external_matte) for s in track.shots]
 
     occ_is_u8 = (eff_occ_full.dtype == np.uint8) or (eff_occ_patches is not None)
-    can_in_place = bool(use_u8_compact and in_place_compact and arr.flags.writeable)
+    can_in_place = bool(use_u8_compact and in_place_compact and arr.flags.writeable and arr.flags.c_contiguous)
     out_buf: np.ndarray | None = None
     comp_masks = (
         np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
@@ -2388,7 +2426,7 @@ def warp_video_self_refine(
                     for fi_d in range(b):
                         dbg_u8[fi_d] = np.clip(np.rint(arr[fi_d] * 255.0), 0.0, 255.0).astype(np.uint8)
             if out_buf is None:
-                out_buf = arr if can_in_place else arr.copy()
+                out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
             any_shot_applied = True
             shot_any_applied = True
             for pl in active_plans:

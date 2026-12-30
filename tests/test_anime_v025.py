@@ -146,28 +146,37 @@ def test_anime_arbitration_weak_haar_strong_haar_and_multiperson(monkeypatch):
     assert res_1.shots[0].detection_method == "opencv_anime_lbp"
     assert res_1.shots[0].person_count == 1
 
-    # 2) Strong photorealistic Haar (8/8) NEVER triggers anime LBP override
-    anime_called = []
-
+    # 2) Strong photorealistic Haar (8/8) stays primary on single-person AND cross-checks anime LBP for extra people
     def _strong_haar(_frames, view_hint="auto"):
         obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
         for i in sids:
             obs[i].append(_make_obs(i, (120.0, 140.0, 320.0, 480.0), (220.0, 380.0), 0.55, "opencv_haar"))
         return obs, sids[1] - sids[0]
 
-    def _spy_anime(*a, **k):
-        anime_called.append(True)
-        return _anime_single_obs(), sids[1] - sids[0]
-
     monkeypatch.setattr(tracker, "_detect_haar_shot", _strong_haar)
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _spy_anime)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: (_anime_single_obs(), sids[1] - sids[0]))
     res_haar = tracker.analyze_video_track(clip, fps=24.0)
+    assert res_haar.has_eligible_subject is True
     assert res_haar.shots[0].detection_method == "opencv_haar"
     assert res_haar.shots[0].person_count == 1
-    assert not anime_called
+
+    # 2b) Mixed strong photorealistic Haar (left) + distinct anime adult (right) -> person_count == 2 fail-closed!
+    clip_w = np.repeat(_make_textured_park_bg(480, 960, seed=13)[None, ...], n, axis=0)
+
+    def _anime_right_only(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in sids:
+            obs[i].append(_make_obs(i, (520.0, 120.0, 820.0, 440.0), (670.0, 350.0), 0.70, "opencv_anime_lbp"))
+        return obs, sids[1] - sids[0]
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _strong_haar)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _anime_right_only)
+    res_strong_mix = tracker.analyze_video_track(clip_w, fps=24.0)
+    assert res_strong_mix.has_eligible_subject is False
+    assert res_strong_mix.shots[0].person_count == 2
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in res_strong_mix.shots[0].reason
 
     # 3) Mixed scene: 1 anime face (left) + 1 weak separate Haar real human (right) -> person_count == 2 fail-closed
-    clip_w = np.repeat(_make_textured_park_bg(480, 960, seed=13)[None, ...], n, axis=0)
 
     def _mixed_weak_haar(_frames, view_hint="auto"):
         obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
@@ -715,3 +724,408 @@ def test_closed_form_det_j_clamper_guarantees_floor():
     assert cl_c is True
     assert min_c >= 0.20
     assert warp.compute_pixel_det_j_min(dx_c, dy_c) >= 0.20
+
+    # 3) Catastrophic float32 cancellation counterexample: dx = 128*(x+y), dy = -dx - y/128
+    dx_cancel = 128.0 * (xx + yy)
+    dy_cancel = -dx_cancel - yy / 128.0
+    dx_cc, dy_cc, cl_cc, min_cc = warp._clamp_pixel_det_j_roi(dx_cancel, dy_cancel, floor=0.20, target=0.205)
+    assert cl_cc is True
+    assert math.isfinite(min_cc) and min_cc >= 0.20
+    assert warp.compute_pixel_det_j_min(dx_cc, dy_cc) >= 0.20
+    assert warp.compute_pixel_det_j_min(dx_cc.astype(np.float64), dy_cc.astype(np.float64)) >= 0.20
+
+    # 4) Non-TL corner NaN MUST never be swallowed by Python min() and MUST zero-fill safely
+    dx_nan = np.zeros((32, 32), dtype=np.float32)
+    dy_nan = np.zeros((32, 32), dtype=np.float32)
+    dx_nan[20, 20] = np.nan
+    assert math.isnan(warp.compute_pixel_det_j_min(dx_nan, dy_nan))
+    dx_nc, dy_nc, cl_nc, min_nc = warp._clamp_pixel_det_j_roi(dx_nan, dy_nan, floor=0.20, target=0.205)
+    assert cl_nc is True and min_nc == 1.0
+    assert np.isfinite(dx_nc).all() and float(np.max(np.abs(dx_nc))) == 0.0
+    assert np.isfinite(dy_nc).all() and float(np.max(np.abs(dy_nc))) == 0.0
+
+    # 5) Large DC offset (5e5) rounding stability in both float32 and float64 (both valid & clamped!)
+    dx_dc = (5e5 + 1.5 * xx).astype(np.float32)
+    dy_dc = (5e5 - 0.5 * yy).astype(np.float32)
+    dx_dcc, dy_dcc, cl_dcc, min_dcc = warp._clamp_pixel_det_j_roi(dx_dc, dy_dc, floor=0.20, target=0.205)
+    assert cl_dcc is True and math.isfinite(min_dcc) and min_dcc >= 0.20
+    assert warp.compute_pixel_det_j_min(dx_dcc, dy_dcc) >= 0.20
+    assert warp.compute_pixel_det_j_min(dx_dcc.astype(np.float64), dy_dcc.astype(np.float64)) >= 0.20
+
+
+def test_r1_p0_1_subsumption_and_p1_1_short_clip_multiperson(monkeypatch):
+    """P0-1 & P1-1: persistent/outside-face Haar tracks are NEVER subsumed; short clips discover extra anime people."""
+    n, h, w = 32, 1280, 720
+    clip = np.repeat(_make_textured_park_bg(h, w, seed=71)[None, ...], n, axis=0)
+    sids = [int(i) for i in np.unique(np.linspace(0, n - 1, 8, dtype=int))]
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", lambda *a, **k: ([], 1))
+
+    # Dominant anime face at afx=160..450, afy=330..620 (bbox ~(-1, 300, 610, 1005), ppm=1.07)
+    def _dom_anime(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in sids:
+            obs[i].append(_make_obs(i, (-1.0, 300.0, 610.0, 1005.0), (305.0, 760.0), 1.07, "opencv_anime_lbp"))
+        return obs, max(1, sids[1] - sids[0])
+
+    # 1) Persistent (3/8) smaller Haar adult beside/below anime head (inside old expanded a_bbox!) MUST NOT be subsumed!
+    def _persistent_bg_adult(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in (sids[0], sids[3], sids[6]):
+            # Face at (540..640, 340..440) -> outside anime face square [160..450], small ppm=0.54 <= 0.65*1.07
+            fx, fy, fw, fh = 540.0, 340.0, 100.0, 100.0
+            obs[i].append(
+                _make_obs(
+                    i,
+                    (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
+                    (fx + 0.5 * fw, fy + 2.42 * fh),
+                    fh / 185.0,
+                    "opencv_haar",
+                )
+            )
+        return obs, max(1, sids[1] - sids[0])
+
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _dom_anime)
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _persistent_bg_adult)
+    res_p = tracker.analyze_video_track(clip, fps=24.0)
+    assert res_p.has_eligible_subject is False
+    assert res_p.shots[0].person_count == 2
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in res_p.shots[0].reason
+
+    # 2) Short (2/8) Haar adult beside anime face (outside tight torso column) MUST NOT be subsumed!
+    def _short_beside_adult(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for i in (sids[1], sids[4]):
+            fx, fy, fw, fh = 560.0, 360.0, 100.0, 100.0
+            obs[i].append(
+                _make_obs(
+                    i,
+                    (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
+                    (fx + 0.5 * fw, fy + 2.42 * fh),
+                    fh / 185.0,
+                    "opencv_haar",
+                )
+            )
+        return obs, max(1, sids[1] - sids[0])
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _short_beside_adult)
+    res_sb = tracker.analyze_video_track(clip, fps=24.0)
+    assert res_sb.has_eligible_subject is False
+    assert res_sb.shots[0].person_count == 2
+
+    # 3) Short clip (n = 3 < 16) where Haar finds 1 person and Anime LBP finds 2 -> person_count == 2 fail-closed!
+    clip_short = np.repeat(_make_textured_park_bg(544, 960, seed=73)[None, ...], 3, axis=0)
+
+    def _short_1_haar(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(3)]
+        for i in range(3):
+            obs[i].append(_make_obs(i, (100.0, 140.0, 340.0, 450.0), (220.0, 360.0), 0.50, "opencv_haar"))
+        return obs, 1
+
+    def _short_2_anime(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(3)]
+        for i in range(3):
+            obs[i].append(_make_obs(i, (97.0, 139.0, 343.0, 416.0), (220.0, 340.0), 0.43, "opencv_anime_lbp"))
+            obs[i].append(_make_obs(i, (587.0, 129.0, 831.0, 409.0), (709.0, 330.0), 0.43, "opencv_anime_lbp"))
+        return obs, 1
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _short_1_haar)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _short_2_anime)
+    res_sh2 = tracker.analyze_video_track(clip_short, fps=24.0)
+    assert res_sh2.has_eligible_subject is False
+    assert res_sh2.shots[0].person_count == 2
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in res_sh2.shots[0].reason
+
+    # 4) Short clip (n = 3 < 16) with tiny Haar cheek FP inside dominant anime face -> promotes opencv_anime_lbp (ppl=1)
+    clip_a1_s = np.repeat(_make_textured_park_bg(640, 480, seed=75)[None, ...], 3, axis=0)
+
+    def _short_cheek_haar(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(3)]
+        obs[0].append(_make_obs(0, (130.0, 210.0, 250.0, 370.0), (190.0, 310.0), 0.25, "opencv_haar"))
+        return obs, 1
+
+    def _short_dom_anime(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(3)]
+        for i in range(3):
+            obs[i].append(_make_obs(i, (-52.0, 136.0, 452.0, 712.0), (200.0, 505.0), 0.89, "opencv_anime_lbp"))
+        return obs, 1
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _short_cheek_haar)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _short_dom_anime)
+    res_sh1 = tracker.analyze_video_track(clip_a1_s, fps=24.0)
+    assert res_sh1.has_eligible_subject is True
+    assert res_sh1.shots[0].detection_method == "opencv_anime_lbp"
+    assert res_sh1.shots[0].person_count == 1
+
+
+def test_r1_p0_2_thread_local_cascade_cache_concurrent_safety():
+    """P0-2: Thread-local CascadeClassifier cache must isolate per-thread instances with 0 concurrent divergences."""
+    import concurrent.futures
+
+    xml_p = tracker._find_anime_cascade_path()
+    assert xml_p is not None
+    # Verify distinct CascadeClassifier objects per worker thread
+    barrier = __import__("threading").Barrier(3)
+
+    def _get_id(_):
+        inst = tracker._load_cascade_cached(xml_p)
+        barrier.wait(timeout=5.0)
+        return id(inst)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        ids = list(ex.map(_get_id, range(3)))
+    assert len(set(ids)) == 3, f"Expected 3 isolated per-thread cascade instances, got {ids}"
+
+    # Verify concurrent Haar + Anime detections match serial exactly across 3 distinct synthetic scenes
+    clips = [
+        _make_nonhuman_clip("green_park", n=8, h=320, w=320),
+        _make_nonhuman_clip("shapes", n=8, h=320, w=320),
+        _make_nonhuman_clip("stripes", n=8, h=320, w=320),
+    ]
+
+    def _sig(c: np.ndarray):
+        ho, _ = tracker._detect_haar_shot(c, "auto")
+        ao, _ = tracker._detect_anime_face_shot(c, "auto")
+        return (
+            [(i, [tuple(round(v, 1) for v in o.bbox) for o in fl]) for i, fl in enumerate(ho) if fl],
+            [(i, [tuple(round(v, 1) for v in o.bbox) for o in fl]) for i, fl in enumerate(ao) if fl],
+        )
+
+    serial = [_sig(c) for c in clips]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as ex:
+        futs = [ex.submit(_sig, clips[i % 3]) for i in range(12)]
+        for i, fut in enumerate(futs):
+            assert fut.result() == serial[i % 3]
+
+
+def test_r1_p1_2_non_contiguous_writable_views_and_float32_mask_gate():
+    """P1-2 & P2-B: in_place_compact handles non-C-contiguous/negative-stride views cleanly; float32 gates sub-1e-6 mask."""
+    n, h, w = 16, 384, 384
+    bg = _make_textured_park_bg(h, w, seed=81)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    torso_cx, anchor_y_base = 192, 175.0
+    for t in range(n):
+        fr = bg.copy()
+        dy = int(round(10.0 * math.sin(2.0 * math.pi * 2.0 * t / 24.0)))
+        cy = int(round(anchor_y_base + dy))
+        cv2.rectangle(fr, (torso_cx - 90, cy - 110), (torso_cx + 90, cy + 140), (232, 162, 178), -1)
+        for sy in range(cy - 100, cy + 126, 14):
+            cv2.line(fr, (torso_cx - 86, sy), (torso_cx + 86, sy), (195, 112, 134), 2)
+        frames[t] = fr
+
+    ext_occ = np.zeros((n, h, w), dtype=np.uint8)
+    ext_occ[:, 130:220, 210:260] = 1
+
+    # Build 4 writable non-C-contiguous / negative-stride views of the exact same video
+    wide_for_stride = np.empty((n, h, w * 2, 3), dtype=np.uint8)
+    wide_for_stride[:, :, ::2, :] = frames
+    layouts = {
+        "flip_w": frames[:, :, ::-1, :].copy()[:, :, ::-1, :],
+        "stride2_w": wide_for_stride[:, :, ::2, :],
+        "flip_rgb": frames[..., ::-1].copy()[..., ::-1],
+        "fortran": np.asfortranarray(frames),
+    }
+    for name, view in layouts.items():
+        assert view.flags.writeable and not view.flags.c_contiguous, f"Layout {name} must be writable non-C-contiguous"
+        for occ_arg in (None, ext_occ):
+            tr = tracker.analyze_video_track(
+                view,
+                fps=24.0,
+                occlusion_mask=occ_arg,
+                roi_mode="manual",
+                view_angle="front",
+                manual_chest_x=torso_cx / w,
+                manual_chest_y=anchor_y_base / h,
+                manual_px_per_mm=0.90,
+                compact_output=True,
+            )
+            res = warp.warp_video_self_refine(
+                view,
+                fps=24.0,
+                volume_ml=743.54,
+                condition="none",
+                confirm_adult_character=True,
+                confirm_generated_or_cg=True,
+                track=tr,
+                roi_mode="manual",
+                warp_mode="additive",
+                compact_output=True,
+                in_place_compact=True,
+            )
+            assert res.applied is True, f"Layout {name} (occ={occ_arg is not None}) failed to apply"
+            assert res.images_rgb is not view and res.images_rgb.flags.c_contiguous
+            if occ_arg is not None:
+                od = np.max(np.abs(res.images_rgb.astype(np.int16) - view.astype(np.int16)), axis=-1)
+                assert int(od[occ_arg == 1].max()) == 0
+
+    # P2-B: float32 _finalize_and_remap_roi must NOT modify pixels where cm_roi <= 1e-6
+    src_f32 = np.linspace(0.1, 0.9, 64 * 64 * 3, dtype=np.float32).reshape(64, 64, 3)
+    out_f32 = src_f32.copy()
+    dx_r = np.full((32, 32), 2.0, dtype=np.float32)
+    dy_r = np.full((32, 32), -2.0, dtype=np.float32)
+    cm_r = np.full((32, 32), 5e-7, dtype=np.float32)  # strictly sub-threshold (<= 1e-6)
+    lm_r = np.zeros((32, 32), dtype=np.float32)
+    occ_z = np.zeros((64, 64), dtype=np.float32)
+    warp._finalize_and_remap_roi(
+        src_f32,
+        out_f32,
+        16,
+        16,
+        48,
+        48,
+        dx_r,
+        dy_r,
+        cm_r,
+        lm_r,
+        occ_z,
+        has_external_matte=False,
+        det_j_clamped=False,
+        profile_tear=False,
+        compute_latent_mask=False,
+        return_full_masks=False,
+    )
+    assert np.array_equal(out_f32, src_f32), "Sub-1e-6 bust_mask pixels must not leak in float32 mode"
+
+
+def test_r1_p1_4_tier3_dark_skin_preservation_and_warm_sofa_rejection(monkeypatch):
+    """P1-4: Tier 3 preserves non-bimodal dark skin (Y<120, 0.08<frac<=0.14) and rejects uniform warm sofas."""
+    monkeypatch.delattr(cv2, "CascadeClassifier", raising=False)
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", lambda *a, **k: ([], 1))
+
+    n, h, w = 12, 480, 360
+    # 1) Dark-skin close-up face (Y ~= 94 < 120, hw > 0.55*w, frac ~= 0.086) -> MUST still be detected (p=1)!
+    bg_cool = np.full((h, w, 3), (38, 92, 138), dtype=np.uint8)
+    frames_dark = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = bg_cool.copy()
+        # RGB (124, 82, 62) -> Y ~= 92, Cr ~= 151, Cb ~= 109 (valid skin YCrCb, dark-skin tone all Y < 120!)
+        # Axes (102, 58) -> hw=205 > 0.55*w (198), aspect=0.57 >= 0.50, frac ~= 0.107 in (0.08, 0.14]
+        cv2.ellipse(fr, (w // 2, 150), (102, 58), 0, 0, 360, (124, 82, 62), -1)
+        # Subtle facial features keeping entire skin blob Y < 115 (non-bimodal, would fail y_thr=120 split!)
+        cv2.circle(fr, (w // 2 - 32, 142), 7, (58, 38, 28), -1)
+        cv2.circle(fr, (w // 2 + 32, 142), 7, (58, 38, 28), -1)
+        cv2.ellipse(fr, (w // 2, 174), (16, 6), 0, 0, 180, (92, 52, 42), 2)
+        # Textured torso below
+        cv2.rectangle(fr, (60, 225), (300, 460), (210, 215, 225), -1)
+        for sy in range(240, 450, 16):
+            cv2.line(fr, (65, sy), (295, sy), (70, 85, 110), 3)
+        frames_dark[t] = fr
+    tr_dark = tracker.analyze_video_track(frames_dark, fps=24.0)
+    assert tr_dark.has_eligible_subject is True
+    assert tr_dark.shots[0].detection_method == "skin_heuristic_fallback"
+    assert tr_dark.shots[0].person_count == 1
+
+    # 2) Uniform warm brown sofa + smooth peach cushion (bimodal Y, frac > 0.14, ZERO facial edges) -> MUST reject (p=0)!
+    frames_sofa = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = np.full((h, w, 3), (45, 70, 95), dtype=np.uint8)
+        # Large warm brown sofa spanning upper half (frac > 0.14)
+        cv2.rectangle(fr, (30, 30), (330, 260), (118, 78, 58), -1)
+        # Smooth uniform peach cushion inside sofa (bimodal Y >= 190 vs ~88, zero eyes/mouth/edges!)
+        cv2.ellipse(fr, (180, 140), (70, 75), 0, 0, 360, (236, 198, 178), -1)
+        # Textured rug below so torso_std gate wouldn't mask a bad split
+        cv2.rectangle(fr, (40, 265), (320, 460), (180, 185, 190), -1)
+        for sy in range(275, 455, 16):
+            cv2.line(fr, (45, sy), (315, sy), (60, 65, 75), 3)
+        frames_sofa[t] = fr
+    tr_sofa = tracker.analyze_video_track(frames_sofa, fps=24.0)
+    assert tr_sofa.has_eligible_subject is False
+    assert tr_sofa.shots[0].person_count == 0
+
+
+def test_r1_p2_honest_outside_mask_and_physics_canonical_guard(tmp_path: Path, monkeypatch, capsys):
+    """P2-A & P2-B: CLI reports unmeasured outside_mask as null; physics guard blocks monkeypatched/instance step."""
+    import json
+    from natupy_comfy import cli, physics
+
+    # 1) _compute_outside_mask_max_diff returns None when unmeasurable and detects injected leaks
+    a = np.full((4, 32, 32, 3), 100, dtype=np.uint8)
+    b = a.copy()
+    m = np.zeros((4, 32, 32), dtype=np.uint8)
+    m[:, 8:24, 8:24] = 255
+    assert cli._compute_outside_mask_max_diff(a, a, m) is None
+    assert cli._compute_outside_mask_max_diff(a, b, np.zeros((0, 0, 0), dtype=np.uint8)) is None
+    assert cli._compute_outside_mask_max_diff(a, b, m) == 0.0
+    b[1, 2, 2, 0] = 151  # inject 51/255 = 0.2 leak outside mask!
+    leak = cli._compute_outside_mask_max_diff(a, b, m)
+    assert leak is not None and abs(leak - 51.0 / 255.0) < 1e-5
+
+    # 2) CLI warp-only -> outside_mask_checked=False, outside_mask_max_diff=None; --guide-out -> True & 0.0
+    vid = tmp_path / "p2_vid.mp4"
+    wr = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (320, 240))
+    for f in range(16):
+        img = np.full((240, 320, 3), (195, 190, 185), dtype=np.uint8)
+        dy = int(round(10.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
+        cx, cy = 160, 120 + dy
+        cv2.circle(img, (cx, cy - 55), 20, (215, 175, 150), -1)
+        cv2.rectangle(img, (cx - 26, cy - 30), (cx + 26, cy + 55), (45, 65, 130), -1)
+        cv2.line(img, (cx - 10, cy - 28), (cx - 10, cy + 50), (235, 235, 235), 4)
+        wr.write(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
+    wr.release()
+
+    out_wo = tmp_path / "warp_only.mp4"
+    rc_wo = cli.main(
+        [
+            str(vid), "-o", str(out_wo),
+            "--roi-mode", "manual", "--view-angle", "side_right",
+            "--volume", "534.21", "--condition", "none", "--warp-mode", "additive",
+            "--confirm-adult", "--confirm-cg", "--print-json",
+        ]
+    )
+    assert rc_wo == 0
+    d_wo = json.loads(capsys.readouterr().out)
+    assert d_wo["applied"] is True
+    assert d_wo["outside_mask_checked"] is False
+    assert d_wo["outside_mask_max_diff"] is None
+
+    out_wg = tmp_path / "warp_g.mp4"
+    out_g = tmp_path / "guide_g.mp4"
+    rc_wg = cli.main(
+        [
+            str(vid), "-o", str(out_wg), "--guide-out", str(out_g),
+            "--roi-mode", "manual", "--view-angle", "side_right",
+            "--volume", "534.21", "--condition", "none", "--warp-mode", "additive",
+            "--confirm-adult", "--confirm-cg", "--print-json",
+        ]
+    )
+    assert rc_wg == 0
+    d_wg = json.loads(capsys.readouterr().out)
+    assert d_wg["applied"] is True
+    assert d_wg["outside_mask_checked"] is True
+    assert d_wg["outside_mask_max_diff"] == 0.0
+
+    # 3) physics.py canonical SwayModel guard: monkeypatched natupy.SwayModel subclass AND instance m.step override
+    natupy = physics._import_natupy()
+    orig_sway = natupy.SwayModel
+
+    # 3a) Instance-level m.step override must return False
+    m_inst = orig_sway(400.0, "bra", adult=True, side="L")
+    assert physics._can_use_fast_natupy_step(natupy, m_inst) is True
+    m_inst.step = lambda *a, **k: orig_sway.step(m_inst, *a, **k)
+    assert physics._can_use_fast_natupy_step(natupy, m_inst) is False
+
+    # 3b) Replacing natupy.SwayModel with a subclass overriding step() must invoke subclass step() for BOTH L and R!
+    calls_by_side = {"L": 0, "R": 0}
+
+    class _SpySway(orig_sway):
+        def step(self, dt, drive, *, arm=0.0):
+            calls_by_side[self.side] += 1
+            return super().step(dt, drive, arm=arm)
+
+    monkeypatch.setattr(natupy, "SwayModel", _SpySway)
+    sim = physics.simulate_from_activity(
+        volume_ml=400.0,
+        condition="bra",
+        activity="jump_rope",
+        frames=8,
+        fps=24.0,
+        confirm_adult_character=True,
+    )
+    assert sim.frames == 8
+    assert calls_by_side["L"] > 0 and calls_by_side["R"] > 0, f"Expected both L & R custom step calls, got {calls_by_side}"
+
+    # 3c) Mismatched arms_arr length raises ValueError
+    m_chk = orig_sway(400.0, "bra", adult=True, side="L")
+    with pytest.raises(ValueError):
+        physics._fast_step_natupy_model(
+            m_chk, 1.0 / 120.0, np.zeros((10, 9)), np.zeros((5,)), [0, 5], tuple(natupy.POINTS)
+        )

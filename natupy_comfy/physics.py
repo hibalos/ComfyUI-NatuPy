@@ -64,11 +64,31 @@ _ACTIVITY_DEFAULT_HZ: dict[str, float] = {
 }
 
 
+def _capture_canonical_sway(natupy_mod: Any) -> None:
+    """Capture the authentic unmodified natupy.model.SwayModel class & unbound step once."""
+    global _CANONICAL_SWAY_CLS, _CANONICAL_SWAY_STEP
+    if _CANONICAL_SWAY_CLS is not None:
+        return
+    model_mod = getattr(natupy_mod, "model", None)
+    orig_cls = getattr(model_mod, "SwayModel", None) if model_mod is not None else None
+    step_fn = getattr(orig_cls, "step", None) if orig_cls is not None else None
+    if (
+        orig_cls is not None
+        and getattr(orig_cls, "__module__", None) == "natupy.model"
+        and getattr(orig_cls, "__name__", None) == "SwayModel"
+        and getattr(step_fn, "__module__", None) == "natupy.model"
+        and getattr(step_fn, "__qualname__", None) == "SwayModel.step"
+    ):
+        _CANONICAL_SWAY_CLS = orig_cls
+        _CANONICAL_SWAY_STEP = step_fn
+
+
 def _import_natupy():
     """Import natupy, honoring optional NATUPY_SRC env var for local development."""
     try:
         import natupy  # type: ignore
 
+        _capture_canonical_sway(natupy)
         return natupy
     except ImportError:
         src = os.environ.get("NATUPY_SRC", "").strip()
@@ -77,6 +97,7 @@ def _import_natupy():
             try:
                 import natupy  # type: ignore
 
+                _capture_canonical_sway(natupy)
                 return natupy
             except ImportError:
                 pass
@@ -512,13 +533,29 @@ def _get_natupy_arrays(m: Any, points: tuple[str, ...]) -> dict[str, Any]:
     return arrs
 
 
+_CANONICAL_SWAY_CLS: Any = None
+_CANONICAL_SWAY_STEP: Any = None
+
+
 def _can_use_fast_natupy_step(natupy_mod: Any, m: Any) -> bool:
-    """Return True only when m is an unmodified natupy.SwayModel matching the verified dfc65a6 schema."""
-    sway_cls = getattr(natupy_mod, "SwayModel", None)
-    if sway_cls is None or type(m) is not sway_cls:
-        return False
+    """Return True only when m is an unmodified canonical natupy.model.SwayModel matching the verified dfc65a6 schema."""
     model_mod = getattr(natupy_mod, "model", None)
     if model_mod is None:
+        return False
+    orig_cls = getattr(model_mod, "SwayModel", None)
+    sway_cls = getattr(natupy_mod, "SwayModel", None)
+    if orig_cls is None or sway_cls is None:
+        return False
+    _capture_canonical_sway(natupy_mod)
+    if _CANONICAL_SWAY_CLS is None or _CANONICAL_SWAY_STEP is None:
+        return False
+    if sway_cls is not _CANONICAL_SWAY_CLS or orig_cls is not _CANONICAL_SWAY_CLS:
+        return False
+    if type(m) is not _CANONICAL_SWAY_CLS:
+        return False
+    if getattr(type(m), "step", None) is not _CANONICAL_SWAY_STEP:
+        return False
+    if "step" in getattr(m, "__dict__", {}):
         return False
     if (
         getattr(model_mod, "_MAX_STEP", None) != 0.002
@@ -542,6 +579,8 @@ def _fast_step_natupy_model(
 ) -> list[dict[str, tuple[float, float, float]]]:
     """Vectorized NumPy/SciPy exact stepper for natupy.SwayModel (<1e-15 m vs m.step(), ~7x faster)."""
     n_steps = int(drives_arr.shape[0])
+    if arms_arr.ndim != 1 or int(arms_arr.shape[0]) != n_steps:
+        raise ValueError(f"arms_arr length ({arms_arr.shape}) must match drives_arr length ({n_steps})")
     if n_steps == 0:
         return []
     if drives_arr.ndim != 2 or drives_arr.shape[1] != 9 or not (dt > 0.0) or not math.isfinite(dt):
@@ -863,6 +902,8 @@ def _step_dual_from_drives(
 
     drives_arr = np.asarray(drives, dtype=np.float64)
     arms_arr = np.asarray(arms, dtype=np.float64)
+    if drives_arr.ndim == 2 and (arms_arr.ndim != 1 or int(arms_arr.shape[0]) != int(drives_arr.shape[0])):
+        raise ValueError(f"arms length ({arms_arr.shape}) must match drives length ({drives_arr.shape[0]})")
     is_symmetric_lr = bool(
         drives_arr.ndim == 2
         and drives_arr.shape[1] == 9
