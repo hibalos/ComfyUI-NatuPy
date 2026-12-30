@@ -118,7 +118,8 @@ _EN_MINOR_PATTERNS = (
     r"(?<![a-z])kindergarten(?:er)?s?(?![a-z])",
     r"(?<![a-z])highschool(?:er)?s?(?![a-z])",
     r"(?<![a-z])middleschool(?:er)?s?(?![a-z])",
-    r"(?<![a-z0-9])(?:1st|2nd|3rd|[4-9]th|1[0-2]th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)[\s-]+grade(?:r)?s?(?![a-z])(?!\s+(?:quality|material|fabric|cotton|silk|leather|steel|wood|beef|tea|coffee|optical|lens|film|cinema)\b)",
+    r"(?<![a-z0-9])(?:[4-9]th|1[0-2]th|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)[\s-]+grade(?:r)?s?(?![a-z])",
+    r"(?<![a-z0-9])(?:1st|2nd|3rd|first|second|third)[\s-]+grade(?:r)?s?(?![a-z])(?!\s+(?:quality|material|fabric)(?![a-z]))",
     r"(?<!color\s)(?<!colour\s)(?<!film\s)(?<!video\s)(?<!lut\s)(?<!lens\s)(?<!pro\s)(?<!military\s)(?<!medical\s)(?<!industrial\s)(?<!studio\s)(?<![a-z])(?:in\s+)?grade[\s-]+(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?![0-9a-z])",
     r"(?<![a-z])loli(?:s|ta|con)?(?![a-z])",
     r"(?<![a-z])shota(?:con)?(?![a-z])",
@@ -142,22 +143,22 @@ _EN_PUPIL_STUDENT_CUE_RE = re.compile(
 )
 _EN_PUPIL_PRE_STUDENT_RE = re.compile(
     r"(?:(?<![a-z0-9])(?:two|three|four|five|six|seven|eight|nine|ten|\d+|several|many|few|"
-    r"young|little|new|male|female|star|top|former)\s+$"
+    r"young|little|new|male|female|star|top|former)\s+(?:[a-z]+\s+)?$"
+    r"|(?<!eyes\s)(?<!eye\s)(?<![a-z])and\s+(?:(?:her|his|their|the)\s+)?(?:[a-z]+\s+)?$"
     r"|(?<![a-z])(?:dancing|running|walking|jogging|jumping|skipping|standing|sitting|posing|"
     r"playing|talking|chatting|smiling|laughing)\s+(?:with|beside|next\s+to|alongside)\s+"
-    r"(?:(?:her|his|their|the|some|a)\s+)?$)",
+    r"(?:(?:her|his|their|the|some|a)\s+)?(?:[a-z]+\s+)?$)",
     re.IGNORECASE,
 )
 _EN_PUPIL_PRE_OCULAR_RE = re.compile(
     r"(?:(?<![a-z])(?:eye|eyes|iris|irises|dilated|constricted|pinpoint|dark|black|wide|narrow|"
-    r"enlarged|glossy|bright|glowing|large|small|tiny|round|contracted|shining)\s+$"
+    r"enlarged|glossy|glowing)\s+$"
     r"|(?<![a-z])eyes?\s+and\s+(?:(?:her|his|their|the)\s+)?$)",
     re.IGNORECASE,
 )
 _EN_PUPIL_POST_OCULAR_RE = re.compile(
     r"^\s+(?:of\s+(?:(?:her|his|their|the)\s+)?eyes?|"
-    r"dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing)|expand(?:ed|s|ing)|"
-    r"contract(?:ed|s|ing)|widen(?:ed|s|ing)|shrink(?:s|ing)?|reflect(?:s|ed|ing))(?![a-z])",
+    r"dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing))(?![a-z])",
     re.IGNORECASE,
 )
 
@@ -314,8 +315,8 @@ _JA_MINOR_RE = re.compile(
     r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|制服の男子|女学生|男子学生|"
     r"10代|(?<![二三四五六七八九])十代|"
     r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
-    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界国市県都府町村世全年期])中[1-3](?![0-9回人日時間分秒個本枚件名])|"
-    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界国市県都府町村世全年期])中[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界])中[1-3](?![0-9回人日時間分秒個本枚件名])|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界])中[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
     r"(?<![大最極微縮])小[1-6](?![0-9回人日時間分秒個本枚件名倍])|(?<![大最極微縮])小[一二三四五六](?:生|女子|男子|女性|男性|年|の|が|、|。|\s|$)|"
     r"(?:高校|高等学校|中学校?)[1-3一二三](?:年生?)?|小学校?[1-6一二三四五六](?:年生?)?|"
     r"(?:高校|高等学校|中学校?|小学校?)の制服|赤ちゃん|"
@@ -484,7 +485,7 @@ def _normalize_for_guard(text: str) -> tuple[str, str]:
     norm = norm.translate(_HOMOGLYPH_TRANS)
     norm = _UNICODE_HYPHENS_RE.sub("-", norm)
     norm = norm.replace("_", " ")
-    norm = re.sub(r"[ \t\r\n]+", " ", norm)
+    norm = re.sub(r"\s+", " ", norm)
     def _collapse_spaced(m: re.Match[str]) -> str:
         tok = re.sub(r"[ \t.\-]+", "", m.group(0))
         low = tok.lower()
