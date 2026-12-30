@@ -80,9 +80,9 @@
       "mode": 0,
       "inputs": [
         {"name": "images", "type": "IMAGE", "link": null},
-        {"name": "enable_gate", "type": "BOOLEAN", "link": 1},
+        {"name": "enable_gate", "type": "BOOLEAN", "link": 1, "widget": {"name": "enable_gate"}},
         {"name": "track", "type": "NATUPY_TRACK", "link": 3},
-        {"name": "prompt", "type": "STRING", "link": 2}
+        {"name": "prompt", "type": "STRING", "link": 2, "widget": {"name": "prompt"}}
       ],
       "outputs": [
         {"name": "images", "type": "IMAGE", "links": [4], "slot_index": 0},
@@ -136,7 +136,7 @@
       "inputs": [
         {"name": "base_images", "type": "IMAGE", "link": 4},
         {"name": "composite_mask", "type": "MASK", "link": 5},
-        {"name": "needs_stage2", "type": "BOOLEAN", "link": 6},
+        {"name": "needs_stage2", "type": "BOOLEAN", "link": 6, "widget": {"name": "needs_stage2"}},
         {"name": "stage2_images", "type": "IMAGE", "link": null}
       ],
       "outputs": [

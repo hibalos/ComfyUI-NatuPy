@@ -1735,25 +1735,61 @@ def _analyze_single_shot(
 
         if tracks:
             # Cross-check with persistent HOG standing people outside accepted Haar tracks so a 2nd person
-            # under blue/neon/desaturated lighting (or facing away from camera) is NEVER hidden by the Haar skin check!
+            # under blue/neon/desaturated lighting (or facing away, or standing shoulder-to-shoulder)
+            # is NEVER hidden by the Haar skin check or absorbed by a single Haar track!
             hog_cross_obs, hog_cross_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
             if hog_cross_obs:
                 hc_max_stale = max(30, hog_cross_stride * 2 + 2)
                 raw_hc = _match_tracklets(hog_cross_obs, w, h, max_stale_frames=hc_max_stale)
                 pers_hc = [tr for tr in raw_hc if len(tr) >= 2]
                 hc_tracks = pers_hc if n >= 16 else raw_hc
-                extra_hog: list[list[_PersonObs]] = []
-                for tr_h in hc_tracks:
+                # Re-link temporally disjoint HOG segments of the same stationary/turning person
+                if len(hc_tracks) >= 2:
+                    hc_tracks.sort(key=lambda tr: tr[0].frame_idx)
+                    hc_relinked: list[list[_PersonObs]] = []
+                    for tr_h in hc_tracks:
+                        merged_h = False
+                        for prev_h in hc_relinked:
+                            if prev_h[-1].frame_idx < tr_h[0].frame_idx:
+                                d_h = math.hypot(
+                                    prev_h[-1].torso_xy[0] - tr_h[0].torso_xy[0],
+                                    prev_h[-1].torso_xy[1] - tr_h[0].torso_xy[1],
+                                )
+                                if d_h <= 0.08 * max(w, h):
+                                    prev_h.extend(tr_h)
+                                    prev_h.sort(key=lambda o: o.frame_idx)
+                                    merged_h = True
+                                    break
+                        if not merged_h:
+                            hc_relinked.append(list(tr_h))
+                    hc_tracks = hc_relinked
+
+                # Greedy 1-to-1 temporal matching: each Haar track may cover AT MOST ONE co-occurring HOG track,
+                # so two shoulder-to-shoulder adults within one Haar distance threshold are NEVER collapsed into one!
+                haar_fx = [float(np.median([o.torso_xy[0] for o in tr_f])) for tr_f in tracks]
+                hog_spans = [(tr_h[0].frame_idx, tr_h[-1].frame_idx) for tr_h in hc_tracks]
+                pairs: list[tuple[float, int, int]] = []
+                for hi, tr_h in enumerate(hc_tracks):
                     hx_med = float(np.median([o.torso_xy[0] for o in tr_h]))
                     bw_med = float(np.median([o.bbox[2] - o.bbox[0] for o in tr_h]))
-                    covered = False
-                    for tr_f in tracks:
-                        fx_med = float(np.median([o.torso_xy[0] for o in tr_f]))
-                        if abs(hx_med - fx_med) <= max(0.60 * bw_med, 0.14 * w):
-                            covered = True
-                            break
-                    if not covered:
-                        extra_hog.append(tr_h)
+                    thresh = max(0.60 * bw_med, 0.14 * w)
+                    for fi, fx_med in enumerate(haar_fx):
+                        dist_x = abs(hx_med - fx_med)
+                        if dist_x <= thresh:
+                            pairs.append((dist_x, hi, fi))
+                pairs.sort(key=lambda item: item[0])
+                matched_hog: set[int] = set()
+                haar_covered_spans: list[list[tuple[int, int]]] = [[] for _ in tracks]
+                for _, hi, fi in pairs:
+                    if hi in matched_hog:
+                        continue
+                    hs, he = hog_spans[hi]
+                    if any(not (he < cs or hs > ce) for cs, ce in haar_covered_spans[fi]):
+                        continue
+                    matched_hog.add(hi)
+                    haar_covered_spans[fi].append((hs, he))
+
+                extra_hog = [tr_h for hi, tr_h in enumerate(hc_tracks) if hi not in matched_hog]
                 if extra_hog:
                     tracks = tracks + extra_hog
                     tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))

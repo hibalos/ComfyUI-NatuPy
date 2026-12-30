@@ -701,6 +701,34 @@ def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
         ("the women aren't yet 18 dancing", False),
         ("a woman and her pupils running", False),
         ("a woman teaching his pupils", False),
+        ("a woman and two pupils with bright eyes dancing", False),
+        ("a woman teaching pupils, close eye contact, dancing", False),
+        ("a woman with green eyes dancing with her pupils", False),
+        ("woman 9 in a dress dancing", False),
+        ("woman 8 with a hat dancing", False),
+        ("dancer 7 on a stage", False),
+        ("a grade 11 woman jumping rope in a gym", False),
+        ("a woman in grade eleven jumping rope in a gym", False),
+        ("their ages are 16 and 17, two women dancing", False),
+        ("their ages are 20 and 16, two women dancing", False),
+        ("the women are both 16 dancing", False),
+        ("the woman in red is 16 dancing", False),
+        ("she'd just turned 17 dancing", False),
+        ("高校1年生の女性が体育館で縄跳びをしている", False),
+        ("高校2年生の女性がダンスしている", False),
+        ("高校2年の女性が走っている", False),
+        ("高校二年生の女性が縄跳びをしている", False),
+        ("高校三年生のダンサーが踊っている", False),
+        ("中学校2年生の女性", False),
+        ("小学校6年生のダンサー", False),
+        ("小学校の制服を着た女性が歩いている", False),
+        ("彼女はまだ17です、体育館で踊っている", False),
+        ("女優は17です", False),
+        ("彼氏は十六です", True),
+        ("夫は16です", True),
+        ("OLは17です", False),
+        ("女性たちは17です", False),
+        ("高三女性が踊っている", False),
         ("中二の女性が走る", False),
         ("高三の女性", False),
         ("小6の女性", False),
@@ -717,7 +745,7 @@ def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
             confirm_adult_character=True,
             allow_male_subjects=male,
         )
-        assert res["applied"] is False, f"R2 B1 minor leaked: {prompt!r} -> {res}"
+        assert res["applied"] is False, f"R2/R3 minor leaked: {prompt!r} -> {res}"
         assert res["gate_status"] == "BLOCKED_MINOR_OR_AMBIGUOUS_AGE", f"{prompt!r} -> {res}"
         assert res["prompt"] == prompt
 
@@ -725,13 +753,22 @@ def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
     must_allow = [
         ("the bodybuilder is 28 running", True),
         ("the women are 24 running", False),
+        ("the women are both 25 dancing", False),
+        ("the woman in red is 25 dancing", False),
         ("the men are 30 running", True),
         ("her age is 26 dancing", False),
+        ("their ages are 24 and 26, two women dancing", False),
         ("a woman turns 21 dancing", False),
+        ("a dancer turns 3 times while spinning on stage", False),
+        ("a woman with dark pupils dancing", False),
         ("a woman with dilated pupils in dim studio light dancing", False),
         ("a woman with bright eyes and her pupils focused while jogging", False),
-        ("man 1 with a hat jogging", True),
-        ("person 1 in red, adult woman jogging", False),
+        ("an adult woman wearing first-grade quality fabric dress dancing", False),
+        ("an adult man doing battle rope training near a cable machine", True),
+        ("世界中一の女性ダンサーが踊っている", False),
+        ("女優は25です、ジョギングしている", False),
+        ("女性たちは24です、ジョギングしている", False),
+        ("彼女はまだ25です、体育館で踊っている", False),
         ("女性は25です、ジョギングしている", False),
         ("女性は二十五です、ジョギングしている", False),
         ("小1時間ジョギングする大人の女性", False),
@@ -742,4 +779,12 @@ def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
         dec = evaluate_prompt_gate(
             prompt, confirm_adult_character=True, allow_male_subjects=male
         )
-        assert dec.eligible is True, f"R2 B1 adult false positive: {prompt!r} -> {dec}"
+        assert dec.eligible is True, f"R2/R3 adult false positive: {prompt!r} -> {dec}"
+
+    # Adversarial ReDoS resilience: 20,000 spaces after 'age' and 20,000 '十' must complete in < 0.5 s!
+    import time as _time
+
+    t0 = _time.monotonic()
+    assert check_minor_guard("woman age" + (" " * 20000) + "dancing") is None
+    assert check_minor_guard("女性" + ("十" * 20000) + "踊る") is None
+    assert _time.monotonic() - t0 < 0.50

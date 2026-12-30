@@ -48,7 +48,7 @@ All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-
 ### 1. Continuous Volume Sweep (`0.0 → 984.55 mL`, Side Jump Rope)
 - **`0 mL` (`residual`, default)**: actively counter-dampens existing Stage-1 bounce toward zero (including inside `per_track_volumes_json`).
 - **`0 mL` (`additive`)**: bit-identical passthrough (`0.0 px` added; useful in `per_track_volumes_json` to leave a track completely untouched).
-- **`100 → 984.55 mL` (`none`)**: strictly monotonic effective pixel amplitude and visual ROI shift with smooth silhouette preservation (`det J >= 0.20`, `outside_mask = 0.0000`).
+- **`100 → 984.55 mL` (`none`)**: strictly monotonic `p95` visual ROI shift (`0.0 → 4.3 → 9.4 → 15.2 → 18.9 → 20.4`) with `det J >= 0.20`-bounded peak pixel displacement (`eff` saturates near `32.5 / 31.5 px` at `743.54–984.55 mL` to prevent fold-over) and `outside_mask = 0.0000`.
 
 ![0 to 984.55 mL Side-View Zoomed Sweep](docs/verification_0_to_985ml_sweep.png)
 

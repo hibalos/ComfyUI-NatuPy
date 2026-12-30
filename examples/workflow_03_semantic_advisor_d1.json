@@ -129,7 +129,7 @@
       "inputs": [
         {"name": "base_images", "type": "IMAGE", "link": 4},
         {"name": "composite_mask", "type": "MASK", "link": 5},
-        {"name": "needs_stage2", "type": "BOOLEAN", "link": 6},
+        {"name": "needs_stage2", "type": "BOOLEAN", "link": 6, "widget": {"name": "needs_stage2"}},
         {"name": "stage2_images", "type": "IMAGE", "link": null}
       ],
       "outputs": [

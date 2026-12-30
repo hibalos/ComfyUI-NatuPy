@@ -2146,3 +2146,58 @@ def test_v021_r2_b2_haar_skin_filter_never_hides_colored_or_desaturated_second_p
     monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_left_plus_1f_noise)
     tr_single = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
     assert tr_single.has_eligible_subject is True and tr_single.shots[0].person_count == 1
+
+    # 4. R3 B2: Two close shoulder-to-shoulder HOG people BOTH inside ONE Haar track's distance threshold
+    # (1-to-1 per-frame matching MUST NOT allow one Haar track to absorb both co-occurring HOG adults!)
+    def _hog_two_close_inside_threshold(shot_u8, view_hint="auto"):
+        nf = shot_u8.shape[0]
+        obs = [[] for _ in range(nf)]
+        for i in range(0, nf, 4):
+            # Person #0 at x=152 (dist=2 px from Haar x=150), Person #1 at x=228 (dist=78 px <= 0.14*640=89.6 px!)
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(95.0, 35.0, 210.0, 300.0),
+                    torso_xy=(152.0, 142.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.72,
+                    method="opencv_hog",
+                )
+            )
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(172.0, 35.0, 285.0, 300.0),
+                    torso_xy=(228.0, 142.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.72,
+                    method="opencv_hog",
+                )
+            )
+        return (obs, 4)
+
+    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_two_close_inside_threshold)
+    tr_close = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
+    assert tr_close.has_eligible_subject is False
+    assert tr_close.shots[0].person_count == 2
+    assert "MULTI_PERSON" in tr_close.reason
+
+    r_close = warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        multi_person_mode="skip_if_multiple",
+    )
+    assert r_close.applied is False and "MULTI_PERSON" in r_close.reason
+    assert np.array_equal(r_close.images_rgb, frames)
+
+    # Still frame (1f) with two close HOG people inside one Haar threshold also fails closed!
+    tr_close_1f = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1)
+    assert tr_close_1f.has_eligible_subject is False and tr_close_1f.shots[0].person_count == 2

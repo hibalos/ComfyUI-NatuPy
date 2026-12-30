@@ -118,8 +118,8 @@ _EN_MINOR_PATTERNS = (
     r"(?<![a-z])kindergarten(?:er)?s?(?![a-z])",
     r"(?<![a-z])highschool(?:er)?s?(?![a-z])",
     r"(?<![a-z])middleschool(?:er)?s?(?![a-z])",
-    r"(?<![a-z0-9])(?:1st|2nd|3rd|[4-9]th|1[0-2]th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)[\s-]+grade(?:r)?s?(?![a-z])",
-    r"(?<![a-z])in\s+grade[\s-]+(?:[1-9]|1[0-2])(?![0-9a-z])",
+    r"(?<![a-z0-9])(?:1st|2nd|3rd|[4-9]th|1[0-2]th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)[\s-]+grade(?:r)?s?(?![a-z])(?!\s+(?:quality|material|fabric|cotton|silk|leather|steel|wood|beef|tea|coffee|optical|lens|film|cinema)\b)",
+    r"(?<!color\s)(?<!colour\s)(?<!film\s)(?<!video\s)(?<!lut\s)(?<!lens\s)(?<!pro\s)(?<!military\s)(?<!medical\s)(?<!industrial\s)(?<!studio\s)(?<![a-z])(?:in\s+)?grade[\s-]+(?:[1-9]|1[0-2]|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?![0-9a-z])",
     r"(?<![a-z])loli(?:s|ta|con)?(?![a-z])",
     r"(?<![a-z])shota(?:con)?(?![a-z])",
     r"(?<![a-z])girls?(?![a-z])",
@@ -132,21 +132,48 @@ _EN_MINOR_PATTERNS = (
 )
 _EN_MINOR_RE = re.compile("|".join(_EN_MINOR_PATTERNS), re.IGNORECASE)
 
-# Block "pupil"/"pupils" as a student term while sparing anatomical eye context ONLY when
-# an explicit ocular cue ("eye", "iris", "dilated", etc.) appears nearby (never blanket "her/his pupils"!).
+# Block "pupil"/"pupils" as a student term while sparing strictly local anatomical eye usage
+# ("dilated pupils", "dark pupils", "eyes and her pupils"). Student cues ALWAYS override eye words.
 _EN_PUPIL_BARE_RE = re.compile(r"(?<![a-z])pupils?(?![a-z])", re.IGNORECASE)
-_EN_EYE_CONTEXT_RE = re.compile(
-    r"(?<![a-z])(?:eyes?|iris(?:es)?|eyelids?|eyelash(?:es)?|corneas?|retinas?|sclera|"
-    r"dilated|constricted|pinpoint|eyeballs?)(?![a-z])",
+_EN_PUPIL_STUDENT_CUE_RE = re.compile(
+    r"(?<![a-z])(?:teach(?:ing|er|ers|es)?|taught|tutor(?:ing|s)?|instruct(?:ing|or|ors)?|"
+    r"mentor(?:ing|s)?|coach(?:ing)?|school|classroom|lessons?|homework|students?)(?![a-z])",
+    re.IGNORECASE,
+)
+_EN_PUPIL_PRE_STUDENT_RE = re.compile(
+    r"(?:(?<![a-z0-9])(?:two|three|four|five|six|seven|eight|nine|ten|\d+|several|many|few|"
+    r"young|little|new|male|female|star|top|former)\s+$"
+    r"|(?<![a-z])(?:dancing|running|walking|jogging|jumping|skipping|standing|sitting|posing|"
+    r"playing|talking|chatting|smiling|laughing)\s+(?:with|beside|next\s+to|alongside)\s+"
+    r"(?:(?:her|his|their|the|some|a)\s+)?$)",
+    re.IGNORECASE,
+)
+_EN_PUPIL_PRE_OCULAR_RE = re.compile(
+    r"(?:(?<![a-z])(?:eye|eyes|iris|irises|dilated|constricted|pinpoint|dark|black|wide|narrow|"
+    r"enlarged|glossy|bright|glowing|large|small|tiny|round|contracted|shining)\s+$"
+    r"|(?<![a-z])eyes?\s+and\s+(?:(?:her|his|their|the)\s+)?$)",
+    re.IGNORECASE,
+)
+_EN_PUPIL_POST_OCULAR_RE = re.compile(
+    r"^\s+(?:of\s+(?:(?:her|his|their|the)\s+)?eyes?|"
+    r"dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing)|expand(?:ed|s|ing)|"
+    r"contract(?:ed|s|ing)|widen(?:ed|s|ing)|shrink(?:s|ing)?|reflect(?:s|ed|ing))(?![a-z])",
     re.IGNORECASE,
 )
 
 
 def _check_pupil_minor(text: str) -> str | None:
     for m in _EN_PUPIL_BARE_RE.finditer(text):
-        win = text[max(0, m.start() - 45) : min(len(text), m.end() + 45)]
-        if not _EN_EYE_CONTEXT_RE.search(win):
+        win = text[max(0, m.start() - 50) : min(len(text), m.end() + 50)]
+        if _EN_PUPIL_STUDENT_CUE_RE.search(win):
             return f"minor_term:{m.group(0)}"
+        pre = text[max(0, m.start() - 40) : m.start()]
+        post = text[m.end() : min(len(text), m.end() + 40)]
+        if _EN_PUPIL_PRE_STUDENT_RE.search(pre):
+            return f"minor_term:{m.group(0)}"
+        if _EN_PUPIL_PRE_OCULAR_RE.search(pre) or _EN_PUPIL_POST_OCULAR_RE.search(post):
+            continue
+        return f"minor_term:{m.group(0)}"
     return None
 
 # Under-18 ordinal birthdays (e.g. "his 16th birthday", "her seventeenth birthday"); 18th+ still allowed
@@ -174,28 +201,29 @@ _EN_BABY_WORD_RE = re.compile(
 # Shared non-age units and age-qualifying adverbs
 _NON_AGE_UNITS = (
     r"(?:%|(?:fps|hz|khz|mhz|mm|cm|m|meters|metres|km|px|pixels|s|secs?|seconds|mins?|minutes|hrs?|hours|"
-    r"ms|ft|feet|inches|kg|lbs?|g|ml|percent|degrees|deg|"
+    r"ms|ft|feet|inches|kg|lbs?|g|ml|percent|degrees|deg|times?|"
     r"frames(?!\s+(?:her|his|the|a|an|my|its|their|this|that|both|all|two|one)(?![a-z]))|"
     r"steps(?=\s+(?:from|away|behind|ahead|apart|above|below)(?![a-z]))|"
     r"shots|k|p)(?![a-z]))"
 )
 _EN_AGE_ADV = (
-    r"(?:only|just|now|barely|still|almost|nearly|about|around|recently|"
+    r"(?:only|just|now|barely|still|almost|nearly|about|around|recently|both|all|"
     r"currently|exactly|actually|already|really|merely|roughly|approximately)"
 )
 
-# Explicit numeric ages < 18 in English (including plurals, "17 years of age", "age-17", "her age is 16")
+# Explicit numeric ages < 18 in English (including plurals, "17 years of age", "age-17", "her age is 16", "their ages are 16")
 _EN_AGE_RE = re.compile(
     rf"(?:(?<![a-z0-9])(\d{{1,2}})\s*[-]?\s*(?:years?\s+of\s+age|years?[\s-]+olds?|yrs?[\s-]+olds?|yr[\s-]+olds?|yrs|yo|y\.o\.?|y/o)(?![a-z0-9])"
     rf"|(?<![a-z0-9])(\d{{1,2}})y(?![a-z0-9])"
-    rf"|(?<![a-z])age(?:d)?\s*[-:=,\s]\s*(\d{{1,2}})(?![0-9])"
-    rf"|(?<![a-z])age\s+(?:is|was|becomes?)\s+(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?![0-9:]|\s*(?:days?|weeks?|months?|centur(?:y|ies)|{_NON_AGE_UNITS})))",
+    rf"|(?<![a-z])age(?:d)?(?:\s*[-:=,]\s*|\s+)(\d{{1,2}})(?![0-9])"
+    rf"|(?<![a-z])ages?\s+(?:is|was|are|were|becomes?)\s+(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?![0-9:]|\s*(?:days?|weeks?|months?|centur(?:y|ies)|{_NON_AGE_UNITS})))",
     re.IGNORECASE,
 )
 
-# Age ranges: "aged between 15 and 17", "ages 14 to 17", "ages 14-17", "age 15-17"
+# Age ranges & plural age pairs: "aged between 15 and 17", "ages 14 to 17", "their ages are 16 and 17", "their ages are 20 and 16"
 _EN_AGE_RANGE_RE = re.compile(
-    r"(?<![a-z])(?:aged\s+between|ages?\s+(?:between\s+)?)\s*(\d{1,2})\s*(?:to|and|-)\s*(\d{1,2})(?![0-9])",
+    rf"(?:(?<![a-z])(?:aged\s+between|ages?\s+(?:between\s+)?)\s*(\d{{1,2}})\s*(?:to|and|-)\s*(\d{{1,2}})(?![0-9])"
+    rf"|(?<![a-z])ages?\s+(?:are|were)\s+(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})\s*(?:to|and|or|-|,)\s*(\d{{1,2}})(?![0-9]))",
     re.IGNORECASE,
 )
 
@@ -212,22 +240,22 @@ _EN_HUMAN_AGE_NOUN = (
     r"player(?:s)?|partner(?:s)?|friend(?:s)?|student(?:s)?|worker(?:s)?)"
 )
 _EN_AGE_SUBJECT = rf"(?:she|he|they|who|{_EN_HUMAN_AGE_NOUN})"
+_EN_SUBJ_PREP = r"(?:\s+(?:in|with|wearing|on|at|from|by|near)\s+[a-z0-9-]+(?:\s+[a-z0-9-]+){0,3})?"
 _EN_AGE_LINK = (
     rf"(?:"
     rf"(?:['’]s|['’]re|\s+(?:is|was|are|were))(?:\s+{_EN_AGE_ADV}){{0,2}}(?:\s+(?:turned|turning))?"
-    rf"|\s+(?:has|had|have)(?:\s+{_EN_AGE_ADV}){{0,2}}\s+turned"
+    rf"|(?:['’]d|\s+(?:has|had|have))(?:\s+{_EN_AGE_ADV}){{0,2}}\s+turned"
     rf"|\s+(?:{_EN_AGE_ADV}\s+){{0,2}}(?:turns|turned|turning|of)"
     rf")"
     rf"(?:\s+{_EN_AGE_ADV}){{0,2}}"
 )
 _EN_SUBJECT_IS_AGE_RE = re.compile(
-    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_AGE_LINK}\s+(\d{{1,2}})(?![0-9:]|\s*{_NON_AGE_UNITS})",
+    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_SUBJ_PREP}{_EN_AGE_LINK}\s+(\d{{1,2}})(?![0-9:]|\s*{_NON_AGE_UNITS})",
     re.IGNORECASE,
 )
 _EN_SUBJECT_BARE_AGE_RE = re.compile(
     rf"(?:(?<![a-z]){_EN_HUMAN_AGE_NOUN}\s+(\d{{1,2}})\s+"
-    rf"(?:dancing|running|jumping|jogging|walking|posing|standing|smiling|wearing|skipping|exercising|training)(?![a-z])"
-    rf"|(?<![a-z]){_EN_HUMAN_AGE_NOUN}\s+(1[0-7])\s+(?:in|at|on|with)(?![a-z])"
+    rf"(?:dancing|running|jumping|jogging|walking|posing|standing|smiling|wearing|skipping|exercising|training|in|at|on|with)(?![a-z])"
     rf"|(?<![a-z0-9])(\d{{1,2}})[\s-]+years?\s+{_EN_HUMAN_AGE_NOUN}(?![a-z]))",
     re.IGNORECASE,
 )
@@ -255,13 +283,13 @@ _EN_SPELLED_AGE_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_SPELLED_AGED_RE = re.compile(
-    rf"(?<![a-z])(?:age(?:d)?\s*[-:=,\s]\s*|age\s+(?:is|was|becomes?)\s+(?:{_EN_AGE_ADV}\s+){{0,2}})"
+    rf"(?<![a-z])(?:age(?:d)?(?:\s*[-:=,]\s*|\s+)|ages?\s+(?:is|was|are|were|becomes?)\s+(?:{_EN_AGE_ADV}\s+){{0,2}})"
     rf"(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_UNDER18_WORDS})"
     rf"(?![a-z]|\s*(?:days?|weeks?|months?|centur(?:y|ies)|{_NON_AGE_UNITS}))",
     re.IGNORECASE,
 )
 _EN_SPELLED_IS_RE = re.compile(
-    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_AGE_LINK}\s+"
+    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_SUBJ_PREP}{_EN_AGE_LINK}\s+"
     rf"(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_11_17_WORDS})(?![a-z]|\s*{_NON_AGE_UNITS})",
     re.IGNORECASE,
 )
@@ -285,30 +313,36 @@ _JA_MINOR_RE = re.compile(
     r"子ども|子供|こども|未成年|思春期|幼女|女児|男児|少女|美少女|少年|坊や|ぼっちゃん|"
     r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|制服の男子|女学生|男子学生|"
     r"10代|(?<![二三四五六七八九])十代|"
-    r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|年|校|の|が|、|。|\s|$)|"
-    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮])中[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![画空背途真最地海山街室屋劇道面像体幕録撮])中[一二三](?:生|女子|男子|年|校|の|が|、|。|\s|$)|"
-    r"(?<![大最極微縮])小[1-6](?![0-9回人日時間分秒個本枚件名倍])|(?<![大最極微縮])小[一二三四五六](?:生|女子|男子|年|の|が|、|。|\s|$)|"
-    r"中学[1-3一二三](?:年生?)?|小学[1-6一二三四五六](?:年生?)?|"
-    r"高校の制服|中学校の制服|赤ちゃん|"
+    r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界国市県都府町村世全年期])中[1-3](?![0-9回人日時間分秒個本枚件名])|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界国市県都府町村世全年期])中[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
+    r"(?<![大最極微縮])小[1-6](?![0-9回人日時間分秒個本枚件名倍])|(?<![大最極微縮])小[一二三四五六](?:生|女子|男子|女性|男性|年|の|が|、|。|\s|$)|"
+    r"(?:高校|高等学校|中学校?)[1-3一二三](?:年生?)?|小学校?[1-6一二三四五六](?:年生?)?|"
+    r"(?:高校|高等学校|中学校?|小学校?)の制服|赤ちゃん|"
     r"しょうじょ|しょうねん|ちゅうがくせい|こうこうせい|しょうがくせい|おんなのこ|おとこのこ|ようじ|だんじ|ぼうや|"
     r"(?<![ァ-ヶー])ロリ|ショタ|(?<![ァ-ヶー])ティーン)"
 )
 # ASCII JS/JC/JK/DK must NOT match inside English words like JSON, JSX, JQuery, JDK
 _JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(?:JS|JC|JK|DK)(?![A-Za-z])")
 _JA_AGE_RE = re.compile(r"(?:(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)|年齢\s*(?:は|[:=：])?\s*(\d{1,2})(?![0-9]))")
-_JA_COPULA_SUBJECT = r"(?:女性|彼女|お姉さん|男性|彼|お兄さん|私|僕|俺|モデル|ダンサー|ランナー|アスリート|人物|キャラ(?:クター)?|人)"
+_JA_COPULA_SUBJECT = (
+    r"(?:女性|お姉さん|彼女|女子大生|OL|婦人|夫人|女優|メイド|花嫁|妻|母|ママ|"
+    r"男性|おじさん|お兄さん|彼氏|彼|夫|紳士|青年|メンズ|私|僕|俺|"
+    r"モデル|ダンサー|ランナー|アスリート|アイドル|ナース|人物|キャラ(?:クター)?|人)(?:たち|達|ら)?"
+)
+_JA_COPULA_ADV = r"(?:(?:まだ|もうすぐ|今|いま|ただいま|たった|やっと|ようやく|ちょうど|現在|実は)\s*)?"
 _JA_NON_AGE_UNIT = r"(?:人|回|日|時|分|秒|個|本|枚|件|名|倍|番|位|メートル|センチ|キロ|cm|mm|m|kg|ml|fps|px|%|度)"
 _JA_COPULA_AGE_RE = re.compile(
-    rf"{_JA_COPULA_SUBJECT}\s*(?:は|が)\s*(\d{{1,2}})\s*(?:です|だ|になる|になった)(?!\s*{_JA_NON_AGE_UNIT})"
+    rf"{_JA_COPULA_SUBJECT}\s*(?:は|が)\s*{_JA_COPULA_ADV}(\d{{1,2}})\s*(?:です|だ|になる|になった)(?!\s*{_JA_NON_AGE_UNIT})"
 )
 _JA_COPULA_KANJI_AGE_RE = re.compile(
-    rf"{_JA_COPULA_SUBJECT}\s*(?:は|が)\s*([〇零一二三四五六七八九十]+)\s*(?:です|だ|になる|になった)(?!\s*{_JA_NON_AGE_UNIT})"
+    rf"{_JA_COPULA_SUBJECT}\s*(?:は|が)\s*{_JA_COPULA_ADV}([〇零一二三四五六七八九十]{{1,6}})\s*(?:です|だ|になる|になった)(?!\s*{_JA_NON_AGE_UNIT})"
 )
-_JA_NENREI_KANJI_RE = re.compile(r"年齢\s*(?:は|[:=：])?\s*([〇零一二三四五六七八九十]+)")
+_JA_NENREI_KANJI_RE = re.compile(r"年齢\s*(?:は|[:=：])?\s*([〇零一二三四五六七八九十]{1,6})")
 _JA_MIMAN_NUM_RE = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)?\s*未満")
-_JA_MIMAN_KANJI_RE = re.compile(r"([〇零一二三四五六七八九十]+)\s*(?:歳|才|さい)?\s*未満")
-# Maximal contiguous kanji numeral run before 歳/才/さい so 二十八歳 parses completely as 28 (NOT 8!)
-_JA_KANJI_AGE_RUN_RE = re.compile(r"([〇零一二三四五六七八九十]+)\s*(?:歳|才|さい)")
+_JA_MIMAN_KANJI_RE = re.compile(r"([〇零一二三四五六七八九十]{1,6})\s*(?:歳|才|さい)?\s*未満")
+# Maximal bounded kanji numeral run before 歳/才/さい so 二十八歳 parses completely as 28 (NOT 8!) without ReDoS
+_JA_KANJI_AGE_RUN_RE = re.compile(r"([〇零一二三四五六七八九十]{1,6})\s*(?:歳|才|さい)")
 
 _KANJI_DIGITS: dict[str, int] = {
     "〇": 0,
@@ -358,7 +392,7 @@ _EN_NON_HUMAN_RE = re.compile(
     r"\b(?:lion|lions|dog|dogs|puppy|cat|cats|wolf|wolves|bear|bears|tiger|tigers|horse|horses|stallion|bull|rooster|"
     r"deer|stag|fox|bird|eagle|peacock|peacocks|whale|dolphin|shark|monkey|ape|gorilla|elephant|animal|pet|"
     r"robot|robots|sculpture|sculptures|statue|statues|figurine|mannequin|action\s+figures?|"
-    r"connectors?|plugs?|sockets?|adapters?|cables?|jacks?|screws?|bolts?)\b",
+    r"connectors?|plugs?|sockets?|adapters?|(?:usb|power|audio|video|hdmi|ethernet)\s+cables?|jacks?|screws?|bolts?)\b",
     re.IGNORECASE,
 )
 
@@ -450,6 +484,7 @@ def _normalize_for_guard(text: str) -> tuple[str, str]:
     norm = norm.translate(_HOMOGLYPH_TRANS)
     norm = _UNICODE_HYPHENS_RE.sub("-", norm)
     norm = norm.replace("_", " ")
+    norm = re.sub(r"[ \t\r\n]+", " ", norm)
     def _collapse_spaced(m: re.Match[str]) -> str:
         tok = re.sub(r"[ \t.\-]+", "", m.group(0))
         low = tok.lower()
@@ -555,9 +590,9 @@ def check_minor_guard(prompt: str) -> str | None:
             return f"minor_age:{raw}"
 
     for m in _EN_AGE_RANGE_RE.finditer(norm):
-        a, b_val = int(m.group(1)), int(m.group(2))
-        if a < 18 or b_val < 18:
-            return f"minor_age_range:{a}-{b_val}"
+        nums = [int(g) for g in m.groups() if g is not None]
+        if len(nums) >= 2 and (nums[0] < 18 or nums[1] < 18):
+            return f"minor_age_range:{nums[0]}-{nums[1]}"
 
     for pat in (_EN_SUBJECT_IS_AGE_RE, _EN_SUBJECT_BARE_AGE_RE):
         for m in pat.finditer(norm):
