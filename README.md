@@ -2,7 +2,7 @@
 
 [日本語 README](README.ja.md)
 
-ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) into modern AI video generation workflows (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo, or any ComfyUI V2V pipeline).
+ComfyUI custom nodes (`v0.2.5`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) into modern AI video generation workflows (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo, or any ComfyUI V2V pipeline).
 
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
@@ -11,7 +11,7 @@ ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-m
 
 ---
 
-## Architecture (`v0.2.1` — 7 Modular Nodes)
+## Architecture (`v0.2.5` — 7 Modular Nodes)
 
 1. **Default Pure-2.5D Canonical-TPS Warp (Zero Extra Diffusion Pass)**:
    - `NatuPyTrackAndAnalyze` segments shot cuts (zero cross-cut bleed), handles multi-person fail-closed tracklet matching, detects photorealistic faces (OpenCV Haar), anime/illustration faces (bundled MIT `lbpcascade_animeface.xml` with smart weak-Haar arbitration), standing full-body subjects (HOG), and warm-brown-hair-separated skin fallbacks, estimates yaw-invariant vertical `px_per_mm`, continuous `yaw(t)`, raised-arm guards, camera-compensated 3D thorax drives, SNR-gated observed bust motion, and occlusion masks (external `MASK` or built-in yaw-ordered capsules + DIS outlier blobs).
@@ -123,11 +123,35 @@ llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \
 
 ---
 
-## Example Workflows (`examples/`)
+## Node Connection Guide (Real ComfyUI Screenshots)
 
-1. **[examples/workflow_01_gated_prompt_physics.json](examples/workflow_01_gated_prompt_physics.json)**: Auto-gated prompt enhancement + dual-side waveform preview.
-2. **[examples/workflow_02_self_refine_v2v.json](examples/workflow_02_self_refine_v2v.json)**: End-to-end `NatuPyTrackAndAnalyze -> NatuPyPhysicsWarpV2V -> NatuPyCompositeStage2` (pure-2.5D default with lazy Stage-2 hook).
-3. **[examples/workflow_03_semantic_advisor_d1.json](examples/workflow_03_semantic_advisor_d1.json)**: Adds optional CPU `NatuPySemanticAdvisor` (`d1-2B` `/v1/systemone`) ahead of `NatuPyPhysicsWarpV2V`.
+Every workflow JSON in `examples/` can be dragged and dropped straight onto the ComfyUI canvas. After verifying that your footage depicts an adult AI/CG character, toggle `confirm_adult_character` (and `confirm_generated_or_cg` on `NatuPyPhysicsWarpV2V`) to `true` before queueing.
+
+### 1. Standard V2V / Anime Self-Refine + Lazy Stage-2 Hook (Recommended)
+- **Workflow JSON**: [examples/workflow_02_self_refine_v2v.json](examples/workflow_02_self_refine_v2v.json)
+- **Wiring**:
+  1. Feed your video frames (e.g., VHS `LoadVideo` or Stage-1 `VAEDecode`) or still image (`LoadImage`) into the left **`IMAGE` Reroute**, fanning out to **both** `NatuPyTrackAndAnalyze.images` and `NatuPyPhysicsWarpV2V.images`.
+  2. Wire `NatuPyTrackAndAnalyze.track` → `NatuPyPhysicsWarpV2V.track` (auto-detects photorealistic faces, anime faces, full-body subjects, occlusion, and camera motion).
+  3. Optionally wire `NatuPyPromptGateAndInject.prompt` → `prompt` and `applied` → `enable_gate` on `NatuPyPhysicsWarpV2V` for upstream prompt gating.
+  4. Wire `NatuPyPhysicsWarpV2V` (`images`, `bust_mask`, `needs_stage2`) → `NatuPyCompositeStage2` (`base_images`, `composite_mask`, `needs_stage2`) → `PreviewImage` (or your video writer).
+  5. Leave `stage2_images` unconnected for fast default pure-2.5D mode. To enable lazy Stage-2 repair, pass `latent_mask` to your V2V sampler and connect its output to `stage2_images` *(do NOT attach `PreviewImage` directly to the lazy Stage-2 branch)*.
+
+![ComfyUI Standard V2V Node Connection Guide (workflow_02)](docs/workflow_02_v2v_connection.png)
+
+### 2. Auto-Gated Prompt Physics + Dual-Side Waveform Preview
+- **Workflow JSON**: [examples/workflow_01_gated_prompt_physics.json](examples/workflow_01_gated_prompt_physics.json)
+- **Wiring**:
+  - Top row: connect `NatuPyPromptGateAndInject.prompt` (`STRING`) to your T2V/V2V text encoder (EN/JA auto-gated visual prose with zero raw numbers).
+  - Bottom row: connect `NatuPySimulate.motion` → `NatuPyMotionPreview.motion` → `PreviewImage` to inspect the simulated response curves for any `volume_ml` and garment condition.
+
+![ComfyUI Prompt Gate and Waveform Preview Connection Guide (workflow_01)](docs/workflow_01_prompt_preview.png)
+
+### 3. Optional Zero-VRAM CPU Semantic Advisor (`LiquidAI/d1-2B`)
+- **Workflow JSON**: [examples/workflow_03_semantic_advisor_d1.json](examples/workflow_03_semantic_advisor_d1.json)
+- **Wiring**:
+  - Fan the same `IMAGE` stream into `NatuPyTrackAndAnalyze`, `NatuPySemanticAdvisor`, and `NatuPyPhysicsWarpV2V`; connect `track` to both `NatuPySemanticAdvisor` and `NatuPyPhysicsWarpV2V`, and wire `NatuPySemanticAdvisor.advice` → `NatuPyPhysicsWarpV2V.advice` (`on_unavailable="use_rules"` falls back cleanly when offline).
+
+![ComfyUI Optional CPU Semantic Advisor Connection Guide (workflow_03)](docs/workflow_03_semantic_advisor.png)
 
 ---
 

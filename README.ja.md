@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.1`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.5`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須であり、実在人物の無断加工ではなく AI 生成・CG・アニメキャラクター用途に限定されます。
@@ -34,6 +34,38 @@
 - **`NatuPyPhysicsWarpV2V`**：両側正規化 TPS ワープ（`0.0〜984.55 mL`）、`det J >= 0.2` ガード、ハイブリッド遮蔽リマップ、任意 `multi_person_mode="all_confirmed_adults"`＋人物別 `per_track_volumes_json`（例 `{"0": 0, "1": 635}`）、`bust_mask`＋`latent_mask`・`needs_stage2` 出力。
 - **`NatuPyCompositeStage2`**：ComfyUI Lazy 対応の `1x` Stage-2 色合わせ合成ノード。
 - **`NatuPyMotionPreview`**：Pure-OpenCV 3 段波形プレビュー描画ノード。
+
+---
+
+## ノード接続ガイド（ComfyUI 実画面スクショ）
+
+`examples/` 配下のワークフロー JSON は、そのまま ComfyUI のキャンバスへドラッグ＆ドロップして読み込めます。実行前に `confirm_adult_character`（および `NatuPyPhysicsWarpV2V` の `confirm_generated_or_cg`）を成人 AI／CG 映像の確認後に `true` へ切り替えてください。
+
+### 1. 基本構成：動画・アニメ自動追従ワープ ＋ 遅延 Stage-2 合成（推奨）
+- **JSON**: [examples/workflow_02_self_refine_v2v.json](examples/workflow_02_self_refine_v2v.json)
+- **接続手順**:
+  1. 左端の `IMAGE` Reroute へ、動画フレーム（VHS `LoadVideo` や T2V の `VAEDecode` 出力）または静止画（`LoadImage`）を接続し、**`NatuPyTrackAndAnalyze.images`** と **`NatuPyPhysicsWarpV2V.images`** の両方へ分岐します。
+  2. `NatuPyTrackAndAnalyze.track` → `NatuPyPhysicsWarpV2V.track`（実写顔・アニメ顔・全身・遮蔽・カメラ移動を自動解析）。
+  3. 任意で `NatuPyPromptGateAndInject` の `prompt` → `NatuPyPhysicsWarpV2V.prompt`、`applied` → `enable_gate` を接続するとプロンプト側からも自動ゲート連動します。
+  4. `NatuPyPhysicsWarpV2V` の `images` / `bust_mask` / `needs_stage2` → `NatuPyCompositeStage2` の `base_images` / `composite_mask` / `needs_stage2` → `PreviewImage`（または動画保存ノード）へ接続します。
+  5. **通常は `stage2_images` 未接続のまま（純 2.5D 高速モード）で完結**します。Stage-2 V2V サンプラーを繋ぐ場合のみ `latent_mask` をサンプラーへ渡し、その出力を `stage2_images` へ接続してください（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください）。
+
+![ComfyUI 標準 V2V ノード接続例（workflow_02）](docs/workflow_02_v2v_connection.png)
+
+### 2. プロンプト自動強化 ＋ 両側波形プレビュー
+- **JSON**: [examples/workflow_01_gated_prompt_physics.json](examples/workflow_01_gated_prompt_physics.json)
+- **接続手順**:
+  - 上段：`NatuPyPromptGateAndInject.prompt`（`STRING`）をお使いの T2V／V2V テキストエンコーダーへ接続（日英自動判定・生数値ゼロの映像表現へ変換）。
+  - 下段：`NatuPySimulate.motion` → `NatuPyMotionPreview.motion` → `PreviewImage` で指定 `mL`・衣装条件の物理応答波形を事前確認できます。
+
+![ComfyUI プロンプト連携・波形プレビュー接続例（workflow_01）](docs/workflow_01_prompt_preview.png)
+
+### 3. 任意オプション：ゼロ VRAM CPU アドバイザー（`d1-2B`）連携
+- **JSON**: [examples/workflow_03_semantic_advisor_d1.json](examples/workflow_03_semantic_advisor_d1.json)
+- **接続手順**:
+  - `IMAGE` を `NatuPyTrackAndAnalyze`・`NatuPySemanticAdvisor`・`NatuPyPhysicsWarpV2V` の 3 ノードへ分岐し、`NatuPyTrackAndAnalyze.track` を `NatuPySemanticAdvisor.track` と `NatuPyPhysicsWarpV2V.track` へ、`NatuPySemanticAdvisor.advice` を `NatuPyPhysicsWarpV2V.advice` へ接続します（未起動時は `use_rules` で無劣化フォールバック）。
+
+![ComfyUI 任意 CPU アドバイザー連携例（workflow_03）](docs/workflow_03_semantic_advisor.png)
 
 ---
 
