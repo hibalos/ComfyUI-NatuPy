@@ -511,7 +511,7 @@ def _detect_haar_shot(
     n, h, w = shot_frames_u8.shape[:3]
     sample_ids = np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int))
     sample_stride = int(np.max(np.diff(sample_ids))) if len(sample_ids) >= 2 else 1
-    min_sz = (max(32, int(min(h, w) * 0.07)), max(32, int(min(h, w) * 0.07)))
+    min_sz = (max(20, int(min(h, w) * 0.04)), max(20, int(min(h, w) * 0.04)))
 
     obs_by_frame: list[list[_PersonObs]] = [[] for _ in range(n)]
     any_found = False
@@ -572,6 +572,96 @@ def _detect_haar_shot(
     return (obs_by_frame if any_found else [], sample_stride)
 
 
+def _detect_hog_people_shot(
+    shot_frames_u8: np.ndarray,
+    view_hint: str,
+) -> tuple[list[list[_PersonObs]], int]:
+    """Tier 2.5: Built-in OpenCV HOG standing full-body detector sampled across a shot.
+
+    Uses zero external XMLs, links tracks across sampled frames so multi-person full-body shots
+    and 180-degree turns stay drift-free, and requires temporal persistence on long shots so
+    close-up / half-body shots cleanly fall through to Tier 3 skin/face tracking.
+    """
+    if not hasattr(cv2, "HOGDescriptor") or not hasattr(cv2, "HOGDescriptor_getDefaultPeopleDetector"):
+        return ([], 1)
+    n, h, w = shot_frames_u8.shape[:3]
+    if h < 180 or w < 180:
+        return ([], 1)
+
+    hog = cv2.HOGDescriptor()
+    hog.setSVMDetector(cv2.HOGDescriptor_getDefaultPeopleDetector())
+
+    sample_ids = np.unique(np.linspace(0, n - 1, min(n, 9), dtype=int))
+    sample_stride = int(np.max(np.diff(sample_ids))) if len(sample_ids) >= 2 else 1
+    obs_by_frame: list[list[_PersonObs]] = [[] for _ in range(n)]
+    frames_with_hits = 0
+
+    for idx in sample_ids:
+        frame = shot_frames_u8[int(idx)]
+        rects, weights = hog.detectMultiScale(frame, winStride=(8, 8), padding=(8, 8), scale=1.05)
+        if len(rects) == 0:
+            continue
+
+        raw: list[tuple[float, int, int, int, int]] = []
+        for r, wt in zip(rects, weights):
+            score = float(wt)
+            bx, by, bw, bh = int(r[0]), int(r[1]), int(r[2]), int(r[3])
+            if score < 0.85 or bh < int(0.45 * h):
+                continue
+            aspect = bw / max(bh, 1)
+            if not (0.25 <= aspect <= 0.72):
+                continue
+            raw.append((score, bx, by, bw, bh))
+        if not raw:
+            continue
+
+        # NMS by confidence score
+        raw.sort(key=lambda t: t[0], reverse=True)
+        kept: list[tuple[float, int, int, int, int]] = []
+        for cand in raw:
+            cb = (float(cand[1]), float(cand[2]), float(cand[1] + cand[3]), float(cand[2] + cand[4]))
+            if all(_box_iou(cb, (float(k[1]), float(k[2]), float(k[1] + k[3]), float(k[2] + k[4]))) < 0.35 for k in kept):
+                kept.append(cand)
+
+        frame_cands: list[_PersonObs] = []
+        for score, bx, by, bw, bh in kept:
+            # Confirm upper body has real texture / head-region structure (rejects flat background false positives)
+            uy0, uy1 = max(0, by), min(h, by + int(0.40 * bh))
+            ux0, ux1 = max(0, bx), min(w, bx + bw)
+            upper_gray = cv2.cvtColor(frame[uy0:uy1, ux0:ux1], cv2.COLOR_RGB2GRAY)
+            if upper_gray.size < 400 or float(np.std(upper_gray)) < 14.0:
+                continue
+
+            va = "front" if view_hint == "auto" else view_hint
+            yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
+            # HOG pedestrian boxes include ~10% top/bottom padding around a standing adult (~1650 mm)
+            ppm = float(np.clip((0.85 * bh) / 1650.0, 0.16, 2.2))
+            thorax_x = float(bx + 0.50 * bw)
+            thorax_y = float(by + 0.23 * bh)
+            bbox = (float(bx), float(by), float(bx + bw), float(by + bh))
+            frame_cands.append(
+                _PersonObs(
+                    frame_idx=int(idx),
+                    bbox=bbox,
+                    torso_xy=(thorax_x, thorax_y),
+                    anchor_type="thorax_midline",
+                    px_per_mm=ppm,
+                    yaw_rad=yaw,
+                    confidence=min(0.88, 0.65 + 0.15 * score),
+                    method="opencv_hog",
+                )
+            )
+        if frame_cands:
+            frames_with_hits += 1
+            frame_cands.sort(key=lambda c: c.torso_xy[0])
+            obs_by_frame[int(idx)] = frame_cands
+
+    min_hit_frames = max(1, int(math.ceil(0.45 * len(sample_ids)))) if len(sample_ids) >= 4 else 1
+    if frames_with_hits < min_hit_frames:
+        return ([], sample_stride)
+    return (obs_by_frame, sample_stride)
+
+
 def _detect_skin_heuristic_shot(
     shot_frames_u8: np.ndarray,
     view_hint: str,
@@ -607,21 +697,24 @@ def _detect_skin_heuristic_shot(
         mot_thr = max(10.0, min(22.0, float(np.percentile(t_std, 35)) * 3.0))
         fg_motion = (t_std > mot_thr).astype(np.uint8) * 255
         fg_motion = cv2.morphologyEx(fg_motion, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
-        fg_mask = fg_motion if int((fg_motion > 0).sum()) > int(0.01 * h * w) else fg_color
+        mot_frac = float((fg_motion > 0).mean())
+        # Fall back to fg_color if static (<0.8% moving) OR heavy camera drift (>65% moving)
+        fg_mask = fg_motion if (0.008 < mot_frac < 0.65) else fg_color
     else:
         fg_mask = fg_color
 
     skin_fg = cv2.bitwise_and(skin, fg_mask)
     head_zone = np.zeros_like(skin_fg)
-    head_zone[int(0.03 * h) : int(0.58 * h), int(0.08 * w) : int(0.92 * w)] = skin_fg[
-        int(0.03 * h) : int(0.58 * h), int(0.08 * w) : int(0.92 * w)
+    head_zone[int(0.02 * h) : int(0.58 * h), int(0.06 * w) : int(0.94 * w)] = skin_fg[
+        int(0.02 * h) : int(0.58 * h), int(0.06 * w) : int(0.94 * w)
     ]
-    k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    head_zone = cv2.morphologyEx(head_zone, cv2.MORPH_OPEN, k)
-    head_zone = cv2.morphologyEx(head_zone, cv2.MORPH_CLOSE, k)
+    k_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    head_zone = cv2.morphologyEx(head_zone, cv2.MORPH_OPEN, k_open)
+    head_zone = cv2.morphologyEx(head_zone, cv2.MORPH_CLOSE, k_close)
 
-    num_l, _, stats, centroids = cv2.connectedComponentsWithStats(head_zone, connectivity=8)
-    candidates: list[_PersonObs] = []
+    num_l, cc_labels, stats, centroids = cv2.connectedComponentsWithStats(head_zone, connectivity=8)
+    raw_cands: list[tuple[int, int, int, int, int, _PersonObs]] = []
     for lbl in range(1, num_l):
         area = int(stats[lbl, cv2.CC_STAT_AREA])
         hx = int(stats[lbl, cv2.CC_STAT_LEFT])
@@ -630,33 +723,58 @@ def _detect_skin_heuristic_shot(
         hh = int(stats[lbl, cv2.CC_STAT_HEIGHT])
         aspect = hh / max(hw, 1)
         frac = area / float(h * w)
-        if not (0.003 <= frac <= 0.14 and 0.55 <= aspect <= 2.6):
+        if not (area >= 1000 and hw >= 22 and hh >= 24 and 0.0021 <= frac <= 0.14 and 0.50 <= aspect <= 4.5):
             continue
 
-        hcx = float(centroids[lbl][0])
-        torso_y0 = min(h - 10, hy + hh)
-        torso_y1 = min(h, hy + int(2.6 * hh))
-        torso_x0 = max(0, int(hcx - 1.6 * hw))
-        torso_x1 = min(w, int(hcx + 1.6 * hw))
+        # Only slice the upper head crown when an elongated skin blob (aspect > 2.2) merges bare
+        # chest/midriff below the face; normal faces/heads (aspect <= 2.2) keep their full height!
+        if aspect > 2.2:
+            comp_box = cc_labels[hy : hy + hh, hx : hx + hw] == lbl
+            top_n = max(4, min(hh, int(round(0.28 * hh))))
+            top_widths = [int(np.count_nonzero(comp_box[r])) for r in range(top_n) if np.any(comp_box[r])]
+            head_w = float(np.median(top_widths)) if top_widths else float(hw)
+            hh_eff = min(hh, max(24, int(round(1.65 * max(head_w, 20.0)))))
+            head_slice = comp_box[:hh_eff, :]
+            _, xs_head = np.nonzero(head_slice)
+            if len(xs_head) < 80:
+                continue
+            hcx = float(hx + float(np.mean(xs_head)))
+            hx_eff = int(hx + int(np.min(xs_head)))
+            hw_eff = max(20, int(np.max(xs_head) - np.min(xs_head) + 1))
+        else:
+            hh_eff = hh
+            hw_eff = hw
+            hx_eff = hx
+            hcx = float(centroids[lbl][0])
+
+        torso_y0 = min(h - 10, hy + hh_eff)
+        torso_y1 = min(h, hy + int(2.6 * hh_eff))
+        torso_x0 = max(0, int(hcx - 1.6 * hw_eff))
+        torso_x1 = min(w, int(hcx + 1.6 * hw_eff))
         torso_crop = cv2.cvtColor(frame[torso_y0:torso_y1, torso_x0:torso_x1], cv2.COLOR_RGB2GRAY)
-        if torso_crop.size < 400 or float(np.std(torso_crop)) < 12.0:
+        if torso_crop.size < 250 or float(np.std(torso_crop)) < 11.0:
             continue
 
         va = view_hint
         if va == "auto":
-            band = cv2.cvtColor(
-                frame[
-                    max(0, hy - int(0.35 * hh)) : min(h, hy + hh),
-                    max(0, hx - int(1.4 * hw)) : min(w, hx + int(2.4 * hw)),
-                ],
-                cv2.COLOR_RGB2GRAY,
-            )
-            if band.size > 100:
-                left_dark = float((band[:, : band.shape[1] // 2] < 75).mean())
-                right_dark = float((band[:, band.shape[1] // 2 :] < 75).mean())
-                if left_dark - right_dark > 0.12:
+            # Measure dark hair asymmetry strictly inside FOREGROUND pixels immediately flanking the face
+            # (prevents dark background trees/shadows behind a front-facing subject from causing false side_right!)
+            by0 = max(0, hy - int(0.15 * hh_eff))
+            by1 = min(h, hy + int(0.85 * hh_eff))
+            lx0 = max(0, int(round(hx_eff - 1.05 * hw_eff)))
+            lx1 = max(lx0 + 1, min(w, hx_eff + int(0.10 * hw_eff)))
+            rx0 = max(0, min(w - 1, hx_eff + int(0.90 * hw_eff)))
+            rx1 = max(rx0 + 1, min(w, int(round(hx_eff + 2.05 * hw_eff))))
+            g_l = cv2.cvtColor(frame[by0:by1, lx0:lx1], cv2.COLOR_RGB2GRAY)
+            g_r = cv2.cvtColor(frame[by0:by1, rx0:rx1], cv2.COLOR_RGB2GRAY)
+            fg_l = fg_mask[by0:by1, lx0:lx1] > 0
+            fg_r = fg_mask[by0:by1, rx0:rx1] > 0
+            if g_l.size >= 40 and g_r.size >= 40:
+                left_dark = float(((g_l < 85) & fg_l).mean())
+                right_dark = float(((g_r < 85) & fg_r).mean())
+                if left_dark - right_dark > 0.22 and left_dark > 0.28 and right_dark < 0.12:
                     va = "side_right"
-                elif right_dark - left_dark > 0.12:
+                elif right_dark - left_dark > 0.22 and right_dark > 0.28 and left_dark < 0.12:
                     va = "side_left"
                 else:
                     va = "front"
@@ -664,43 +782,57 @@ def _detect_skin_heuristic_shot(
                 va = "front"
 
         yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
-        ppm = float(np.clip(hh / 245.0, 0.28, 2.2))
+        ppm = float(np.clip(hh_eff / 245.0, 0.22, 2.2))
         # In side profiles, hair occludes the back of the head so skin centroid hcx sits on the front face;
         # offset back toward the ear/neck spine axis so NatuPy's forward rest.z lands on the actual bust.
         if va == "side_right":
-            thorax_x = hcx - 0.28 * hh
+            thorax_x = hcx - 0.28 * hh_eff
         elif va == "side_left":
-            thorax_x = hcx + 0.28 * hh
+            thorax_x = hcx + 0.28 * hh_eff
         else:
             thorax_x = hcx
-        thorax_y = hy + 1.56 * hh
-        bbox = (float(hx - hw), float(hy), float(hx + 2 * hw), float(hy + 2.8 * hh))
-        candidates.append(
-            _PersonObs(
-                frame_idx=0,
-                bbox=bbox,
-                torso_xy=(thorax_x, thorax_y),
-                anchor_type="thorax_midline",
-                px_per_mm=ppm,
-                yaw_rad=yaw,
-                confidence=0.65,
-                method="skin_heuristic_fallback",
-            )
+        thorax_y = hy + 1.56 * hh_eff
+        bbox = (float(hx_eff - hw_eff), float(hy), float(hx_eff + 2 * hw_eff), float(hy + 2.8 * hh_eff))
+        obs = _PersonObs(
+            frame_idx=0,
+            bbox=bbox,
+            torso_xy=(thorax_x, thorax_y),
+            anchor_type="thorax_midline",
+            px_per_mm=ppm,
+            yaw_rad=yaw,
+            confidence=0.65,
+            method="skin_heuristic_fallback",
         )
+        raw_cands.append((area, int(hcx), hy, hw_eff, hh_eff, obs))
 
-    # Suppress tiny secondary skin/background-motion fragments nested inside a larger person's upper-body bbox
-    # (e.g., bouncing hair tips against a warm wall behind a person's neck).
-    candidates.sort(key=lambda c: c.px_per_mm, reverse=True)
-    kept_cands: list[_PersonObs] = []
-    for cand in candidates:
-        cx_c = 0.5 * (cand.bbox[0] + cand.bbox[2])
-        cy_c = cand.bbox[1] + 0.18 * (cand.bbox[3] - cand.bbox[1])
-        nested = any(
-            (k.bbox[0] <= cx_c <= k.bbox[2] and k.bbox[1] <= cy_c <= k.bbox[3] and cand.px_per_mm < 0.65 * k.px_per_mm)
-            for k in kept_cands
-        )
-        if not nested:
-            kept_cands.append(cand)
+    # Suppress bare forearms/midriffs/hair-tip fragments belonging to an already-kept upper head!
+    # Sort by largest head area first (so true face wins over smaller forearm or wall blobs).
+    raw_cands.sort(key=lambda r: r[0], reverse=True)
+    kept_meta: list[tuple[int, int, int, int, int, _PersonObs]] = []
+    for item in raw_cands:
+        area_c, cx_c, hy_c, hw_c, hh_c, obs_c = item
+        is_part_of_kept = False
+        for area_k, cx_k, hy_k, hw_k, hh_k, obs_k in kept_meta:
+            # 1) Nested inside kept person's upper-body bbox & smaller scale
+            if (
+                obs_k.bbox[0] <= cx_c <= obs_k.bbox[2]
+                and obs_k.bbox[1] <= hy_c + 0.25 * hh_c <= obs_k.bbox[3]
+                and obs_c.px_per_mm < 0.72 * obs_k.px_per_mm
+            ):
+                is_part_of_kept = True
+                break
+            # 2) Bare forearm / midriff below a kept person's head within their torso horizontal span
+            if hy_c > hy_k + 0.55 * hh_k and abs(cx_c - cx_k) <= max(1.65 * hh_k, 1.8 * hw_k):
+                is_part_of_kept = True
+                break
+            # 3) Smaller side hair/neck/background fragment directly flanking a dominant close-up head
+            if area_c < 0.35 * area_k and abs(cx_c - cx_k) <= 1.25 * hh_k and abs(hy_c - hy_k) <= 0.85 * hh_k:
+                is_part_of_kept = True
+                break
+        if not is_part_of_kept:
+            kept_meta.append(item)
+
+    kept_cands = [r[5] for r in kept_meta]
     kept_cands.sort(key=lambda c: c.torso_xy[0])
     return kept_cands
 
@@ -1463,53 +1595,96 @@ def _analyze_single_shot(
                     all_people_boxes[obs.frame_idx].append(obs.bbox)
             anchor_type = "thorax_midline"
         else:
-            # Tier 3: Foreground-separated skin + torso heuristic
-            det_method = "skin_heuristic_fallback"
-            skin_cands = _detect_skin_heuristic_shot(shot_u8, view_hint=view_angle)
-            person_count = len(skin_cands)
-            detected_people_f0 = _summarize_detected_people([[c] for c in skin_cands])
-            if person_count == 0:
-                return (
-                    _make_ineligible_shot(
-                        start,
-                        end,
-                        "SKIPPED_NO_UPPER_BODY_DETECTED: no coherent head/skin subject cluster found.",
-                        det_method,
-                        0,
-                        target_track,
-                        has_ext_matte,
-                    ),
-                    shot_occ,
-                )
-            if analyze_all_people and person_count > 1:
-                return _build_all_people_shot([[c] for c in skin_cands], det_method, person_count)
-            if person_count > 1 and target_track < 0:
-                return (
-                    _make_ineligible_shot(
-                        start,
-                        end,
-                        f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} subjects in shot [{start}:{end}); set target_track >= 0.",
-                        det_method,
-                        person_count,
-                        target_track,
-                        has_ext_matte,
-                        detected_people_f0=detected_people_f0,
-                    ),
-                    shot_occ,
-                )
-            selected_tid = max(0, target_track) if target_track >= 0 else 0
-            if selected_tid >= person_count:
-                return (
-                    _make_ineligible_shot(
-                        start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte,
-                        detected_people_f0=detected_people_f0,
-                    ),
-                    shot_occ,
-                )
-            selected_obs[0] = skin_cands[selected_tid]
-            for c_obs in skin_cands:
-                all_people_boxes[0].append(c_obs.bbox)
-            anchor_type = "thorax_midline"
+            # Tier 2.5: Built-in OpenCV HOG full-body standing detector (zero external files; excels on wide full-body shots!)
+            hog_obs, hog_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
+            if hog_obs:
+                det_method = "opencv_hog"
+                hog_max_stale = max(30, hog_stride * 2 + 2)
+                raw_hog_tracks = _match_tracklets(hog_obs, w, h, max_stale_frames=hog_max_stale)
+                pers_hog = [tr for tr in raw_hog_tracks if len(tr) >= 2]
+                tracks = pers_hog if pers_hog else raw_hog_tracks
+                max_same_f = max((len(lst) for lst in hog_obs), default=0)
+                person_count = max(len(tracks), max_same_f)
+                detected_people_f0 = _summarize_detected_people(tracks)
+                if analyze_all_people and len(tracks) > 1:
+                    return _build_all_people_shot(tracks, det_method, person_count)
+                if (len(tracks) > 1 or max_same_f > 1) and target_track < 0:
+                    return (
+                        _make_ineligible_shot(
+                            start,
+                            end,
+                            f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} people (HOG) in shot [{start}:{end}); set target_track >= 0.",
+                            det_method,
+                            person_count,
+                            target_track,
+                            has_ext_matte,
+                            detected_people_f0=detected_people_f0,
+                        ),
+                        shot_occ,
+                    )
+                selected_tid = max(0, target_track) if target_track >= 0 else 0
+                if selected_tid >= len(tracks):
+                    return (
+                        _make_ineligible_shot(
+                            start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, len(tracks), selected_tid, has_ext_matte,
+                            detected_people_f0=detected_people_f0,
+                        ),
+                        shot_occ,
+                    )
+                for obs in tracks[selected_tid]:
+                    selected_obs[obs.frame_idx] = obs
+                for tr_all in tracks:
+                    for obs in tr_all:
+                        all_people_boxes[obs.frame_idx].append(obs.bbox)
+                anchor_type = "thorax_midline"
+            else:
+                # Tier 3: Foreground-separated skin + torso heuristic
+                det_method = "skin_heuristic_fallback"
+                skin_cands = _detect_skin_heuristic_shot(shot_u8, view_hint=view_angle)
+                person_count = len(skin_cands)
+                detected_people_f0 = _summarize_detected_people([[c] for c in skin_cands])
+                if person_count == 0:
+                    return (
+                        _make_ineligible_shot(
+                            start,
+                            end,
+                            "SKIPPED_NO_UPPER_BODY_DETECTED: no coherent head/skin subject cluster found.",
+                            det_method,
+                            0,
+                            target_track,
+                            has_ext_matte,
+                        ),
+                        shot_occ,
+                    )
+                if analyze_all_people and person_count > 1:
+                    return _build_all_people_shot([[c] for c in skin_cands], det_method, person_count)
+                if person_count > 1 and target_track < 0:
+                    return (
+                        _make_ineligible_shot(
+                            start,
+                            end,
+                            f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} subjects in shot [{start}:{end}); set target_track >= 0.",
+                            det_method,
+                            person_count,
+                            target_track,
+                            has_ext_matte,
+                            detected_people_f0=detected_people_f0,
+                        ),
+                        shot_occ,
+                    )
+                selected_tid = max(0, target_track) if target_track >= 0 else 0
+                if selected_tid >= person_count:
+                    return (
+                        _make_ineligible_shot(
+                            start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte,
+                            detected_people_f0=detected_people_f0,
+                        ),
+                        shot_occ,
+                    )
+                selected_obs[0] = skin_cands[selected_tid]
+                for c_obs in skin_cands:
+                    all_people_boxes[0].append(c_obs.bbox)
+                anchor_type = "thorax_midline"
 
     valid_obs = [o for o in selected_obs if o is not None]
     if not valid_obs:
@@ -1814,6 +1989,30 @@ def _analyze_single_shot(
                     coherence = 1.0 / (1.0 + mad_v / 2.5)
                     obs_conf[t] = float(np.clip(edge_snr * coherence, 0.0, 1.0))
 
+    # Smooth drift-anchor correction for periodically sampled HOG / Haar tracks:
+    # preserves 100% frame-to-frame DIS smoothness (and pure DIS physics drive) while preventing
+    # cumulative vertical/lateral flow drift during 180-degree turns or long clips!
+    if det_method in ("opencv_hog", "opencv_haar") and len(valid_obs) >= 2:
+        # Reject single-frame head-cropped/outlier detector boxes (e.g. HOG scale jump > 15%)
+        clean_obs = [o for o in valid_obs if 0.85 * px_per_mm <= o.px_per_mm <= 1.18 * px_per_mm]
+        if len(clean_obs) < 2:
+            clean_obs = valid_obs
+        k_idx = np.array([o.frame_idx for o in clean_obs], dtype=np.float64)
+        k_err_x = np.array([o.torso_xy[0] - anchor_x[o.frame_idx] for o in clean_obs], dtype=np.float64)
+        k_err_y = np.array([o.torso_xy[1] - anchor_y[o.frame_idx] for o in clean_obs], dtype=np.float64)
+        if len(clean_obs) >= 4:
+            med_ex, med_ey = float(np.median(k_err_x)), float(np.median(k_err_y))
+            mad_ex = float(np.median(np.abs(k_err_x - med_ex)))
+            mad_ey = float(np.median(np.abs(k_err_y - med_ey)))
+            keep = (np.abs(k_err_x - med_ex) <= max(24.0, 3.5 * mad_ex)) & (
+                np.abs(k_err_y - med_ey) <= max(24.0, 3.5 * mad_ey)
+            )
+            if int(keep.sum()) >= 2:
+                k_idx, k_err_x, k_err_y = k_idx[keep], k_err_x[keep], k_err_y[keep]
+        all_t = np.arange(n, dtype=np.float64)
+        anchor_x = anchor_x + np.interp(all_t, k_idx, k_err_x)
+        anchor_y = anchor_y + np.interp(all_t, k_idx, k_err_y)
+
     # ---- Step 4: Camera-compensated drive track + RANSAC gap interpolation + noise estimation ----
     if not camera_stabilize:
         comp_method = "disabled"
@@ -1883,6 +2082,36 @@ def _analyze_single_shot(
             ),
             shot_occ,
         )
+
+    # ---- Step 6b: Non-pose mid-shot back-view turn detection via head-box face-skin continuity ----
+    # When pose keypoints are absent, detect when the subject turns 180 deg away (face skin vanishes inside head box)
+    # and hard-zero w_yaw during the back-view segment, smoothly recovering when they turn back!
+    if det_method != "openpose_keypoints" and roi_mode != "manual" and n >= 12:
+        hh_px = max(20.0, 245.0 * px_per_mm)
+        face_skin = np.zeros(n, dtype=np.float32)
+        for t in range(n):
+            hx_c = float(anchor_x[t]) + 0.26 * hh_px * math.sin(float(yaw_rad[t]))
+            hy_c = float(anchor_y[t]) - 1.05 * hh_px
+            rx = max(8, int(round(0.38 * hh_px)))
+            ry = max(8, int(round(0.36 * hh_px)))
+            x0_h, x1_h = max(0, int(round(hx_c - rx))), min(w, int(round(hx_c + rx)))
+            y0_h, y1_h = max(0, int(round(hy_c - ry))), min(h, int(round(hy_c + ry)))
+            if x1_h - x0_h >= 8 and y1_h - y0_h >= 8:
+                patch_ycrcb = cv2.cvtColor(shot_u8[t, y0_h:y1_h, x0_h:x1_h], cv2.COLOR_RGB2YCrCb)
+                sm = cv2.inRange(
+                    patch_ycrcb,
+                    np.array([45, 138, 78], dtype=np.uint8),
+                    np.array([245, 178, 128], dtype=np.uint8),
+                )
+                face_skin[t] = float((sm > 0).mean())
+        ref_skin = float(np.percentile(face_skin, 90))
+        if ref_skin >= 0.08:
+            ratio = face_skin / max(ref_skin, 1e-6)
+            k_med = min(7, n if n % 2 == 1 else n - 1)
+            ratio_med = medfilt(ratio, kernel_size=max(3, k_med)).astype(np.float32) if k_med >= 3 else ratio
+            w_turn = _smoothstep(ratio_med, 0.28, 0.52).astype(np.float32)
+            w_turn[ratio_med < 0.28] = 0.0
+            w_yaw = (w_yaw * w_turn).astype(np.float32)
 
     # Use detection confidence strictly as an eligibility gate (NEVER dim physics amplitude by 0.65x!)
     w_track = np.ones(n, dtype=np.float32)
@@ -2114,7 +2343,7 @@ def analyze_video_track(
                     yaw_d = math.degrees(float(shot.yaw_rad[local_t]))
                     txt = (
                         f"Shot {s_idx} f={f:03d} | ppl={shot.person_count} {shot.view_angle} yaw={yaw_d:+.0f}deg | "
-                        f"w_vis={shot.w_visible[local_t]:.2f} occ={shot.occ_coverage[local_t]:.2f}"
+                        f"w_yaw={shot.w_yaw[local_t]:.2f} w_vis={shot.w_visible[local_t]:.2f} occ={shot.occ_coverage[local_t]:.2f}"
                     )
                     cv2.putText(vis, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 250, 255), 2, cv2.LINE_AA)
                 else:

@@ -1451,7 +1451,7 @@ def test_r3_item8_smooth_70deg_yaw_continuity_and_still_hard_zero_exclusions():
                 dy_full += _sample_canonical_to_roi(dv_inv, bases[sd], ox, oy, ppm, 0, 0, w, h, cv2.INTER_LINEAR) * ppm
 
         out_f = frame_img.copy()
-        cm, _, _, _, _, _, _ = _warp_single_frame_float32(
+        cm, _, _, _, _, _, _, _ = _warp_single_frame_float32(
             frame_img, out_f, bases, deltas_mm, sw, ox, oy, ppm, occ_zero, has_external_matte=False, yaw_rad=y_rad
         )
         return dx_full, dy_full, cm, out_f
@@ -1789,3 +1789,125 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
             per_track_volumes_json=bad_json,
         )
         assert r_bad.applied is False and "SKIPPED_INVALID_PER_TRACK_VOLUMES" in r_bad.reason
+
+
+def test_v021_hog_multiframe_drift_outlier_rejection_and_backview_turn(monkeypatch):
+    """Verify multi-frame HOG outlier rejection, multi-person HOG gating, and mid-shot back-view w_yaw fadeout."""
+    import natupy_comfy.tracker as tracker_mod
+
+    b, h, w = 24, 320, 480
+    # Synthetic clip: front face skin visible on frames 0..7 and 16..23, dark hair (back view) on frames 8..15!
+    frames = np.full((b, h, w, 3), 0.78, dtype=np.float32)
+    for t in range(b):
+        canvas = np.full((h, w, 3), (200, 198, 195), dtype=np.uint8)
+        # Body silhouette (textured gray shirt/leggings)
+        cv2.rectangle(canvas, (195, 105), (285, 295), (90, 95, 105), -1)
+        cv2.line(canvas, (205, 130), (275, 130), (160, 165, 175), 3)
+        cv2.line(canvas, (205, 165), (275, 165), (150, 155, 165), 3)
+        # Head circle centered at (240, 74)
+        if 8 <= t <= 15:
+            # Turned 180 deg away: dark brown hair covers entire head box (zero face skin)
+            cv2.circle(canvas, (240, 74), 22, (35, 28, 24), -1)
+        else:
+            # Facing camera: warm skin face inside head box
+            cv2.circle(canvas, (240, 74), 22, (215, 170, 145), -1)
+        frames[t] = canvas.astype(np.float32) / 255.0
+
+    # Mock HOG returning clean full-body box on most frames + ONE head-cropped outlier box at t=14!
+    class _FakeHOG:
+        def __init__(self):
+            self.call_idx = 0
+
+        def setSVMDetector(self, _det):
+            pass
+
+        def detectMultiScale(self, img, **kwargs):
+            idx = self.call_idx
+            self.call_idx += 1
+            if idx == 5:
+                # Head-cropped outlier box (height shrinks > 25%, y jumps +65 px)
+                return np.array([[185, 108, 110, 185]], dtype=np.int32), np.array([1.2], dtype=np.float64)
+            return np.array([[175, 42, 130, 260]], dtype=np.int32), np.array([1.4], dtype=np.float64)
+
+    monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: None)
+    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOG)
+
+    tr = analyze_video_track(frames, fps=24.0, roi_mode="auto", camera_stabilize=False)
+    assert tr.has_eligible_subject is True
+    shot = tr.shots[0]
+    assert shot.detection_method == "opencv_hog"
+    assert shot.person_count == 1
+    # Outlier box at call 5 MUST be rejected so anchor_y stays near 42 + 0.23*260 = 101.8 px (never jumps to 150+)!
+    assert float(np.max(np.abs(shot.anchor_y_px - 101.8))) < 18.0
+    # Back-view segment (frames 9..14) MUST fade w_yaw down to 0.0 while front frames stay >= 0.8!
+    assert float(np.min(shot.w_yaw[9:15])) == 0.0
+    assert float(np.mean(shot.w_yaw[:6])) >= 0.85
+    assert float(np.mean(shot.w_yaw[18:])) >= 0.85
+
+    # Mock HOG detecting 2 separated full-body people -> default fails closed, track_all_people returns 2 sub_tracks!
+    class _FakeHOGTwo:
+        def setSVMDetector(self, _det):
+            pass
+
+        def detectMultiScale(self, img, **kwargs):
+            return (
+                np.array([[40, 42, 120, 260], [300, 42, 120, 260]], dtype=np.int32),
+                np.array([1.3, 1.5], dtype=np.float64),
+            )
+
+    # Paint textures inside both HOG boxes so upper-body std check passes
+    frames_2p = np.full((8, h, w, 3), 0.78, dtype=np.float32)
+    for t in range(8):
+        c2 = np.full((h, w, 3), (200, 198, 195), dtype=np.uint8)
+        for cx in (100, 360):
+            cv2.rectangle(c2, (cx - 35, 100), (cx + 35, 290), (80, 90, 100), -1)
+            cv2.circle(c2, (cx, 74), 20, (215, 170, 145), -1)
+        frames_2p[t] = c2.astype(np.float32) / 255.0
+
+    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOGTwo)
+    tr_2p_def = analyze_video_track(frames_2p, fps=24.0, roi_mode="auto", camera_stabilize=False)
+    assert tr_2p_def.has_eligible_subject is False
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_2p_def.reason
+    assert len(tr_2p_def.shots[0].detected_people_f0) == 2
+
+    tr_2p_all = analyze_video_track(frames_2p, fps=24.0, roi_mode="auto", camera_stabilize=False, analyze_all_people=True)
+    assert tr_2p_all.has_eligible_subject is True
+    assert tr_2p_all.shots[0].person_count == 2
+    assert len(tr_2p_all.shots[0].sub_tracks) == 2
+    assert all(st.eligible for st in tr_2p_all.shots[0].sub_tracks)
+
+
+def test_v021_high_volume_effective_displacement_no_collapse():
+    """Verify high-mL side-view warps (743.54 / 984.55 mL) preserve larger effective_disp_px than 400 mL while det J >= 0.20."""
+    b, h, w = 24, 384, 384
+    frames = np.zeros((b, h, w, 3), dtype=np.float32)
+    poses = []
+    for f in range(b):
+        canvas = np.full((h, w, 3), (185, 178, 165), dtype=np.uint8)
+        dy = int(round(16.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
+        _draw_side_avatar(canvas, 170.0, 140.0 + dy, facing="right")
+        frames[f] = canvas.astype(np.float32) / 255.0
+        p0 = {0: (195, 98 + dy, 0.9), 1: (170, 140 + dy, 0.9), 2: (166, 145 + dy, 0.85), 5: (174, 145 + dy, 0.85), 8: (168, 305 + dy, 0.85), 11: (172, 305 + dy, 0.85)}
+        poses.append(_pose_dict_18(w, h, [p0]))
+
+    tr = analyze_video_track(frames, fps=24.0, pose_keypoints=poses)
+    eff_by_vol = {}
+    for vol in (200.0, 400.0, 743.54, 984.55):
+        r = warp_video_self_refine(
+            frames,
+            fps=24.0,
+            volume_ml=vol,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr,
+            warp_mode="additive",
+        )
+        assert r.applied is True
+        assert r.telemetry["min_det_j"] >= 0.20
+        assert "effective_disp_px" in r.telemetry
+        eff_by_vol[vol] = float(r.telemetry["effective_disp_px"])
+
+    assert eff_by_vol[400.0] > eff_by_vol[200.0]
+    assert eff_by_vol[743.54] > eff_by_vol[400.0]
+    assert eff_by_vol[984.55] >= eff_by_vol[400.0] * 1.15

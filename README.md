@@ -41,6 +41,33 @@ ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-m
 
 ---
 
+## Verified Real-Video Benchmark & Edge-Case Matrix (`v0.2.1`)
+
+All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-generated videos (zero external pose JSONs required, CPU-only OpenCV/SciPy tracking + warp, strict `det J >= 0.20` 4-corner Jacobian invariant and `0.0000` outside-mask pixel leakage):
+
+### 1. Continuous Volume Sweep (`0.0 → 984.55 mL`, Side Jump Rope)
+- **`0 mL` (`additive`)**: bit-identical passthrough (`0.0 px` added); **`0 mL` (`residual`, default)**: actively counter-dampens existing Stage-1 bounce toward zero.
+- **`100 → 984.55 mL` (`none`)**: strictly monotonic effective pixel amplitude (`3.7 → 12.5 → 33.6 → 42.8 → 43.5 px`, ROI p95 diff `7.6 → 16.2 → 30.3 → 33.9 → 46.4 / 255`) with smooth silhouette preservation (`det J >= 0.201`, `outside_mask = 0.0000`).
+
+![0 to 984.55 mL Side-View Zoomed Sweep](docs/verification_0_to_985ml_sweep.png)
+
+### 2. Diverse Real-Video Pattern Matrix (8 Patterns)
+
+| Pattern | Detection / Gate | Behavior Verified | Outside Mask Diff |
+|---|---|---|---:|
+| **P1: Front Jog (Moving Camera)** | `skin_heuristic_fallback` (`front`) | Independent dual L+R warp (`400 → 744 mL`: eff `14.6 → 27.8 px`), RANSAC camera comp | `0.0000` |
+| **P2: Static Standing** | `skin_heuristic_fallback` (`front`) | Static deadband skips warp — 100% bit-identical passthrough | `0.0000` |
+| **P3: Hands Crossing Chest** | `skin_heuristic_fallback` + DIS occ | Red DIS occlusion mask freezes crossed forearms (`diff=0.00`), resumes smoothly when arms open | `0.0000` |
+| **P4: 180° Turn / Back View** | Multi-frame `opencv_hog` + face turn guard | Drift-free anchor + automatic `w_yaw → 0` fade during back-view frames, resumes on front | `0.0000` |
+| **P5: Two Adults Side-by-Side** | Multi-frame `opencv_hog` (`ppl=2`) | Default fails closed with `#0/#1` overlay; `all_confirmed_adults` applies independent per-track mL (`#0=0 mL` untouched, `#1=744 mL` warped) | `0.0000` |
+| **P6: Adult Male Humor Mode** | `allow_male_subjects=True` (`side_right`) | Default skips male-only prompts; opt-in enables adult pectoral prose + side-profile pectoral warp | `0.0000` |
+| **P7: Hard Scene Cut (3 Shots)** | `detect_shot_cuts` (`shots=3`) | Zero cross-cut bleed: Non-human (`diff=0.0000`) → Front Jog (warped) → Static Stand (`diff=0.0000`) | `0.0000` |
+| **P8: Non-Human Clip** | Auto gate (`ppl=0`) | Cleanly skipped (`applied=False`, bit-identical) | `0.0000` |
+
+![Verified 6-Pattern Real-Video Matrix](docs/verification_patterns_matrix.png)
+
+---
+
 ## Installation
 
 Keep dependencies minimal (4 packages only, no bundled weights):

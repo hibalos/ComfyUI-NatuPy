@@ -258,6 +258,7 @@ class _SingleSideTPSBasis:
     gw: int
     basis: np.ndarray  # (gh, gw, 12) float32
     taper_coarse: np.ndarray  # (gh, gw) float32
+    outer_rim_coarse: np.ndarray  # (gh, gw) float32 (C^1 boundary zeroing without squaring interior taper)
     chest_mask_coarse: np.ndarray  # (gh, gw) float32
     latent_core_coarse: np.ndarray  # (gh, gw) float32
     n3_idx: int
@@ -270,7 +271,7 @@ def _build_single_side_tps_basis(
     tilt_rad: float,
     *,
     grid_n: int = 44,
-    reg_lambda: float = 85.0,
+    reg_lambda: float = 1600.0,
 ) -> _SingleSideTPSBasis:
     ctrl_pts: list[tuple[float, float]] = []
     n3_idx = 0
@@ -282,13 +283,14 @@ def _build_single_side_tps_basis(
     P = np.asarray(ctrl_pts, dtype=np.float64)  # (12, 2)
     m = P.shape[0]
     cu, cv = float(np.mean(P[:, 0])), float(np.mean(P[:, 1]))
+    # Keep horizontal rx compact (preserves front L+R sternum separation), widen vertical ry for clean gravity stroke
     rx = max(0.5 * float(np.ptp(P[:, 0])) + 36.0, 58.0)
-    ry = max(0.5 * float(np.ptp(P[:, 1])) + 44.0, 66.0)
+    ry = max(0.5 * float(np.ptp(P[:, 1])) + 72.0, 92.0)
 
     angles = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
-    ring = np.stack([cu + rx * 1.28 * np.cos(angles), cv + ry * 1.28 * np.sin(angles)], axis=1)
+    ring = np.stack([cu + rx * 1.28 * np.cos(angles), cv + ry * 1.36 * np.sin(angles)], axis=1)
     u_min, u_max = cu - rx * 1.42, cu + rx * 1.42
-    v_min, v_max = cv - ry * 1.42, cv + ry * 1.42
+    v_min, v_max = cv - ry * 1.50, cv + ry * 1.50
     corners = np.array([[u_min, v_min], [u_max, v_min], [u_min, v_max], [u_max, v_max]], dtype=np.float64)
     A = np.vstack([ring, corners])
 
@@ -324,9 +326,10 @@ def _build_single_side_tps_basis(
 
     basis = (Eg @ L_inv[:, :m]).reshape(gh, gw, m).astype(np.float32)
 
-    norm_r = np.hypot((ug - cu) / max(rx * 1.12, 1.0), (vg - cv) / max(ry * 1.12, 1.0))
-    taper_coarse = (1.0 - _smoothstep(norm_r, 0.72, 1.00)).astype(np.float32)
-    chest_mask_coarse = (1.0 - _smoothstep(norm_r, 0.62, 1.00)).astype(np.float32)
+    norm_r = np.hypot((ug - cu) / max(rx * 1.12, 1.0), (vg - cv) / max(ry * 1.24, 1.0))
+    taper_coarse = (1.0 - _smoothstep(norm_r, 0.64, 1.00)).astype(np.float32)
+    outer_rim_coarse = (1.0 - _smoothstep(norm_r, 0.80, 1.00)).astype(np.float32)
+    chest_mask_coarse = (1.0 - _smoothstep(norm_r, 0.58, 1.00)).astype(np.float32)
     latent_core_coarse = (1.0 - _smoothstep(norm_r, 0.92, 1.14)).astype(np.float32)
 
     return _SingleSideTPSBasis(
@@ -344,6 +347,7 @@ def _build_single_side_tps_basis(
         gw=gw,
         basis=basis,
         taper_coarse=taper_coarse,
+        outer_rim_coarse=outer_rim_coarse,
         chest_mask_coarse=chest_mask_coarse,
         latent_core_coarse=latent_core_coarse,
         n3_idx=n3_idx,
@@ -442,30 +446,39 @@ def _solve_single_side_coarse_field(
 
     min_jf = _min_fwd_jacobian_coarse(du_fwd, dv_fwd, tps.step_u, tps.step_v)
     if min_jf < 0.25:
-        det_j_clamped = True
-        lo, hi = 0.0, 1.0
-        for _ in range(10):
-            mid = 0.5 * (lo + hi)
-            if _min_fwd_jacobian_coarse(du_fwd * mid, dv_fwd * mid, tps.step_u, tps.step_v) >= 0.26:
-                lo = mid
-            else:
-                hi = mid
-        du_fwd = (du_fwd * lo).astype(np.float32)
-        dv_fwd = (dv_fwd * lo).astype(np.float32)
+        # Relax localized internal shear (e.g. near-coincident 3D->2D side-projected points at high mL)
+        # via gentle Gaussian diffusion BEFORE falling back to global rescaling!
+        for _ in range(4):
+            if min_jf >= 0.25:
+                break
+            du_fwd = cv2.GaussianBlur(du_fwd, (0, 0), sigmaX=1.35, sigmaY=1.35) * tps.taper_coarse
+            dv_fwd = cv2.GaussianBlur(dv_fwd, (0, 0), sigmaX=1.35, sigmaY=1.35) * tps.taper_coarse
+            min_jf = _min_fwd_jacobian_coarse(du_fwd, dv_fwd, tps.step_u, tps.step_v)
+        if min_jf < 0.25:
+            det_j_clamped = True
+            lo, hi = 0.0, 1.0
+            for _ in range(10):
+                mid = 0.5 * (lo + hi)
+                if _min_fwd_jacobian_coarse(du_fwd * mid, dv_fwd * mid, tps.step_u, tps.step_v) >= 0.26:
+                    lo = mid
+                else:
+                    hi = mid
+            du_fwd = (du_fwd * lo).astype(np.float32)
+            dv_fwd = (dv_fwd * lo).astype(np.float32)
 
     gi_x, gi_y = np.meshgrid(np.arange(tps.gw, dtype=np.float32), np.arange(tps.gh, dtype=np.float32))
     du_inv = du_fwd.copy()
     dv_inv = dv_fwd.copy()
     inv_su = 1.0 / max(tps.step_u, 1e-6)
     inv_sv = 1.0 / max(tps.step_v, 1e-6)
-    for _ in range(3):
+    for _ in range(4):
         qx = np.clip(gi_x - du_inv * inv_su, 0.0, tps.gw - 1.0).astype(np.float32)
         qy = np.clip(gi_y - dv_inv * inv_sv, 0.0, tps.gh - 1.0).astype(np.float32)
         du_inv = cv2.remap(du_fwd, qx, qy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
         dv_inv = cv2.remap(dv_fwd, qx, qy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
 
-    du_inv *= tps.taper_coarse
-    dv_inv *= tps.taper_coarse
+    du_inv *= tps.outer_rim_coarse
+    dv_inv *= tps.outer_rim_coarse
 
     if occ_coarse_soft is not None:
         keep = np.clip(1.0 - occ_coarse_soft, 0.0, 1.0).astype(np.float32)
@@ -474,18 +487,19 @@ def _solve_single_side_coarse_field(
 
     min_j, det_j = _min_inv_jacobian_coarse(du_inv, dv_inv, tps.step_u, tps.step_v)
     if min_j < min_det_j_target:
-        det_j_clamped = True
         for _ in range(4):
             if min_j >= min_det_j_target:
                 break
-            deficit = np.clip((min_det_j_target + 0.04 - det_j) / (min_det_j_target + 0.04), 0.0, 1.0).astype(np.float32)
-            damp = cv2.GaussianBlur(deficit, (0, 0), sigmaX=2.2, sigmaY=2.2)
-            local_scale = np.clip(1.0 - 0.55 * damp, 0.25, 1.0)
-            du_inv = (du_inv * local_scale).astype(np.float32)
-            dv_inv = (dv_inv * local_scale).astype(np.float32)
+            du_inv = cv2.GaussianBlur(du_inv, (0, 0), sigmaX=1.35, sigmaY=1.35) * tps.outer_rim_coarse
+            dv_inv = cv2.GaussianBlur(dv_inv, (0, 0), sigmaX=1.35, sigmaY=1.35) * tps.outer_rim_coarse
+            if occ_coarse_soft is not None:
+                keep = np.clip(1.0 - occ_coarse_soft, 0.0, 1.0).astype(np.float32)
+                du_inv *= keep
+                dv_inv *= keep
             min_j, det_j = _min_inv_jacobian_coarse(du_inv, dv_inv, tps.step_u, tps.step_v)
 
         if min_j < min_det_j_target:
+            det_j_clamped = True
             lo, hi = 0.0, 1.0
             for _ in range(12):
                 mid = 0.5 * (lo + hi)
@@ -676,13 +690,13 @@ def _warp_single_frame_float32(
     has_external_matte: bool,
     yaw_rad: float,
     capture_field: bool = False,
-) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, tuple[np.ndarray, np.ndarray] | None]:
+) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
     """Compose per-side canonical TPS fields smoothly across 50..70 deg yaw, enforce 4-corner pixel det J >= 0.20, and remap."""
     h, w = frame_f32.shape[:2]
     active_sides = [sd for sd in ("L", "R") if side_weights.get(sd, 0.0) > 1e-6 and sd in side_bases]
     if not active_sides:
         z = np.zeros((h, w), dtype=np.float32)
-        return (z, z, False, 0.0, False, 1.0, None)
+        return (z, z, False, 0.0, False, 1.0, 0.0, None)
 
     # Union destination ROI across active side bases
     u_min = min(side_bases[sd].u_min for sd in active_sides)
@@ -697,7 +711,7 @@ def _warp_single_frame_float32(
 
     if x1 - x0 < 8 or y1 - y0 < 8:
         z = np.zeros((h, w), dtype=np.float32)
-        return (z, z, False, 0.0, False, 1.0, None)
+        return (z, z, False, 0.0, False, 1.0, 0.0, None)
 
     rh, rw = y1 - y0, x1 - x0
     occ_roi = occ_frame[y0:y1, x0:x1]
@@ -885,8 +899,9 @@ def _warp_single_frame_float32(
     comp_mask[y0:y1, x0:x1] = chest_roi * np.clip(1.0 - occ_roi, 0.0, 1.0)
     latent_mask = _build_generous_latent_mask_roi(latent_roi, x0, y0, x1, y1, h, w)
 
+    eff_disp_px = float(np.max(np.hypot(dx_roi, dy_roi))) if dx_roi.size else 0.0
     captured = (dx_roi, dy_roi) if capture_field else None
-    return (comp_mask, latent_mask, det_j_clamped, hole_frac, profile_tear, min_det_j_px, captured)
+    return (comp_mask, latent_mask, det_j_clamped, hole_frac, profile_tear, min_det_j_px, eff_disp_px, captured)
 
 
 def _passthrough_result(
@@ -1219,6 +1234,7 @@ def warp_video_self_refine(
     any_profile_tear = False
     min_det_j_global = 1.0
     max_disp_global_px = 0.0
+    eff_disp_global_px = 0.0
     primary_sim: MotionSimulationResult | None = None
     shot_telemetry: list[dict[str, Any]] = []
     captured_fields: list[tuple[np.ndarray, np.ndarray]] | None = [] if capture_pixel_fields else None
@@ -1391,6 +1407,7 @@ def warp_video_self_refine(
             basis_rebuilds = 0
             shot_det_j_clamped = False
             shot_min_det_j = 1.0
+            shot_eff_disp_px = 0.0
             shot_max_hole = 0.0
             shot_profile_tear = False
 
@@ -1429,7 +1446,7 @@ def warp_video_self_refine(
                 )
 
                 src_f = out_f32[f].copy() if (multi_in_shot and p_idx > 0) else arr[f]
-                cm_f, lm_f, clamped_f, hfrac_f, tear_f, min_j_f, fld = _warp_single_frame_float32(
+                cm_f, lm_f, clamped_f, hfrac_f, tear_f, min_j_f, eff_d_f, fld = _warp_single_frame_float32(
                     src_f,
                     out_f32[f],
                     tps_cache_by_side,
@@ -1447,6 +1464,11 @@ def warp_video_self_refine(
                 latent_masks[f] = np.maximum(latent_masks[f], lm_f)
                 if captured_fields is not None and fld is not None:
                     captured_fields.append(fld)
+
+                if eff_d_f > shot_eff_disp_px:
+                    shot_eff_disp_px = eff_d_f
+                if eff_d_f > eff_disp_global_px:
+                    eff_disp_global_px = eff_d_f
 
                 if clamped_f:
                     shot_det_j_clamped = True
@@ -1507,6 +1529,7 @@ def warp_video_self_refine(
                     "active_sides_f0": list(_active_sides_for_weights(shot_side_weights[0])),
                     "px_per_mm": round(ppm, 3),
                     "max_disp_px": round(shot_max_px, 2),
+                    "effective_disp_px": round(shot_eff_disp_px, 2),
                     "deadband_px": round(deadband_px, 2),
                     "tps_basis_rebuilds": basis_rebuilds,
                     "det_j_clamped": shot_det_j_clamped,
@@ -1544,6 +1567,7 @@ def warp_video_self_refine(
                     "active_sides_f0": p_app["active_sides_f0"],
                     "px_per_mm": p_app["px_per_mm"],
                     "max_disp_px": round(max(float(p.get("max_disp_px", 0.0)) for p in shot_persons_tel), 2),
+                    "effective_disp_px": round(max(float(p.get("effective_disp_px", 0.0)) for p in shot_persons_tel), 2),
                     "deadband_px": p_app["deadband_px"],
                     "tps_basis_rebuilds": sum(int(p.get("tps_basis_rebuilds", 0)) for p in shot_persons_tel),
                     "det_j_clamped": any(bool(p.get("det_j_clamped", False)) for p in shot_persons_tel),
@@ -1584,6 +1608,7 @@ def warp_video_self_refine(
         "effective_condition": primary_sim.condition if primary_sim is not None else eff_condition,
         "effective_strength": round(eff_strength, 3),
         "max_disp_px": round(max_disp_global_px, 2),
+        "effective_disp_px": round(eff_disp_global_px, 2),
         "min_det_j": round(min_det_j_global, 3),
         "det_j_clamped": any_det_j_clamped,
         "max_hole_frac": round(max_hole_frac, 4),
@@ -1811,7 +1836,7 @@ def warp_still_image_canvas(
             per_side_d[sd] = (np.asarray(du_l, dtype=np.float32), np.asarray(dv_l, dtype=np.float32))
 
         warped_subj = ref_batch[0].copy()
-        cm_f, lm_f, clamped_f, _, _, min_j_f, _ = _warp_single_frame_float32(
+        cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _warp_single_frame_float32(
             ref_batch[0],
             warped_subj,
             side_bases,
