@@ -1132,19 +1132,26 @@ def test_v024_bg_lock_recentering_skin_patterns_and_fallbacks():
     fr_mono_g = np.repeat(cv2.cvtColor(fr_mono[0], cv2.COLOR_RGB2GRAY)[None, ..., None], 3, axis=-1)
     assert warp._estimate_torso_fg_roi(fr_mono_g[0], 192.0, anchor_y_base, 0.80, 0.0) is None
 
-    # 6. Core-integrity gate: contrasting center seed surrounded by exact textured background core_ring -> fail-safe None
-    def _draw_hollow_core(img: np.ndarray, dy: float) -> np.ndarray:
-        cy = int(round(anchor_y_base + dy))
-        fg = np.zeros(img.shape[:2], dtype=np.uint8)
-        cv2.rectangle(fg, (192 - 90, cy - 100), (192 + 90, cy + 140), 1, -1)
-        m = fg > 0
-        # Leave surrounding core_ring as exact textured green park background while painting only a
-        # contrasting pink strip inside GC_FGD so min_sep >> 18 passes and core_ring fails independently!
-        cv2.rectangle(img, (192 - 12, cy - 22), (192 + 12, cy + 26), (232, 162, 178), -1)
-        return m
+    # 6. Independent core_ring gate: thin pink chest strip (hw=19) connected to a wider lower torso block passes
+    # min_sep (~230), raw_frac (~0.23 >= 0.10), AND full-core (~0.71 >= 0.65), yet is rejected specifically by
+    # core_ring (~0.63 < 0.65); widening the strip to hw=22 passes core_ring (~0.78 >= 0.65) as a positive control!
+    def _make_strip_drawer(strip_hw: int):
+        def _draw(img: np.ndarray, dy: float) -> np.ndarray:
+            cy = int(round(anchor_y_base + dy))
+            fg = np.zeros(img.shape[:2], dtype=np.uint8)
+            cv2.rectangle(fg, (192 - strip_hw, cy - 60), (192 + strip_hw, cy + 70), 1, -1)
+            cv2.rectangle(fg, (192 - 95, cy + 62), (192 + 95, cy + 165), 1, -1)
+            m = fg > 0
+            img[m] = (232, 162, 178)
+            return m
+        return _draw
 
-    fr_hol, _ = _make_textured_bg_video(4, h, w, _draw_hollow_core, bg_mode="green_park")
-    assert warp._estimate_torso_fg_roi(fr_hol[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+    cv2.setRNGSeed(1)
+    fr_ring_rej, _ = _make_textured_bg_video(4, h, w, _make_strip_drawer(19), bg_mode="green_park")
+    assert warp._estimate_torso_fg_roi(fr_ring_rej[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+    cv2.setRNGSeed(1)
+    fr_ring_ok, _ = _make_textured_bg_video(4, h, w, _make_strip_drawer(22), bg_mode="green_park")
+    assert warp._estimate_torso_fg_roi(fr_ring_ok[0], 192.0, anchor_y_base, 0.80, 0.0) is not None
 
 
 def test_v024_r1_review_regressions():
@@ -1282,3 +1289,44 @@ def test_v024_r1_review_regressions():
     dq = np.max(np.abs(res_q.images_rgb.astype(np.float32) - fr_ok.astype(np.float32)), axis=-1)
     assert int((dq[res_q.bust_mask == 0] > 0).sum()) == 0
 
+    # 5. R2 P1 (Devin + Opus): Leading grayscale frames (0..4) with +/-28 px recentering and narrower hw=80 torso
+    # MUST NOT double-apply mid_x_shift when carrying Stage A first_fg_state into Stage B!
+    for true_cx, biased_ax, hw_t in ((212, 184.0, 80), (172, 200.0, 80)):
+        def _draw_narrow(img: np.ndarray, dy: float, _cx: int = true_cx, _hw: int = hw_t) -> np.ndarray:
+            cy = int(round(anchor_y_base + dy))
+            fg = np.zeros(img.shape[:2], dtype=np.uint8)
+            cv2.rectangle(fg, (_cx - _hw, cy - 105), (_cx + _hw, cy + 145), 1, -1)
+            m = fg > 0
+            img[m] = (232, 162, 178)
+            for sy in range(cy - 90, cy + 130, 14):
+                cv2.line(img, (_cx - _hw + 4, sy), (_cx + _hw - 4, sy), (195, 112, 134), 2)
+            return m
+
+        cv2.setRNGSeed(1)
+        fr_lead, bg_lead = _make_textured_bg_video(n, h, w, _draw_narrow, bg_mode="green_park")
+        for g_fi in range(5):
+            gg = cv2.cvtColor(fr_lead[g_fi], cv2.COLOR_RGB2GRAY)
+            fr_lead[g_fi] = np.stack([gg, gg, gg], axis=-1)
+        tr_lead = _make_haar_front_track(fr_lead, biased_ax, anchor_y_base, ppm=ppm)
+        for compact in (True, False):
+            inp_l = fr_lead if compact else (fr_lead.astype(np.float32) / 255.0)
+            res_l = warp.warp_video_self_refine(
+                inp_l,
+                fps=24.0,
+                volume_ml=743.54,
+                condition="none",
+                confirm_adult_character=True,
+                confirm_generated_or_cg=True,
+                track=tr_lead,
+                warp_mode="additive",
+                compact_output=compact,
+            )
+            assert res_l.applied is True
+            assert res_l.telemetry["bg_lock_carried_frames"] >= 5
+            assert res_l.telemetry["bg_lock_coverage"] == 1.0
+            for g_fi in range(5):
+                dl = np.max(np.abs(res_l.images_rgb[g_fi].astype(np.float32) - inp_l[g_fi].astype(np.float32)), axis=-1)
+                assert int((dl[bg_lead[g_fi]] > 0).sum()) == 0, (
+                    f"Leading carry-forward leaked on cx={true_cx} compact={compact} f={g_fi}: "
+                    f"px={int((dl[bg_lead[g_fi]] > 0).sum())} max={float(dl[bg_lead[g_fi]].max())}"
+                )

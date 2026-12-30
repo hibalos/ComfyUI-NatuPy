@@ -1870,6 +1870,7 @@ def warp_video_self_refine(
                 samp_idxs = np.unique(np.linspace(0, n - 1, n_samp, dtype=int))
                 bgd_p: np.ndarray | None = None
                 fgd_p: np.ndarray | None = None
+                first_fg_lt: int | None = None
                 valid_lt: list[int] = []
                 valid_dx: list[float] = []
                 valid_tw: list[float] = []
@@ -1895,6 +1896,7 @@ def warp_video_self_refine(
                         ex0, ey0, ex1, ey1, fg_s_e, mx_s, tw_s, bgd_p, fgd_p = est
                         if first_fg_state is None:
                             first_fg_state = (ex0, ey0, ex1, ey1, fg_s_e, ox_s, oy_s)
+                            first_fg_lt = lt_s
                         valid_lt.append(lt_s)
                         valid_dx.append(mx_s - ox_s)
                         valid_tw.append(tw_s)
@@ -1920,6 +1922,17 @@ def warp_video_self_refine(
                                     np.pad(interp_dx, pad, mode="edge"), win, mode="valid"
                                 ).astype(np.float32)
                         mid_x_shift = interp_dx
+                        if first_fg_state is not None and first_fg_lt is not None:
+                            s0 = first_fg_state
+                            first_fg_state = (
+                                s0[0],
+                                s0[1],
+                                s0[2],
+                                s0[3],
+                                s0[4],
+                                s0[5] + float(mid_x_shift[first_fg_lt]),
+                                s0[6],
+                            )
                         median_recenter_px = float(np.median(mid_x_shift))
                         n3_x_abs_mm = 0.5 * (abs(sim.rest_L["N3"][0]) + abs(sim.rest_R["N3"][0])) * 1000.0
                         x_scale = float(np.clip(min(1.0, (0.28 * med_tw) / max(n3_x_abs_mm * ppm, 1.0)), 0.55, 1.0))
