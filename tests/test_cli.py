@@ -1117,20 +1117,30 @@ def test_v024_bg_lock_recentering_skin_patterns_and_fallbacks():
     assert res_mat.applied is True and res_mat.telemetry["bg_lock_applied"] is False
     assert float(res_mat.telemetry["effective_disp_px"]) > 1.0
 
-    # 5. Manual ROI mode & monochrome synthetic frames bypass GrabCut cleanly
+    # 5. Manual ROI mode keeps exact user X while background-locking textured natural scenes;
+    #    monochrome / tiny frames safely bypass GrabCut.
     tr_man = _make_haar_front_track(fr_pink, anchor_x_biased, anchor_y_base, ppm=ppm, detection_method="manual")
     res_man = warp.warp_video_self_refine(
         fr_pink, fps=24.0, volume_ml=534.21, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_man, roi_mode="manual", warp_mode="additive", compact_output=True,
     )
-    assert res_man.applied is True and res_man.telemetry["bg_lock_applied"] is False
-    assert res_man.telemetry["torso_x_scale"] == 1.0
+    assert res_man.applied is True and res_man.telemetry["bg_lock_applied"] is True
+    assert float(np.max(np.abs(res_man.images_rgb[bg_pink].astype(np.float32) - fr_pink[bg_pink].astype(np.float32)))) == 0.0
+    assert 0.55 <= res_man.telemetry["torso_x_scale"] <= 1.0
     assert res_man.telemetry["median_torso_recenter_px"] == 0.0
 
     fr_mono, _ = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="mono")
     fr_mono_g = np.repeat(cv2.cvtColor(fr_mono[0], cv2.COLOR_RGB2GRAY)[None, ..., None], 3, axis=-1)
     assert warp._estimate_torso_fg_roi(fr_mono_g[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+    fr_mono_vid = np.repeat(fr_mono_g, n, axis=0)
+    tr_man_mono = _make_haar_front_track(fr_mono_vid, 192.0, anchor_y_base, ppm=0.80, detection_method="manual")
+    res_man_mono = warp.warp_video_self_refine(
+        fr_mono_vid, fps=24.0, volume_ml=534.21, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_man_mono, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_man_mono.applied is True and res_man_mono.telemetry["bg_lock_applied"] is False
 
     # 6. Independent core_ring gate: thin pink chest strip (hw=19) connected to a wider lower torso block passes
     # min_sep (~230), raw_frac (~0.23 >= 0.10), AND full-core (~0.71 >= 0.65), yet is rejected specifically by
@@ -1154,7 +1164,7 @@ def test_v024_bg_lock_recentering_skin_patterns_and_fallbacks():
     assert warp._estimate_torso_fg_roi(fr_ring_ok[0], 192.0, anchor_y_base, 0.80, 0.0) is not None
 
 
-def test_v024_r1_review_regressions():
+def test_v024_r1_review_regressions(monkeypatch):
     """R1 regression suite for Devin Fusion + Opus 5.6 findings (skin BG-gate, carry-forward, smooth ramp, compact quant)."""
     from natupy_comfy import warp
     from natupy_comfy.tracker import ShotTrack, TrackAnalysisResult
@@ -1223,17 +1233,19 @@ def test_v024_r1_review_regressions():
     # 3. Opus P1-1: Smooth distanceTransform ramp must NOT crush displacement (<0.5x) via det J global clamp!
     fr_ok, bg_ok = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
     tr_ok_lock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm)
-    tr_ok_nolock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm, detection_method="manual")
     res_lock = warp.warp_video_self_refine(
         fr_ok, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_ok_lock, warp_mode="additive", compact_output=True,
     )
+    monkeypatch.setattr(warp, "_estimate_torso_fg_roi", lambda *args, **kwargs: None)
     res_nolock = warp.warp_video_self_refine(
         fr_ok, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
-        track=tr_ok_nolock, roi_mode="manual", warp_mode="additive", compact_output=True,
+        track=tr_ok_lock, warp_mode="additive", compact_output=True,
     )
+    monkeypatch.undo()
+    assert res_nolock.telemetry["bg_lock_applied"] is False
     assert res_lock.telemetry["min_det_j"] >= 0.20
     ratio_eff = float(res_lock.telemetry["effective_disp_px"]) / max(float(res_nolock.telemetry["effective_disp_px"]), 1e-3)
     assert ratio_eff >= 0.75, f"Smooth ramp crushed displacement too hard: ratio={ratio_eff:.3f}"

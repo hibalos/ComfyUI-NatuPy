@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import gc
 import json
 import math
@@ -38,6 +39,16 @@ _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _VIDEO_OUT_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v"}
 _MAX_POSE_JSON_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
 _MAX_FRAME_ARG = 10_000_000
+
+
+def _trim_process_heap() -> None:
+    """Release freed glibc arena pages back to the OS on Linux (safe no-op elsewhere)."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _is_image_path(path: Path) -> bool:
@@ -81,30 +92,68 @@ def _load_media_u8(
         if start_idx > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_idx))
 
-        frames: list[np.ndarray] = []
+        # Estimate target frame count to preallocate a single contiguous buffer (avoids 2x peak RAM spike!)
+        total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        rem_est = max(0, total_est - start_idx) if total_est > 0 else 0
+        if end_frame is not None:
+            end_rem = max(0, int(end_frame) - start_idx)
+            rem_est = min(rem_est, end_rem) if rem_est > 0 else end_rem
+        if max_frames > 0:
+            rem_est = min(rem_est, int(max_frames)) if rem_est > 0 else int(max_frames)
+
+        arr_u8: np.ndarray | None = None
+        extra_frames: list[np.ndarray] = []
+        count = 0
         cur_idx = start_idx
         while True:
             if end_frame is not None and cur_idx >= end_frame:
                 break
-            if max_frames > 0 and len(frames) >= max_frames:
+            if max_frames > 0 and count >= max_frames:
                 break
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
-            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            if arr_u8 is None:
+                h_f, w_f, c_f = bgr.shape
+                if 1 <= rem_est <= 10000:
+                    arr_u8 = np.empty((rem_est, h_f, w_f, c_f), dtype=np.uint8)
+                    cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=arr_u8[0])
+                    count = 1
+                else:
+                    extra_frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                    count = 1
+            elif count < arr_u8.shape[0]:
+                cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=arr_u8[count])
+                count += 1
+            else:
+                extra_frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                count += 1
             cur_idx += 1
     finally:
         cap.release()
 
-    if not frames:
+    if count == 0:
         raise ValueError(f"No readable video frames in {path} (start_frame={start_frame}, end_frame={end_frame}).")
-    b = len(frames)
-    h, w, c = frames[0].shape
-    arr_u8 = np.empty((b, h, w, c), dtype=np.uint8)
-    for idx in range(b):
-        arr_u8[idx] = frames[idx]
-        frames[idx] = None  # type: ignore[assignment]
-    frames.clear()
+    if arr_u8 is None:
+        h, w, c = extra_frames[0].shape
+        arr_u8 = np.empty((count, h, w, c), dtype=np.uint8)
+        for idx in range(count):
+            arr_u8[idx] = extra_frames[idx]
+            extra_frames[idx] = None  # type: ignore[assignment]
+        extra_frames.clear()
+    elif extra_frames:
+        n_base = arr_u8.shape[0]
+        full = np.empty((count, arr_u8.shape[1], arr_u8.shape[2], arr_u8.shape[3]), dtype=np.uint8)
+        full[:n_base] = arr_u8
+        del arr_u8
+        for k_e, fr_e in enumerate(extra_frames):
+            full[n_base + k_e] = fr_e
+            extra_frames[k_e] = None  # type: ignore[assignment]
+        extra_frames.clear()
+        arr_u8 = full
+    elif count < arr_u8.shape[0]:
+        # Shrink view (untouched tail pages remain demand-paged zero unless heavily oversized)
+        arr_u8 = arr_u8[:count].copy() if count * 4 < arr_u8.shape[0] * 3 else arr_u8[:count]
     return (arr_u8, fps, src_fps, False)
 
 
@@ -116,21 +165,79 @@ def _load_media(
     max_frames: int = 600,
     fps_override: float | None = None,
 ) -> tuple[np.ndarray, float, float, bool]:
-    """Load an image or video into float32 RGB [0, 1] shape (B, H, W, 3) without multi-copy spikes.
+    """Load an image or video directly into float32 RGB [0, 1] shape (B, H, W, 3) without holding a duplicate uint8 copy.
 
     Returns (frames_rgb_f32, fps, src_fps, is_still_image).
     """
-    arr_u8, fps, src_fps, is_still = _load_media_u8(
-        path,
-        start_frame=start_frame,
-        end_frame=end_frame,
-        max_frames=max_frames,
-        fps_override=fps_override,
-    )
-    arr_f32 = np.empty(arr_u8.shape, dtype=np.float32)
-    for idx in range(arr_u8.shape[0]):
-        arr_f32[idx] = arr_u8[idx].astype(np.float32) * (1.0 / 255.0)
-    return (arr_f32, fps, src_fps, is_still)
+    if not path.is_file():
+        raise FileNotFoundError(f"Input file not found: {path}")
+    if _is_image_path(path):
+        arr_u8, fps, src_fps, is_still = _load_media_u8(
+            path, start_frame=start_frame, end_frame=end_frame, max_frames=max_frames, fps_override=fps_override
+        )
+        return (arr_u8.astype(np.float32) * np.float32(1.0 / 255.0), fps, src_fps, is_still)
+
+    cap = cv2.VideoCapture(str(path.resolve()))
+    if not cap.isOpened():
+        raise ValueError(f"Failed to open video file: {path}")
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(src_fps) or src_fps <= 0.1 or src_fps > 240.0:
+            src_fps = 24.0
+        fps = float(fps_override) if (fps_override is not None and fps_override > 0.0) else src_fps
+
+        start_idx = max(0, int(start_frame))
+        if start_idx > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_idx))
+
+        total_est = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        rem_est = max(0, total_est - start_idx) if total_est > 0 else 0
+        if end_frame is not None:
+            end_rem = max(0, int(end_frame) - start_idx)
+            rem_est = min(rem_est, end_rem) if rem_est > 0 else end_rem
+        if max_frames > 0:
+            rem_est = min(rem_est, int(max_frames)) if rem_est > 0 else int(max_frames)
+
+        arr_f32: np.ndarray | None = None
+        extra_f32: list[np.ndarray] = []
+        rgb_scratch: np.ndarray | None = None
+        count = 0
+        cur_idx = start_idx
+        inv_255 = np.float32(1.0 / 255.0)
+        while True:
+            if end_frame is not None and cur_idx >= end_frame:
+                break
+            if max_frames > 0 and count >= max_frames:
+                break
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            if rgb_scratch is None:
+                h_f, w_f, c_f = bgr.shape
+                rgb_scratch = np.empty((h_f, w_f, c_f), dtype=np.uint8)
+                if 1 <= rem_est <= 10000:
+                    arr_f32 = np.empty((rem_est, h_f, w_f, c_f), dtype=np.float32)
+            cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB, dst=rgb_scratch)
+            if arr_f32 is not None and count < arr_f32.shape[0]:
+                np.multiply(rgb_scratch, inv_255, out=arr_f32[count], casting="unsafe")
+            else:
+                extra_f32.append(rgb_scratch.astype(np.float32) * inv_255)
+            count += 1
+            cur_idx += 1
+    finally:
+        cap.release()
+
+    if count == 0:
+        raise ValueError(f"No readable video frames in {path} (start_frame={start_frame}, end_frame={end_frame}).")
+    if arr_f32 is None:
+        arr_f32 = np.stack(extra_f32, axis=0)
+        extra_f32.clear()
+    elif extra_f32:
+        arr_f32 = np.concatenate([arr_f32, np.stack(extra_f32, axis=0)], axis=0)
+        extra_f32.clear()
+    elif count < arr_f32.shape[0]:
+        arr_f32 = arr_f32[:count].copy() if count * 4 < arr_f32.shape[0] * 3 else arr_f32[:count]
+    return (arr_f32, fps, src_fps, False)
 
 
 def _load_occlusion_mask(
@@ -445,7 +552,7 @@ def _write_video_stream_atomic(
                             break
                         u8 = _frame_to_rgb_u8(frm)
                         try:
-                            proc.stdin.write(u8.tobytes())
+                            proc.stdin.write(memoryview(u8))
                             frames_written += 1
                         except (BrokenPipeError, OSError):
                             write_error = True
@@ -622,25 +729,34 @@ def _draw_dashed_hline(
 
 
 def _draw_ruler_grid(panel: np.ndarray, step_px: int = 36, y_top: int = 44) -> None:
+    """Blend subtle ruler grid lines directly in-place (avoids copying the entire panel twice per frame)."""
     h, w = panel.shape[:2]
-    ov = panel.copy()
-    for y in range(y_top, h, step_px):
-        cv2.line(ov, (0, y), (w - 1, y), (210, 235, 255), 1)
-        cv2.line(panel, (0, y), (8, y), (180, 230, 255), 1)
-    for x in range(40, w, 64):
-        cv2.line(ov, (x, y_top), (x, h - 1), (210, 235, 255), 1)
-    cv2.addWeighted(ov, 0.20, panel, 0.80, 0.0, dst=panel)
+    grid_rgb = np.array([210, 235, 255], dtype=np.uint16)
+    ys = range(y_top, h, step_px)
+    xs = range(40, w, 64)
+    # Blend vertical grid lines first, then horizontal (and ticks)
+    if xs:
+        x_idx = np.arange(40, w, 64)
+        col_slice = panel[y_top:h, x_idx].astype(np.uint16)
+        panel[y_top:h, x_idx] = ((col_slice * 4 + grid_rgb + 2) // 5).astype(np.uint8)
+    if ys:
+        y_idx = np.arange(y_top, h, step_px)
+        row_slice = panel[y_idx, :].astype(np.uint16)
+        panel[y_idx, :] = ((row_slice * 4 + grid_rgb + 2) // 5).astype(np.uint8)
+        panel[y_idx, :9] = (180, 230, 255)
 
 
 def _compute_outside_mask_max_diff(
     orig_rgb: np.ndarray,
     dst_rgb: np.ndarray,
-    bust_mask: np.ndarray,
-) -> float:
-    """Compute max absolute RGB difference [0, 1] outside bust_mask frame-by-frame with near-zero RAM."""
+    bust_mask: np.ndarray | None,
+) -> float | None:
+    """Compute max absolute RGB difference [0, 1] outside bust_mask frame-by-frame, or None if unmeasurable."""
+    if orig_rgb is dst_rgb or bust_mask is None:
+        return None
     b, h, w = dst_rgb.shape[:3]
     if orig_rgb.shape[:3] != (b, h, w) or bust_mask.shape[:3] != (b, h, w):
-        return 0.0
+        return None
     src_u8 = orig_rgb.dtype == np.uint8
     dst_u8 = dst_rgb.dtype == np.uint8
     mask_u8 = bust_mask.dtype == np.uint8
@@ -650,8 +766,10 @@ def _compute_outside_mask_max_diff(
         if not out_zone.any():
             continue
         if src_u8 and dst_u8:
-            d = np.abs(dst_rgb[f].astype(np.int16) - orig_rgb[f].astype(np.int16))
-            mv = float(np.max(d[out_zone])) / 255.0
+            ad = cv2.absdiff(dst_rgb[f], orig_rgb[f])
+            ch_max = cv2.max(cv2.max(ad[..., 0], ad[..., 1]), ad[..., 2])
+            _, mv_u8, _, _ = cv2.minMaxLoc(ch_max, mask=out_zone.view(np.uint8))
+            mv = float(mv_u8) / 255.0
         else:
             sf = (orig_rgb[f].astype(np.float32) * (1.0 / 255.0)) if src_u8 else orig_rgb[f]
             df = (dst_rgb[f].astype(np.float32) * (1.0 / 255.0)) if dst_u8 else dst_rgb[f]
@@ -739,7 +857,7 @@ def _prepare_guide_context(
     out_mask_max = (
         _compute_outside_mask_max_diff(src, dst, warp_res.bust_mask)
         if (warp_res.applied and not is_still_mode and src.shape[0] == b)
-        else 0.0
+        else (0.0 if not warp_res.applied else None)
     )
     max_abs = max(10.0, float(np.max(np.abs(dy_series))) * 1.2)
     return {
@@ -784,15 +902,18 @@ def _iter_guided_verification_frames_u8(
     dy_series = ctx["dy_series"]
     det_j = float(ctx["det_j"])
     eff_cond = str(ctx["eff_cond"])
-    out_mask_max = float(ctx["out_mask_max"])
+    out_mask_raw = ctx.get("out_mask_max")
+    out_mask_str = f"{float(out_mask_raw):.4f}" if out_mask_raw is not None else "N/A"
     max_abs = float(ctx["max_abs"])
     volume_ml = float(ctx["volume_ml"])
     fps = float(ctx["fps"])
     mask_is_u8 = warp_res.bust_mask.dtype == np.uint8
 
-    # Precompute waveform polyline points once
+    # Precompute waveform polyline points and static bottom strip ONCE (zero per-frame polyline redraw!)
+    out_w = pw * 2
+    out_h = ph + wave_h
     pl, pr, pt, pb = 68, 20, 24, 20
-    ww = (pw * 2) - pl - pr
+    ww = out_w - pl - pr
     wh = wave_h - pt - pb
     yz = pt + wh // 2
     pts = []
@@ -803,13 +924,42 @@ def _iter_guided_verification_frames_u8(
         pts.append((px, py))
     pts_arr = np.array(pts, dtype=np.int32) if len(pts) >= 2 else None
 
+    base_strip = np.full((wave_h, out_w, 3), (18, 22, 28), dtype=np.uint8)
+    cv2.rectangle(base_strip, (pl, pt), (pl + ww, pt + wh), (45, 52, 62), 1)
+    cv2.line(base_strip, (pl, yz), (pl + ww, yz), (90, 100, 115), 1)
+    cv2.putText(base_strip, f"-{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+    cv2.putText(base_strip, "  0px", (6, yz + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+    cv2.putText(base_strip, f"+{max_abs:.0f}px", (6, pt + wh), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+    if pts_arr is not None:
+        cv2.polylines(base_strip, [pts_arr], False, (255, 90, 210), 2, cv2.LINE_AA)
+
+    pip_w = max(84, pw // 5)
+    pip_h = max(56, int(round(pip_w * ph / max(pw, 1))))
+    px0_pip, py0_pip = pw - pip_w - 8, ph - pip_h - 8
+    hdr = f"NatuPy {volume_ml:g} mL ({eff_cond})" if warp_res.applied else f"Skipped ({warp_res.reason[:28]})"
+
+    # Reuse single output canvas buffer (zero hstack/vstack allocations per frame!)
+    canvas = np.empty((out_h, out_w, 3), dtype=np.uint8)
+    p_src_view = canvas[:ph, :pw]
+    p_dst_view = canvas[:ph, pw:]
+    strip_view = canvas[ph:, :]
+
     for f in range(b):
         src_f_u8 = _frame_to_rgb_u8(src[f if src.shape[0] == b else 0])
         dst_f_u8 = _frame_to_rgb_u8(dst[f])
-        p_src = cv2.resize(src_f_u8, (pw, ph), interpolation=cv2.INTER_AREA)
-        p_dst = cv2.resize(dst_f_u8, (pw, ph), interpolation=cv2.INTER_AREA)
-        _draw_ruler_grid(p_src, y_top=44)
-        _draw_ruler_grid(p_dst, y_top=44)
+        cv2.resize(src_f_u8, (pw, ph), dst=p_src_view, interpolation=cv2.INTER_AREA)
+        cv2.resize(dst_f_u8, (pw, ph), dst=p_dst_view, interpolation=cv2.INTER_AREA)
+
+        # Compute |Diff|x6 heatmap PiP at tiny (pip_w, pip_h) BEFORE drawing overlays (44x fewer pixels than full-res!)
+        pip_img: np.ndarray | None = None
+        if warp_res.applied:
+            diff_small = cv2.resize(cv2.absdiff(p_dst_view, p_src_view), (pip_w, pip_h), interpolation=cv2.INTER_AREA)
+            diff_gray = np.mean(diff_small, axis=-1, dtype=np.float32)
+            diff_u8 = np.clip(diff_gray * np.float32(6.0), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
+            pip_img = cv2.cvtColor(cv2.applyColorMap(diff_u8, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
+
+        _draw_ruler_grid(p_src_view, y_top=44)
+        _draw_ruler_grid(p_dst_view, y_top=44)
 
         y_ref_src = int(round(float(src_anchor_y[f]) * sy))
         y_ref = int(round(float(anchor_y[f]) * sy))
@@ -822,48 +972,39 @@ def _iter_guided_verification_frames_u8(
             m_thr = 38 if mask_is_u8 else 0.15
             mc = cv2.resize((warp_res.bust_mask[f] > m_thr).astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_NEAREST)
             cnts, _ = cv2.findContours(mc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            ov = p_dst.copy()
-            cv2.drawContours(ov, cnts, -1, (100, 255, 140), 1, cv2.LINE_AA)
-            cv2.addWeighted(ov, 0.45, p_dst, 0.55, 0.0, dst=p_dst)
+            if cnts:
+                ov = p_dst_view.copy()
+                cv2.drawContours(ov, cnts, -1, (100, 255, 140), 1, cv2.LINE_AA)
+                cv2.addWeighted(ov, 0.45, p_dst_view, 0.55, 0.0, dst=p_dst_view)
 
         # Yellow dashed REF line on both panels (locked to simulated N3 bust apex)
-        _draw_dashed_hline(p_src, y_ref_src, 10, pw - 10, (255, 230, 80), 2)
-        _draw_dashed_hline(p_dst, y_ref, 10, pw - 10, (255, 230, 80), 2)
-        cv2.putText(p_src, "REF", (12, max(58, y_ref_src - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
-        cv2.putText(p_dst, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+        _draw_dashed_hline(p_src_view, y_ref_src, 10, pw - 10, (255, 230, 80), 2)
+        _draw_dashed_hline(p_dst_view, y_ref, 10, pw - 10, (255, 230, 80), 2)
+        cv2.putText(p_src_view, "REF", (12, max(58, y_ref_src - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(p_dst_view, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
 
         # Magenta live dY guide line + arrow + |Diff|x6 heatmap PiP
         if warp_res.applied:
-            cv2.line(p_dst, (10, y_cur), (pw - 10, y_cur), (255, 90, 210), 2, cv2.LINE_AA)
+            cv2.line(p_dst_view, (10, y_cur), (pw - 10, y_cur), (255, 90, 210), 2, cv2.LINE_AA)
             xm = min(pw - 36, max(36, x_ref))
             if abs(y_cur - y_ref) >= 3:
-                cv2.arrowedLine(p_dst, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
-            cv2.circle(p_dst, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
-
-            diff_f = np.mean(np.abs(dst_f_u8.astype(np.int16) - src_f_u8.astype(np.int16)), axis=-1)
-            heat = cv2.cvtColor(
-                cv2.applyColorMap(np.clip(diff_f * 6.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO),
-                cv2.COLOR_BGR2RGB,
-            )
-            pip_w = max(84, pw // 5)
-            pip_h = max(56, int(round(pip_w * ph / max(pw, 1))))
-            pip = cv2.resize(heat, (pip_w, pip_h), interpolation=cv2.INTER_AREA)
-            px0, py0 = pw - pip_w - 8, ph - pip_h - 8
-            p_dst[py0 : py0 + pip_h, px0 : px0 + pip_w] = pip
-            cv2.rectangle(p_dst, (px0, py0), (px0 + pip_w, py0 + pip_h), (210, 220, 230), 1)
-            cv2.putText(p_dst, "|Diff|x6", (px0 + 4, py0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
+                cv2.arrowedLine(p_dst_view, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
+            cv2.circle(p_dst_view, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
+            if pip_img is not None:
+                p_dst_view[py0_pip : py0_pip + pip_h, px0_pip : px0_pip + pip_w] = pip_img
+                cv2.rectangle(p_dst_view, (px0_pip, py0_pip), (px0_pip + pip_w, py0_pip + pip_h), (210, 220, 230), 1)
+                cv2.putText(p_dst_view, "|Diff|x6", (px0_pip + 4, py0_pip + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
 
         # Headers
-        cv2.rectangle(p_src, (0, 0), (pw, 42), (14, 18, 24), -1)
-        cv2.putText(p_src, "Original (Reference)", (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 230, 80), 1, cv2.LINE_AA)
-        cv2.putText(p_src, f"f={f:03d}/{b-1:03d} ({f/max(fps,1.0):.2f}s)", (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (210, 220, 230), 1, cv2.LINE_AA)
+        cv2.rectangle(p_src_view, (0, 0), (pw, 42), (14, 18, 24), -1)
+        cv2.putText(p_src_view, "Original (Reference)", (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(p_src_view, f"f={f:03d}/{b-1:03d} ({f/max(fps,1.0):.2f}s)", (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (210, 220, 230), 1, cv2.LINE_AA)
 
-        cv2.rectangle(p_dst, (0, 0), (pw, 42), (14, 18, 24), -1)
-        hdr = f"NatuPy {volume_ml:g} mL ({eff_cond})" if warp_res.applied else f"Skipped ({warp_res.reason[:28]})"
-        cv2.putText(p_dst, hdr, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 90, 210), 1, cv2.LINE_AA)
+        cv2.rectangle(p_dst_view, (0, 0), (pw, 42), (14, 18, 24), -1)
+        cv2.putText(p_dst_view, hdr, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 90, 210), 1, cv2.LINE_AA)
         cv2.putText(
-            p_dst,
-            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_max:.4f}",
+            p_dst_view,
+            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_str}",
             (10, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.38,
@@ -872,17 +1013,10 @@ def _iter_guided_verification_frames_u8(
             cv2.LINE_AA,
         )
 
-        top = np.hstack([p_src, p_dst])
-
-        # Synchronized bottom waveform strip
-        strip = np.full((wave_h, top.shape[1], 3), (18, 22, 28), dtype=np.uint8)
-        cv2.rectangle(strip, (pl, pt), (pl + ww, pt + wh), (45, 52, 62), 1)
-        cv2.line(strip, (pl, yz), (pl + ww, yz), (90, 100, 115), 1)
-        cv2.putText(strip, f"-{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(strip, "  0px", (6, yz + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
-        cv2.putText(strip, f"+{max_abs:.0f}px", (6, pt + wh), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        # Copy pre-rendered static bottom strip and draw only dynamic cursor + dY label
+        strip_view[:] = base_strip
         cv2.putText(
-            strip,
+            strip_view,
             f"NatuPy Verified Bust dY (CLI standalone) | {volume_ml:g} mL {eff_cond} | dY={dy_f:+5.1f}px",
             (pl, 16),
             cv2.FONT_HERSHEY_SIMPLEX,
@@ -891,13 +1025,11 @@ def _iter_guided_verification_frames_u8(
             1,
             cv2.LINE_AA,
         )
-        if pts_arr is not None:
-            cv2.polylines(strip, [pts_arr], False, (255, 90, 210), 2, cv2.LINE_AA)
         px_cur, py_cur = pts[f]
-        cv2.line(strip, (px_cur, pt), (px_cur, pt + wh), (255, 255, 255), 1, cv2.LINE_AA)
-        cv2.circle(strip, (px_cur, py_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
+        cv2.line(strip_view, (px_cur, pt), (px_cur, pt + wh), (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.circle(strip_view, (px_cur, py_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
 
-        yield np.vstack([top, strip])
+        yield canvas
 
 
 def render_guided_verification_frames(
@@ -1210,6 +1342,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (FileNotFoundError, ValueError, OSError) as exc:
         print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
         return 2
+    _trim_process_heap()
 
     if is_still and not args.inspect:
         if args.multi_person == "all_confirmed_adults" or (args.per_track_volumes or "").strip():
@@ -1350,7 +1483,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 render_debug=False,
                 analyze_all_people=(not is_still and args.multi_person == "all_confirmed_adults"),
                 compact_output=True,
+                sparse_occlusion=(occ_mask is None),
             )
+            _trim_process_heap()
             if (args.advisor_url or "").strip():
                 crop_ids, mid_id = select_advisor_frame_indices(b, track)
                 needed_ids = set(crop_ids) | {mid_id}
@@ -1419,6 +1554,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 render_debug=bool(args.debug_out),
             )
         else:
+            need_orig_after_warp = bool(args.guide_out)
+            need_bust_mask = bool(args.mask_out or args.guide_out)
             warp_res = warp_video_self_refine(
                 frames_u8,
                 fps=fps,
@@ -1451,17 +1588,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 per_track_volumes_json=str(args.per_track_volumes or ""),
                 compact_output=True,
                 compute_latent_mask=False,
+                return_bust_mask=need_bust_mask,
+                in_place_compact=(not need_orig_after_warp),
             )
 
         # Free occlusion buffers immediately before streaming video outputs
         if track is not None:
             track.occlusion_mask = np.zeros((0, 0, 0), dtype=np.uint8)
+            track.occ_patches = None
         occ_mask = None
-        gc.collect()
+        _trim_process_heap()
 
         reason_str = gate_block_reason if (not enable_gate and gate_block_reason) else warp_res.reason
         audio_src = None if (is_still or args.no_audio or fps_changed) else in_path
         outputs_written = {}
+        guide_out_mask_checked = False
+        guide_out_mask_max: float | None = None
 
         if args.output:
             outputs_written["video"] = _write_video_atomic(
@@ -1529,6 +1671,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 condition=eff_condition,
                 fps=fps,
             )
+            guide_out_mask_checked = True
+            guide_out_mask_max = g_ctx["out_mask_max"]
             outputs_written["guide"] = _write_video_stream_atomic(
                 lambda: _iter_guided_verification_frames_u8(frames_u8, warp_res, g_ctx),
                 num_frames=int(g_ctx["b"]),
@@ -1542,11 +1686,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 audio_fps=src_fps,
             )
 
-        out_mask_max = (
-            _compute_outside_mask_max_diff(frames_u8, warp_res.images_rgb, warp_res.bust_mask)
-            if (warp_res.applied and not is_still)
-            else 0.0
-        )
+        if guide_out_mask_checked:
+            out_mask_max = guide_out_mask_max
+        elif not warp_res.applied:
+            out_mask_max = 0.0
+        elif not is_still and warp_res.bust_mask.size > 0 and warp_res.images_rgb is not frames_u8:
+            out_mask_max = _compute_outside_mask_max_diff(frames_u8, warp_res.images_rgb, warp_res.bust_mask)
+        else:
+            out_mask_max = None
 
         summary = {
             "mode": "still_image_canvas" if is_still else "video_self_refine",
@@ -1554,7 +1701,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "applied": bool(warp_res.applied),
             "reason": reason_str,
             "needs_stage2": bool(warp_res.needs_stage2),
-            "outside_mask_max_diff": round(out_mask_max, 6),
+            "outside_mask_checked": out_mask_max is not None,
+            "outside_mask_max_diff": round(out_mask_max, 6) if out_mask_max is not None else None,
             "telemetry": warp_res.telemetry,
             "outputs": outputs_written,
         }
@@ -1572,10 +1720,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
         elif warp_res.applied:
+            out_m_str = f"{out_mask_max:.4f}" if out_mask_max is not None else "unmeasured"
             print(
                 f"[natupy-warp] detJ>={warp_res.telemetry.get('min_det_j', 1.0):.2f} | "
                 f"eff_disp={warp_res.telemetry.get('effective_disp_px', 0.0):.1f}px | "
-                f"outside_mask={out_mask_max:.4f}",
+                f"outside_mask={out_m_str}",
                 file=sys.stderr,
             )
         for k_out, info in outputs_written.items():

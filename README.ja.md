@@ -14,8 +14,8 @@
 ## v0.2 アーキテクチャ（デフォルト純 2.5D ワープ ＋ 損傷時のみ遅延 Stage-2 修復）
 
 1. **ショット分割・両側シミュレーション・高速正規化 TPS ワープ**：
-   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、複数人物時のフェイルクローズド判定（`target_track < 0` で自動スキップ）、横向きでも崩れない垂直基準の `px_per_mm`、連続 `yaw(t)`、腕上げガード、カメラ補償 3D 胸郭ドライブ、SNR ゲート付き既存揺れ観測、遮蔽マスク（外部 `MASK` または内蔵前腕カプセル＋DIS 外れ値）を出力します。
-   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、横向き速度を `R(yaw)^T` で前後 `drive[2]` へ正しく回転（カメラ側乳房のみ描画、正面・斜めは両側独立投影）。事前計算した正規化 TPS 基底＋変位場テーパリング（アルファ二重輪郭なし）＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム（`warp_mode="residual"`）＋静止デッドバンド（ビット同一素通り）を適用します。
+   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、複数人物時のフェイルクローズド判定（`target_track < 0` で自動スキップ）、実写顔（Haar）・アニメ／イラスト顔（同梱 MIT `lbpcascade_animeface.xml`＋弱 Haar 調停）・全身（HOG）・茶髪／ポニーテール分離付き肌領域フォールバックの自動検出、横向きでも崩れない垂直基準の `px_per_mm`、連続 `yaw(t)`、腕上げガード、カメラ補償 3D 胸郭ドライブ、SNR ゲート付き既存揺れ観測、遮蔽マスク（外部 `MASK` または内蔵前腕カプセル＋DIS 外れ値）を出力します。
+   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、横向き速度を `R(yaw)^T` で前後 `drive[2]` へ正しく回転（カメラ側乳房のみ描画、正面・斜めは両側独立投影）。自動モードと **`roi_mode="manual"` の双方**で GrabCut 背景ロック（`bg_lock`）を適用し（手動モードはユーザー指定 `manual_chest_x` を保持し、`view_angle="auto"` の既定は `"front"`）、事前計算した正規化 TPS 基底＋変位場テーパリング（アルファ二重輪郭なし）＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム（`warp_mode="residual"`）＋静止デッドバンド（ビット同一素通り）を適用します。
 2. **損傷駆動の遅延（Lazy）Stage-2 合成（`NatuPyCompositeStage2`）**：
    - `needs_stage2` は固定ピクセル閾値ではなく、**実際のワープ損傷**（`det J` クランプ発生・遮蔽解除ホール面積 `> 4%`・横顔シルエット破綻・静止画キャンバス `B == 1`）時のみ `True` になります。
    - `NatuPyCompositeStage2` は ComfyUI の `check_lazy_status` により `needs_stage2=False` 時は Stage-2 V2V 枝を実行せずスキップします。実行時はマスク外縁リングの低周波色合わせ後に `1x` 等倍合成し、背景・遮蔽物を一切汚しません。（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください。）
@@ -119,3 +119,4 @@ llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \
 
 - **ComfyUI-NatuPy**：[MIT License](LICENSE)
 - **NatuPy 本体**：[MIT License](https://github.com/mino-minomushi/NatuPy/blob/main/LICENSE)（`Copyright (c) 2026 るー (@ru__ru__ru__ru)`）。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+- **同梱 `lbpcascade_animeface.xml`**：[MIT License](http://anime.udp.jp/data/lbpcascade_animeface.xml)（`Copyright (C) 2011 by nagadomi@nurs.or.jp`）。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
