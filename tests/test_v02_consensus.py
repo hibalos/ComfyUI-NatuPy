@@ -1702,3 +1702,90 @@ def test_r4_http_deadline_enforced_during_slow_dns_and_stalled_tls(monkeypatch):
         stop_ev.set()
         srv.close()
         th.join(timeout=1.0)
+
+
+def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
+    """Verify #0/#1 metadata, all_confirmed_adults, per_track_volumes_json (0 mL vs 635 mL), and safety fail-closed."""
+    b, h, w = 18, 320, 560
+    frames = np.zeros((b, h, w, 3), dtype=np.float32)
+    poses = []
+    for f in range(b):
+        canvas = np.full((h, w, 3), (185, 178, 165), dtype=np.uint8)
+        dy = int(round(12.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
+        # Two distinct adult avatars side by side: #0 on left (x=140), #1 on right (x=400)
+        _draw_side_avatar(canvas, 140.0, 120.0 + dy, facing="right")
+        _draw_side_avatar(canvas, 400.0, 120.0 + dy, facing="right")
+        frames[f] = canvas.astype(np.float32) / 255.0
+        p0 = {0: (165, 78 + dy, 0.9), 1: (140, 120 + dy, 0.9), 2: (136, 125 + dy, 0.85), 5: (144, 125 + dy, 0.85), 8: (138, 285 + dy, 0.85), 11: (142, 285 + dy, 0.85)}
+        p1 = {0: (425, 78 + dy, 0.9), 1: (400, 120 + dy, 0.9), 2: (396, 125 + dy, 0.85), 5: (404, 125 + dy, 0.85), 8: (398, 285 + dy, 0.85), 11: (402, 285 + dy, 0.85)}
+        poses.append(_pose_dict_18(w, h, [p0, p1]))
+
+    # 1. Default track (target_track=-1, track_all_people=False) fails closed YET still reports #0 & #1 metadata!
+    tr_def = analyze_video_track(frames, fps=24.0, pose_keypoints=poses, render_debug=True)
+    assert tr_def.has_eligible_subject is False
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_def.reason
+    assert len(tr_def.shots[0].detected_people_f0) == 2
+    assert [p["track_id"] for p in tr_def.shots[0].detected_people_f0] == [0, 1]
+
+    # 2. Default warp (skip_if_multiple) still skips cleanly
+    r_skip = warp_video_self_refine(
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True, pose_keypoints=poses,
+    )
+    assert r_skip.applied is False and "MULTI_PERSON" in r_skip.reason
+
+    # 3. all_confirmed_adults + per_track_volumes_json: #0 = 0 mL (untouched), #1 = 635.07 mL none (warped!)
+    r_all = warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="bra",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        pose_keypoints=poses,
+        warp_mode="additive",
+        multi_person_mode="all_confirmed_adults",
+        per_track_volumes_json='{"0": 0, "1": {"volume_ml": 635.07, "condition": "none"}}',
+        render_debug=True,
+    )
+    assert r_all.applied is True
+    assert r_all.telemetry["min_det_j"] >= 0.20
+    # Left half (#0 at 0 mL) MUST stay bit-identical while right half (#1 at 635 mL) is clearly warped!
+    assert np.array_equal(r_all.images_rgb[:, :, :280, :], frames[:, :, :280, :])
+    assert float(np.max(np.abs(r_all.images_rgb[:, :, 280:, :] - frames[:, :, 280:, :]))) > 0.05
+    persons_tel = r_all.telemetry["shots"][0]["persons"]
+    assert len(persons_tel) == 2
+    assert persons_tel[0]["track_id"] == 0 and persons_tel[0]["applied"] is False
+    assert persons_tel[1]["track_id"] == 1 and persons_tel[1]["applied"] is True and persons_tel[1]["volume_ml"] == 635.07
+
+    # 4. Minor prompt MUST still block ALL people even under all_confirmed_adults!
+    r_minor = warp_video_self_refine(
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        prompt="An adult woman and a boy jumping rope together.",
+        pose_keypoints=poses, multi_person_mode="all_confirmed_adults",
+    )
+    assert r_minor.applied is False and "BLOCKED_MINOR" in r_minor.reason
+
+    # 5. Advisor condition cap ("sports") MUST tighten per_track_volumes_json requesting "none"!
+    adv_sports = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, max_condition_mobility="sports")
+    r_cap = warp_video_self_refine(
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        pose_keypoints=poses, advice=adv_sports, warp_mode="additive",
+        multi_person_mode="all_confirmed_adults",
+        per_track_volumes_json='{"0": {"volume_ml": 400.0, "condition": "none"}, "1": {"volume_ml": 635.07, "condition": "none"}}',
+    )
+    assert r_cap.applied is True
+    for pt in r_cap.telemetry["shots"][0]["persons"]:
+        assert pt["condition"] == "sports"
+
+    # 6. Malformed per_track_volumes_json fails closed cleanly!
+    for bad_json in ("{bad", '["list"]', '{"0": true}', '{"-1": 400}', '{"0": 1500}', '{"0": {"volume_ml": 400, "condition": "invalid"}}'):
+        r_bad = warp_video_self_refine(
+            frames, fps=24.0, volume_ml=400.0, condition="none",
+            confirm_adult_character=True, confirm_generated_or_cg=True,
+            pose_keypoints=poses, multi_person_mode="all_confirmed_adults",
+            per_track_volumes_json=bad_json,
+        )
+        assert r_bad.applied is False and "SKIPPED_INVALID_PER_TRACK_VOLUMES" in r_bad.reason

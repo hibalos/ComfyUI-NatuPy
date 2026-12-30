@@ -548,11 +548,13 @@ def _detect_haar_shot(
             eff_v = v_lbl if view_hint == "auto" else view_hint
             if eff_v == "side_right":
                 yaw = math.pi * 0.5
+                thorax_x = face_cx - 0.15 * fw
             elif eff_v == "side_left":
                 yaw = -math.pi * 0.5
+                thorax_x = face_cx + 0.15 * fw
             else:
                 yaw = 0.0
-            thorax_x = face_cx
+                thorax_x = face_cx
             thorax_y = face_bot + 1.05 * fh
             bbox = (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, face_bot + 2.2 * fh)
             obs_by_frame[int(idx)].append(
@@ -601,7 +603,8 @@ def _detect_skin_heuristic_shot(
         sample_ids = np.unique(np.linspace(0, n - 1, min(n, 16), dtype=int))
         sub = shot_frames_u8[sample_ids].astype(np.float32)
         t_std = np.mean(np.std(sub, axis=0), axis=2)
-        mot_thr = max(10.0, float(np.percentile(t_std, 70)) * 2.2)
+        # Use 35th percentile (background floor) so multi-person scenes (>30% moving area) don't suppress subjects!
+        mot_thr = max(10.0, min(22.0, float(np.percentile(t_std, 35)) * 3.0))
         fg_motion = (t_std > mot_thr).astype(np.uint8) * 255
         fg_motion = cv2.morphologyEx(fg_motion, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
         fg_mask = fg_motion if int((fg_motion > 0).sum()) > int(0.01 * h * w) else fg_color
@@ -662,7 +665,14 @@ def _detect_skin_heuristic_shot(
 
         yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
         ppm = float(np.clip(hh / 245.0, 0.28, 2.2))
-        thorax_x = hcx
+        # In side profiles, hair occludes the back of the head so skin centroid hcx sits on the front face;
+        # offset back toward the ear/neck spine axis so NatuPy's forward rest.z lands on the actual bust.
+        if va == "side_right":
+            thorax_x = hcx - 0.28 * hh
+        elif va == "side_left":
+            thorax_x = hcx + 0.28 * hh
+        else:
+            thorax_x = hcx
         thorax_y = hy + 1.56 * hh
         bbox = (float(hx - hw), float(hy), float(hx + 2 * hw), float(hy + 2.8 * hh))
         candidates.append(
@@ -678,8 +688,21 @@ def _detect_skin_heuristic_shot(
             )
         )
 
-    candidates.sort(key=lambda c: c.torso_xy[0])
-    return candidates
+    # Suppress tiny secondary skin/background-motion fragments nested inside a larger person's upper-body bbox
+    # (e.g., bouncing hair tips against a warm wall behind a person's neck).
+    candidates.sort(key=lambda c: c.px_per_mm, reverse=True)
+    kept_cands: list[_PersonObs] = []
+    for cand in candidates:
+        cx_c = 0.5 * (cand.bbox[0] + cand.bbox[2])
+        cy_c = cand.bbox[1] + 0.18 * (cand.bbox[3] - cand.bbox[1])
+        nested = any(
+            (k.bbox[0] <= cx_c <= k.bbox[2] and k.bbox[1] <= cy_c <= k.bbox[3] and cand.px_per_mm < 0.65 * k.px_per_mm)
+            for k in kept_cands
+        )
+        if not nested:
+            kept_cands.append(cand)
+    kept_cands.sort(key=lambda c: c.torso_xy[0])
+    return kept_cands
 
 
 def _yaw_to_view_label(yaw_rad: float) -> str:
@@ -983,6 +1006,8 @@ class ShotTrack:
     w_visible: np.ndarray
     thorax_roi_f0: tuple[int, int, int, int] = (0, 0, 0, 0)
     pose_per_frame: list[dict[str, tuple[float, float, float]] | None] = field(default_factory=list)
+    detected_people_f0: list[dict[str, Any]] = field(default_factory=list)
+    sub_tracks: list["ShotTrack"] = field(default_factory=list)
 
     @property
     def length(self) -> int:
@@ -1032,6 +1057,8 @@ class TrackAnalysisResult:
                     "quasi_static_occ_frames": int(np.sum(s.is_quasi_static_occ)),
                     "mean_observed_conf": round(float(np.mean(s.observed_conf)), 3) if len(s.observed_conf) else 0.0,
                     "mean_w_visible": round(float(np.mean(s.w_visible)), 3) if len(s.w_visible) else 0.0,
+                    "detected_people": s.detected_people_f0,
+                    "sub_track_count": len(s.sub_tracks),
                 }
                 for s in self.shots
             ],
@@ -1073,6 +1100,7 @@ def _make_ineligible_shot(
     person_count: int,
     target_track: int,
     has_external_matte: bool,
+    detected_people_f0: list[dict[str, Any]] | None = None,
 ) -> ShotTrack:
     n = end - start
     z = np.zeros(n, dtype=np.float64)
@@ -1108,7 +1136,28 @@ def _make_ineligible_shot(
         w_pose=zf.copy(),
         w_visible=zf.copy(),
         pose_per_frame=[None] * n,
+        detected_people_f0=list(detected_people_f0) if detected_people_f0 else [],
     )
+
+
+def _summarize_detected_people(track_lists: list[list[_PersonObs]]) -> list[dict[str, Any]]:
+    """Produce stable left-to-right #0, #1, ... summary records for debug labels & track_json."""
+    out: list[dict[str, Any]] = []
+    for tid, tr in enumerate(track_lists):
+        if not tr:
+            continue
+        obs0 = next((o for o in tr if o.has_torso_anchor), tr[0])
+        out.append(
+            {
+                "track_id": tid,
+                "bbox": [round(float(v), 1) for v in obs0.bbox],
+                "anchor_xy": [round(float(obs0.torso_xy[0]), 1), round(float(obs0.torso_xy[1]), 1)],
+                "view_angle": _yaw_to_view_label(obs0.yaw_rad),
+                "px_per_mm": round(float(obs0.px_per_mm), 3),
+                "has_torso_anchor": bool(obs0.has_torso_anchor),
+            }
+        )
+    return out
 
 
 def _analyze_single_shot(
@@ -1129,6 +1178,7 @@ def _analyze_single_shot(
     manual_chest_y: float,
     manual_px_per_mm: float,
     chest_tilt_deg: float,
+    analyze_all_people: bool = False,
 ) -> tuple[ShotTrack, np.ndarray]:
     """Run full tracking & analysis strictly inside one shot [start, end)."""
     n, h, w = shot_u8.shape[:3]
@@ -1138,10 +1188,92 @@ def _analyze_single_shot(
     default_ppm = float(np.clip(h / 605.0, 0.30, 2.5))
     selected_obs: list[_PersonObs | None] = [None] * n
     all_people_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in range(n)]
+    detected_people_f0: list[dict[str, Any]] = []
     det_method = "none"
     person_count = 0
     selected_tid = 0
     anchor_type = "thorax_midline"
+
+    def _build_all_people_shot(
+        track_lists: list[list[_PersonObs]],
+        method_name: str,
+        p_cnt: int,
+    ) -> tuple[ShotTrack, np.ndarray]:
+        people_meta = _summarize_detected_people(track_lists)
+        sub_list: list[ShotTrack] = []
+        merged_occ = ext_occ_shot.copy() if ext_occ_shot is not None else np.zeros((n, h, w), dtype=np.float32)
+        for tid in range(len(track_lists)):
+            sub_s, sub_occ = _analyze_single_shot(
+                shot_u8,
+                start,
+                end,
+                fps,
+                pose_provided=pose_provided,
+                pose_per_frame_flag=pose_per_frame_flag,
+                shot_pose_obs=shot_pose_obs,
+                ext_occ_shot=ext_occ_shot,
+                target_track=tid,
+                roi_mode=roi_mode,
+                view_angle=view_angle,
+                camera_stabilize=camera_stabilize,
+                manual_chest_x=manual_chest_x,
+                manual_chest_y=manual_chest_y,
+                manual_px_per_mm=manual_px_per_mm,
+                chest_tilt_deg=chest_tilt_deg,
+                analyze_all_people=False,
+            )
+            sub_s.detected_people_f0 = people_meta
+            sub_list.append(sub_s)
+            merged_occ = np.maximum(merged_occ, sub_occ)
+        first_elig = next((s for s in sub_list if s.eligible), None)
+        if first_elig is None:
+            out_s = _make_ineligible_shot(
+                start,
+                end,
+                sub_list[0].reason if sub_list else "SKIPPED_NO_ELIGIBLE_SUBJECT",
+                method_name,
+                p_cnt,
+                -1,
+                has_ext_matte,
+                detected_people_f0=people_meta,
+            )
+            out_s.sub_tracks = sub_list
+            return out_s, merged_occ
+        primary = ShotTrack(
+            start=first_elig.start,
+            end=first_elig.end,
+            eligible=True,
+            reason=f"ELIGIBLE_MULTI_PERSON ({sum(1 for s in sub_list if s.eligible)}/{p_cnt} tracks, {method_name})",
+            detection_method=method_name,
+            person_count=p_cnt,
+            selected_track=-1,
+            px_per_mm=first_elig.px_per_mm,
+            anchor_type=first_elig.anchor_type,
+            anchor_x_px=first_elig.anchor_x_px,
+            anchor_y_px=first_elig.anchor_y_px,
+            drive_x_m=first_elig.drive_x_m,
+            drive_y_m=first_elig.drive_y_m,
+            drive_z_m=first_elig.drive_z_m,
+            yaw_rad=first_elig.yaw_rad,
+            view_angle=first_elig.view_angle,
+            chest_tilt_deg=first_elig.chest_tilt_deg,
+            camera_comp_method=first_elig.camera_comp_method,
+            tracker_noise_px=first_elig.tracker_noise_px,
+            observed_rel_y_px=first_elig.observed_rel_y_px,
+            observed_conf=first_elig.observed_conf,
+            occ_coverage=first_elig.occ_coverage,
+            is_quasi_static_occ=first_elig.is_quasi_static_occ,
+            has_external_matte=has_ext_matte,
+            w_track=first_elig.w_track,
+            w_yaw=first_elig.w_yaw,
+            w_pose=first_elig.w_pose,
+            w_visible=first_elig.w_visible,
+            thorax_roi_f0=first_elig.thorax_roi_f0,
+            pose_per_frame=first_elig.pose_per_frame,
+            detected_people_f0=people_meta,
+            sub_tracks=sub_list,
+        )
+        return primary, merged_occ
 
     # ---- Step 1: Multi-source subject detection & fail-closed multi-person check ----
     if roi_mode == "manual":
@@ -1210,7 +1342,8 @@ def _analyze_single_shot(
         max_same_f = max((len(lst) for lst in shot_pose_obs), default=0)
         min_persist = min(3, n) if pose_per_frame_flag else 1
         persistent = [tr for tr in tracks if len(tr) >= min_persist]
-        if not persistent and tracks and max_same_f > 1 and target_track < 0:
+        detected_people_f0 = _summarize_detected_people(persistent if persistent else tracks)
+        if not persistent and tracks and max_same_f > 1 and target_track < 0 and not analyze_all_people:
             return (
                 _make_ineligible_shot(
                     start,
@@ -1220,6 +1353,7 @@ def _analyze_single_shot(
                     max_same_f,
                     target_track,
                     has_ext_matte,
+                    detected_people_f0=detected_people_f0,
                 ),
                 shot_occ,
             )
@@ -1231,6 +1365,8 @@ def _analyze_single_shot(
                 ),
                 shot_occ,
             )
+        if analyze_all_people and len(persistent) > 1:
+            return _build_all_people_shot(persistent, det_method, person_count)
         if (len(persistent) > 1 or max_same_f > 1) and target_track < 0:
             return (
                 _make_ineligible_shot(
@@ -1241,6 +1377,7 @@ def _analyze_single_shot(
                     person_count,
                     target_track,
                     has_ext_matte,
+                    detected_people_f0=detected_people_f0,
                 ),
                 shot_occ,
             )
@@ -1255,6 +1392,7 @@ def _analyze_single_shot(
                     len(persistent),
                     selected_tid,
                     has_ext_matte,
+                    detected_people_f0=detected_people_f0,
                 ),
                 shot_occ,
             )
@@ -1270,6 +1408,7 @@ def _analyze_single_shot(
                     person_count,
                     selected_tid,
                     has_ext_matte,
+                    detected_people_f0=detected_people_f0,
                 ),
                 shot_occ,
             )
@@ -1289,6 +1428,9 @@ def _analyze_single_shot(
             haar_max_stale = max(30, haar_stride * 2 + 2)
             tracks = _match_tracklets(haar_obs, w, h, max_stale_frames=haar_max_stale)
             max_same_f = max((len(lst) for lst in haar_obs), default=0)
+            detected_people_f0 = _summarize_detected_people(tracks)
+            if analyze_all_people and len(tracks) > 1:
+                return _build_all_people_shot(tracks, det_method, max(max_same_f, len(tracks)))
             if (max_same_f >= 2 or len(tracks) > 1) and target_track < 0:
                 p_cnt = max(max_same_f, len(tracks))
                 return (
@@ -1300,6 +1442,7 @@ def _analyze_single_shot(
                         p_cnt,
                         target_track,
                         has_ext_matte,
+                        detected_people_f0=detected_people_f0,
                     ),
                     shot_occ,
                 )
@@ -1308,7 +1451,8 @@ def _analyze_single_shot(
             if selected_tid >= person_count:
                 return (
                     _make_ineligible_shot(
-                        start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte
+                        start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte,
+                        detected_people_f0=detected_people_f0,
                     ),
                     shot_occ,
                 )
@@ -1323,6 +1467,7 @@ def _analyze_single_shot(
             det_method = "skin_heuristic_fallback"
             skin_cands = _detect_skin_heuristic_shot(shot_u8, view_hint=view_angle)
             person_count = len(skin_cands)
+            detected_people_f0 = _summarize_detected_people([[c] for c in skin_cands])
             if person_count == 0:
                 return (
                     _make_ineligible_shot(
@@ -1336,6 +1481,8 @@ def _analyze_single_shot(
                     ),
                     shot_occ,
                 )
+            if analyze_all_people and person_count > 1:
+                return _build_all_people_shot([[c] for c in skin_cands], det_method, person_count)
             if person_count > 1 and target_track < 0:
                 return (
                     _make_ineligible_shot(
@@ -1346,6 +1493,7 @@ def _analyze_single_shot(
                         person_count,
                         target_track,
                         has_ext_matte,
+                        detected_people_f0=detected_people_f0,
                     ),
                     shot_occ,
                 )
@@ -1353,7 +1501,8 @@ def _analyze_single_shot(
             if selected_tid >= person_count:
                 return (
                     _make_ineligible_shot(
-                        start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte
+                        start, end, "SKIPPED_TARGET_TRACK_OUT_OF_RANGE", det_method, person_count, selected_tid, has_ext_matte,
+                        detected_people_f0=detected_people_f0,
                     ),
                     shot_occ,
                 )
@@ -1786,6 +1935,18 @@ def _analyze_single_shot(
         w_visible=w_visible,
         thorax_roi_f0=thorax_roi_f0,
         pose_per_frame=pose_list,
+        detected_people_f0=detected_people_f0
+        if detected_people_f0
+        else [
+            {
+                "track_id": selected_tid,
+                "bbox": [float(thorax_roi_f0[0]), float(thorax_roi_f0[1]), float(thorax_roi_f0[2]), float(thorax_roi_f0[3])],
+                "anchor_xy": [round(float(anchor_x[0]), 1), round(float(anchor_y[0]), 1)],
+                "view_angle": rep_view,
+                "px_per_mm": round(float(px_per_mm), 3),
+                "has_torso_anchor": True,
+            }
+        ],
     )
     return shot, shot_occ
 
@@ -1806,6 +1967,7 @@ def analyze_video_track(
     manual_px_per_mm: float = 0.0,
     chest_tilt_deg: float = -12.0,
     render_debug: bool = False,
+    analyze_all_people: bool = False,
 ) -> TrackAnalysisResult:
     """Analyze a video batch into shot-segmented tracks, yaw/pose weights, camera-compensated drives, and occlusion masks."""
     arr = np.asarray(images_rgb_f32, dtype=np.float32)
@@ -1889,6 +2051,7 @@ def analyze_video_track(
             manual_chest_y=manual_chest_y,
             manual_px_per_mm=manual_px_per_mm,
             chest_tilt_deg=chest_tilt_deg,
+            analyze_all_people=analyze_all_people,
         )
         shots.append(shot)
         full_occ[st:en] = shot_occ
@@ -1904,23 +2067,53 @@ def analyze_video_track(
     if render_debug:
         dbg_u8 = frames_u8.copy()
         for s_idx, shot in enumerate(shots):
+            active_subs = shot.sub_tracks if shot.sub_tracks else ([shot] if shot.eligible else [])
             for local_t in range(shot.length):
                 f = shot.start + local_t
                 vis = dbg_u8[f]
+                if shot.eligible and float(full_occ[f].max()) > 0.1:
+                    occ_tint = (full_occ[f] > 0.35)[..., None]
+                    vis[:] = np.where(
+                        occ_tint,
+                        np.clip(vis.astype(np.int32) * 0.65 + np.array([90, 25, 25]), 0, 255).astype(np.uint8),
+                        vis,
+                    )
+                # Draw numbered #0, #1, ... boxes for EVERY detected person (even if multi-person skipped!)
+                for p_meta in shot.detected_people_f0:
+                    tid = int(p_meta.get("track_id", 0))
+                    bx0, by0, bx1, by1 = [int(round(v)) for v in p_meta.get("bbox", [0, 0, 0, 0])]
+                    bx0, by0 = max(0, min(w - 1, bx0)), max(0, min(h - 1, by0))
+                    bx1, by1 = max(bx0 + 1, min(w - 1, bx1)), max(by0 + 1, min(h - 1, by1))
+                    is_active = any(st.eligible and st.selected_track == tid for st in active_subs)
+                    box_col = (70, 230, 255) if is_active else (255, 190, 60)
+                    if bx1 - bx0 > 8 and by1 - by0 > 8 and (shot.person_count > 1 or not shot.eligible):
+                        cv2.rectangle(vis, (bx0, by0), (bx1, by1), box_col, 2, cv2.LINE_AA)
+                        badge = f"#{tid} ({p_meta.get('view_angle', '?')})"
+                        by_txt = max(18, by0 + 18)
+                        cv2.rectangle(vis, (bx0, by_txt - 15), (min(w - 1, bx0 + 140), by_txt + 4), (15, 18, 24), -1)
+                        cv2.putText(vis, badge, (bx0 + 4, by_txt), cv2.FONT_HERSHEY_SIMPLEX, 0.45, box_col, 1, cv2.LINE_AA)
+
                 if shot.eligible:
-                    ax = int(round(shot.anchor_x_px[local_t]))
-                    ay = int(round(shot.anchor_y_px[local_t]))
-                    cv2.circle(vis, (ax, ay), 5, (70, 220, 255), -1, cv2.LINE_AA)
-                    if float(full_occ[f].max()) > 0.1:
-                        occ_tint = (full_occ[f] > 0.35)[..., None]
-                        vis[:] = np.where(
-                            occ_tint,
-                            np.clip(vis.astype(np.int32) * 0.65 + np.array([90, 25, 25]), 0, 255).astype(np.uint8),
-                            vis,
-                        )
+                    for st_p in active_subs:
+                        if not st_p.eligible:
+                            continue
+                        ax = int(round(st_p.anchor_x_px[local_t]))
+                        ay = int(round(st_p.anchor_y_px[local_t]))
+                        cv2.circle(vis, (ax, ay), 5, (70, 220, 255), -1, cv2.LINE_AA)
+                        if len(active_subs) > 1 or shot.person_count > 1:
+                            cv2.putText(
+                                vis,
+                                f"#{st_p.selected_track}",
+                                (ax + 8, max(16, ay - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55,
+                                (70, 240, 255),
+                                2,
+                                cv2.LINE_AA,
+                            )
                     yaw_d = math.degrees(float(shot.yaw_rad[local_t]))
                     txt = (
-                        f"Shot {s_idx} f={f:03d} | {shot.view_angle} yaw={yaw_d:+.0f}deg | "
+                        f"Shot {s_idx} f={f:03d} | ppl={shot.person_count} {shot.view_angle} yaw={yaw_d:+.0f}deg | "
                         f"w_vis={shot.w_visible[local_t]:.2f} occ={shot.occ_coverage[local_t]:.2f}"
                     )
                     cv2.putText(vis, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 250, 255), 2, cv2.LINE_AA)

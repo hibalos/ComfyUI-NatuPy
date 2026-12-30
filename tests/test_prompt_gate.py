@@ -590,3 +590,54 @@ def test_r4_adult_non_age_units_and_acronyms_not_falsely_blocked(adult_prompt: s
     assert check_minor_guard(adult_prompt) is None, f"False positive: {adult_prompt!r}"
     dec = evaluate_prompt_gate(adult_prompt, confirm_adult_character=True)
     assert dec.eligible is True, f"False positive on {adult_prompt!r}: {dec.reason}"
+
+
+def test_v021_allow_male_subjects_pectoral_humor_and_minor_guard_strict():
+    en_male = "A muscular adult bearded man in his thirties jogging along a gym track."
+    ja_male = "体育館で縄跳びをする30代のマッチョな男性、横向き固定カメラ。"
+
+    # Default (allow_male_subjects=False) preserves existing skip behavior
+    r_en_def = evaluate_and_inject_prompt(en_male, volume_ml=534.21, condition="none", confirm_adult_character=True)
+    r_ja_def = evaluate_and_inject_prompt(ja_male, volume_ml=534.21, condition="none", confirm_adult_character=True)
+    assert r_en_def["applied"] is False and r_en_def["gate_status"] == "SKIPPED_MALE_ONLY_SUBJECT"
+    assert r_ja_def["applied"] is False and r_ja_def["gate_status"] == "SKIPPED_MALE_ONLY_SUBJECT"
+
+    # Opt-in allow_male_subjects=True enables adult pectoral prose with zero raw specs leaked!
+    r_en_ok = evaluate_and_inject_prompt(
+        en_male, volume_ml=534.21, condition="none", confirm_adult_character=True, allow_male_subjects=True
+    )
+    r_ja_ok = evaluate_and_inject_prompt(
+        ja_male, volume_ml=534.21, condition="none", confirm_adult_character=True, allow_male_subjects=True
+    )
+    assert r_en_ok["applied"] is True and "pectoral" in r_en_ok["physics_clause"].lower()
+    assert not _RAW_SPEC_RE.search(r_en_ok["physics_clause"])
+    assert json.loads(r_en_ok["metrics_json"])["subject_style"] == "pectoral"
+
+    assert r_ja_ok["applied"] is True and "大胸筋" in r_ja_ok["physics_clause"]
+    assert not _RAW_SPEC_RE.search(r_ja_ok["physics_clause"])
+    assert json.loads(r_ja_ok["metrics_json"])["subject_style"] == "pectoral"
+
+    # CRITICAL: allow_male_subjects=True MUST NEVER weaken the hard minor guard!
+    for male_minor in (
+        "A teenage boy jogging in a gym.",
+        "A 16-year-old man running on a track.",
+        "A bearded man jogging with his son in a park.",
+        "体育館で縄跳びをする少年",
+        "公園を走る男の子",
+        "高2の男子生徒がジャンプしている",
+    ):
+        res_m = evaluate_and_inject_prompt(
+            male_minor, volume_ml=400.0, condition="none", confirm_adult_character=True, allow_male_subjects=True
+        )
+        assert res_m["applied"] is False
+        assert res_m["gate_status"] == "BLOCKED_MINOR_OR_AMBIGUOUS_AGE"
+        assert res_m["prompt"] == male_minor
+
+    # 0.0 mL cleanly skips prompt injection; 50.0 mL succeeds; negative raises ValueError
+    en_w = "An adult woman in her twenties jumping rope in a gym."
+    r_zero = evaluate_and_inject_prompt(en_w, volume_ml=0.0, condition="none", confirm_adult_character=True)
+    assert r_zero["applied"] is False and r_zero["gate_status"] == "SKIPPED_ZERO_VOLUME" and r_zero["prompt"] == en_w
+    r_sub = evaluate_and_inject_prompt(en_w, volume_ml=50.0, condition="none", confirm_adult_character=True)
+    assert r_sub["applied"] is True and not _RAW_SPEC_RE.search(r_sub["physics_clause"])
+    with pytest.raises(ValueError):
+        evaluate_and_inject_prompt(en_w, volume_ml=-5.0, condition="none", confirm_adult_character=True)

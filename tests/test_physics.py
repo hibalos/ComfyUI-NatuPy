@@ -47,10 +47,32 @@ def test_volume_resolution_modes():
     assert math.isclose(w_interp[0][1], 0.5, abs_tol=1e-6)
     assert math.isclose(w_interp[1][1], 0.5, abs_tol=1e-6)
 
+    w_zero, is_exact_zero = resolve_volume_weights(0.0, "interpolate")
+    assert is_exact_zero is False and w_zero == []
+
+    w_sub, is_exact_sub = resolve_volume_weights(50.0, "interpolate")
+    assert is_exact_sub is False and len(w_sub) == 1
+    assert w_sub[0][0] == 100.0 and math.isclose(w_sub[0][1], 0.5, abs_tol=1e-6)
+
     with pytest.raises(ValueError):
-        resolve_volume_weights(50.0)
+        resolve_volume_weights(0.0, "strict")
+    with pytest.raises(ValueError):
+        resolve_volume_weights(50.0, "strict")
+    with pytest.raises(ValueError):
+        resolve_volume_weights(-5.0)
     with pytest.raises(ValueError):
         resolve_volume_weights(1200.0)
+
+
+def test_zero_and_sub100_volume_simulation_monotonic():
+    s0 = simulate_from_activity(0.0, "none", "jump_rope", frames=36, confirm_adult_character=True)
+    s50 = simulate_from_activity(50.0, "none", "jump_rope", frames=36, confirm_adult_character=True)
+    s100 = simulate_from_activity(100.0, "none", "jump_rope", frames=36, confirm_adult_character=True)
+    assert s0.metrics["n3_dy_p2p_mm"] == 0.0
+    assert s0.exact_fem_bucket is False and s50.exact_fem_bucket is False and s100.exact_fem_bucket is True
+    # Sub-100 rest geometry must stay at anatomical 100 mL coordinates (NOT collapsed to origin!)
+    assert math.isclose(s50.rest_L["N3"][2], s100.rest_L["N3"][2], rel_tol=1e-6)
+    assert math.isclose(s50.metrics["n3_dy_p2p_mm"], 0.5 * s100.metrics["n3_dy_p2p_mm"], abs_tol=0.05)
 
 
 def test_monotonic_volume_and_condition_response():

@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.0`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.1`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須であり、実在人物の無断加工ではなく AI 生成・CG・アニメキャラクター用途に限定されます。
@@ -27,11 +27,11 @@
 
 ## 同梱 7 ノード（カテゴリ：`NatuPy/Physics`）
 
-- **`NatuPySimulate`**：両側（`L`＋`R`）対応の NatuPy `mL` 物理シミュレーター（`100.0〜984.55 mL`）。
-- **`NatuPyPromptGateAndInject`**：日英自動判定ゲート（共通未成年ガード＋LLM 出力再検査）＋生数値ゼロの映像言語翻訳。
-- **`NatuPyTrackAndAnalyze`**：ショット分割・複数人物保護・カメラ補償・連続 `yaw`・既存揺れ観測・遮蔽マスク解析。
+- **`NatuPySimulate`**：両側（`L`＋`R`）対応の NatuPy `mL` 物理シミュレーター（`0.0〜984.55 mL`、`0〜100 mL` は `100 mL` 基準の線形補間）。
+- **`NatuPyPromptGateAndInject`**：日英自動判定ゲート（共通未成年ガード＋`0 mL` 素通り＋任意 `allow_male_subjects` 成人男性大胸筋ユーモア描写＋LLM 出力再検査）＋生数値ゼロの映像言語翻訳。
+- **`NatuPyTrackAndAnalyze`**：ショット分割・`#0/#1` 番号ラベル付き複数人物保護（任意 `track_all_people=True`）・カメラ補償・連続 `yaw`・既存揺れ観測・遮蔽マスク解析。
 - **`NatuPySemanticAdvisor`**：任意の外付け軽量 VLM/LLM アドバイザー（`d1-2B` `/v1/systemone`・OpenAI 互換 `/v1/chat/completions`・`auto`）。
-- **`NatuPyPhysicsWarpV2V`**：両側正規化 TPS ワープ、`det J >= 0.2` ガード、ハイブリッド遮蔽リマップ、`bust_mask`＋`latent_mask`・`needs_stage2` 出力。
+- **`NatuPyPhysicsWarpV2V`**：両側正規化 TPS ワープ（`0.0〜984.55 mL`）、`det J >= 0.2` ガード、ハイブリッド遮蔽リマップ、任意 `multi_person_mode="all_confirmed_adults"`＋人物別 `per_track_volumes_json`（例 `{"0": 0, "1": 635}`）、`bust_mask`＋`latent_mask`・`needs_stage2` 出力。
 - **`NatuPyCompositeStage2`**：ComfyUI Lazy 対応の `1x` Stage-2 色合わせ合成ノード。
 - **`NatuPyMotionPreview`**：Pure-OpenCV 3 段波形プレビュー描画ノード。
 

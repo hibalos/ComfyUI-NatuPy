@@ -545,6 +545,7 @@ class GateDecision:
     language: str
     inferred_activity: str
     inferred_condition: str
+    subject_style: str = "standard"  # "standard" or "pectoral" (adult male humor mode)
 
 
 def evaluate_prompt_gate(
@@ -555,6 +556,7 @@ def evaluate_prompt_gate(
     condition: str = "auto",
     fallback_activity: str = "walk",
     fallback_condition: str = "bra",
+    allow_male_subjects: bool = False,
 ) -> GateDecision:
     """Decide whether NatuPy physics should be applied to a given text prompt."""
     text = (prompt or "").strip()
@@ -590,16 +592,19 @@ def evaluate_prompt_gate(
     has_male = bool(_EN_MALE_RE.search(text) or _JA_MALE_RE.search(text))
     has_neutral_human = bool(_EN_NEUTRAL_HUMAN_RE.search(text) or _JA_NEUTRAL_HUMAN_RE.search(text))
 
+    subject_style = "standard"
     if has_male and not has_explicit_female:
-        return GateDecision(
-            False,
-            "SKIPPED_MALE_ONLY_SUBJECT",
-            "Only male subject cues detected; passing prompt through unchanged.",
-            lang,
-            fb_act,
-            fb_cond,
-        )
-    if not (has_explicit_female or has_neutral_human):
+        if not allow_male_subjects:
+            return GateDecision(
+                False,
+                "SKIPPED_MALE_ONLY_SUBJECT",
+                "Only male subject cues detected (set allow_male_subjects=True to enable adult male pectoral mode); passing prompt through unchanged.",
+                lang,
+                fb_act,
+                fb_cond,
+            )
+        subject_style = "pectoral"
+    if not (has_explicit_female or has_neutral_human or (has_male and allow_male_subjects)):
         return GateDecision(
             False,
             "SKIPPED_NO_ELIGIBLE_SUBJECT",
@@ -650,10 +655,11 @@ def evaluate_prompt_gate(
     return GateDecision(
         True,
         "ELIGIBLE",
-        f"Eligible adult subject ({lang}); activity={inferred_act}, condition={inferred_cond}.",
+        f"Eligible adult subject ({lang}); activity={inferred_act}, condition={inferred_cond}, style={subject_style}.",
         lang,
         inferred_act,
         inferred_cond,
+        subject_style,
     )
 
 
@@ -661,6 +667,7 @@ def translate_physics_to_visual_prose(
     sim: MotionSimulationResult,
     language: str = "en",
     preserve_garment_text: bool = True,
+    subject_style: str = "standard",
 ) -> str:
     """Translate NatuPy numeric simulation signatures into qualitative camera-observable prose (zero raw numbers)."""
     m = sim.metrics
@@ -680,6 +687,88 @@ def translate_physics_to_visual_prose(
         tier = "pronounced"
 
     damping_fast = sim.damping >= 0.85 and cond in ("sports", "bra")
+
+    if subject_style == "pectoral":
+        if language == "ja":
+            if tier == "minimal":
+                amp_txt = "胸郭の動きに合わせて大胸筋と胸板の張りがわずかに遅れて引き締まるように小さく揺れ"
+            elif tier == "modest":
+                amp_txt = "体幹の上下動から一瞬遅れて厚い大胸筋と胸板に自然な慣性の揺れが生じ"
+            elif tier == "distinct":
+                amp_txt = "着地や切り返しのたびに胸郭から明確にワンテンポ遅れて大胸筋が大きく弾むように追従し"
+            else:
+                amp_txt = "体幹の動きに対して明確な遅延と重みのある慣性を伴って厚い大胸筋がダイナミックに上下へ波打ち"
+
+            if cond == "sports" or b3_u3 < 0.85:
+                contour_txt = "下部の輪郭は力強く保たれたまま、着地時の沈み込みが素早く収束する"
+            elif b3_u3 > 1.25 or cond == "none":
+                contour_txt = "大胸筋下部が着地で深く沈み込んでから力強い反動で引き上がり、存在感のある揺れを描く"
+            else:
+                contour_txt = "胸板全体が着地で下向きに沈んでから前方向へ弾むように丸みを戻す"
+
+            settle_txt = (
+                "揺れはキレよく速やかに収まる。"
+                if damping_fast
+                else "上昇時に力強い遅れリバウンドを描き、余韻を残しながら落ち着く。"
+            )
+            garment_txt = (
+                "元の服装や体格のまま、生地の張りや胸板の陰影だけが動きに合わせて自然に変化する。"
+                if preserve_garment_text
+                else "衣服のしわと大胸筋の陰影が動きに合わせて自然に追従する。"
+            )
+            return f"{amp_txt}、{contour_txt}。{settle_txt}{garment_txt}"
+
+        if tier == "minimal":
+            amp_clause = (
+                "Relative to his ribcage, secondary pectoral motion stays compact and controlled, "
+                "following each torso step with only a subtle delayed flex"
+            )
+        elif tier == "modest":
+            amp_clause = (
+                "Body motion shows natural muscular inertia: his torso moves first, followed a split second later "
+                "by a moderate, rhythmic bounce across his pectoral muscles"
+            )
+        elif tier == "distinct":
+            amp_clause = (
+                "Body motion shows distinct delayed pectoral inertia: as his torso lands and reverses, "
+                "his heavy pectoral muscles continue downward with a clear delayed follow-through and comical weight"
+            )
+        else:
+            amp_clause = (
+                "Body motion shows pronounced, weighty delayed pectoral inertia: his torso leads each stride or landing, "
+                "while his massive pectoral muscles lag visibly behind with deep, bouncy downward travel and dramatic rebound"
+            )
+
+        if cond == "sports" or b3_u3 < 0.85:
+            contour_clause = "while the lower pectoral line stays firmly braced and settles briskly with minimal rebound"
+        elif b3_u3 > 1.25 or cond == "none":
+            contour_clause = (
+                "with the lower pectoral contour dipping noticeably deeper than the upper chest on impact, "
+                "then snapping into a lively delayed upward rebound"
+            )
+        else:
+            contour_clause = (
+                "where the lower chest stays lightly braced while the upper pectoral mass dips downward on impact, "
+                "rounds slightly forward at the bottom of the motion, and recovers smoothly"
+            )
+
+        asym_clause = (
+            "Downward landing travel is visibly deeper than the upward lift"
+            if asym >= 1.20
+            else "Downward drop and upward recovery remain balanced and rhythmic"
+        )
+        fwd_clause = ", with a brief forward swell in profile" if dz >= 4.0 and cond != "sports" else ""
+        settle_clause = (
+            " with crisp, damped recovery."
+            if damping_fast
+            else " before trailing into a bouncy, naturally damped secondary settle."
+        )
+        garment_clause = (
+            " His existing outfit stays unchanged, showing realistic fabric tension lines and moving shadows across the chest."
+            if preserve_garment_text
+            else " Natural fabric folds and moving shadows follow the pectoral contour."
+        )
+        return f"{amp_clause}, {contour_clause}. {asym_clause}{fwd_clause}{settle_clause}{garment_clause}"
 
     if language == "ja":
         if tier == "minimal":
@@ -845,6 +934,7 @@ def evaluate_and_inject_prompt(
     gate_mode: str = "rule",
     llm_base_url: str = "",
     llm_model: str = "",
+    allow_male_subjects: bool = False,
 ) -> dict[str, Any]:
     """Run auto-gate + NatuPy simulation + qualitative visual-prose injection."""
     decision = evaluate_prompt_gate(
@@ -854,6 +944,7 @@ def evaluate_and_inject_prompt(
         condition=condition,
         fallback_activity=fallback_activity,
         fallback_condition=fallback_condition,
+        allow_male_subjects=allow_male_subjects,
     )
     if not decision.eligible:
         return {
@@ -864,6 +955,21 @@ def evaluate_and_inject_prompt(
             "physics_clause": "",
             "metrics_json": json.dumps(
                 {"applied": False, "gate_status": decision.status_code, "reason": decision.reason},
+                indent=2,
+            ),
+            "sim": None,
+        }
+
+    if abs(float(volume_ml)) <= 1e-6 and volume_mode != "strict":
+        reason_msg = "volume_ml is 0.0 mL; passing prompt through unchanged without physics injection."
+        return {
+            "prompt": prompt,
+            "applied": False,
+            "gate_status": "SKIPPED_ZERO_VOLUME",
+            "gate_reason": f"SKIPPED_ZERO_VOLUME: {reason_msg}",
+            "physics_clause": "",
+            "metrics_json": json.dumps(
+                {"applied": False, "gate_status": "SKIPPED_ZERO_VOLUME", "volume_ml": 0.0, "reason": reason_msg},
                 indent=2,
             ),
             "sim": None,
@@ -885,6 +991,7 @@ def evaluate_and_inject_prompt(
         sim,
         language=decision.language,
         preserve_garment_text=preserve_garment_text,
+        subject_style=decision.subject_style,
     )
 
     sep = "" if decision.language == "ja" else " "
@@ -928,6 +1035,7 @@ def evaluate_and_inject_prompt(
     metrics = dict(sim.metrics)
     metrics["applied"] = True
     metrics["gate_status"] = "APPLIED"
+    metrics["subject_style"] = decision.subject_style
     metrics["language"] = decision.language
     metrics["injection_mode"] = mode_note
 

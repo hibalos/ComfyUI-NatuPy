@@ -27,7 +27,8 @@ OFFICIAL_VOLUMES_ML: tuple[float, ...] = (
     859.93,
     984.55,
 )
-MIN_VOLUME_ML: float = OFFICIAL_VOLUMES_ML[0]
+MIN_VOLUME_ML: float = 0.0
+MIN_OFFICIAL_VOLUME_ML: float = OFFICIAL_VOLUMES_ML[0]
 MAX_VOLUME_ML: float = OFFICIAL_VOLUMES_ML[-1]
 CONDITIONS: tuple[str, ...] = ("bra", "none", "sports", "bikini")
 ACTIVITIES: tuple[str, ...] = (
@@ -89,7 +90,12 @@ def resolve_volume_weights(
     volume_ml: float,
     volume_mode: str = "interpolate",
 ) -> tuple[list[tuple[float, float]], bool]:
-    """Resolve an arbitrary volume_ml in [100, 984.55] to official NatuPy buckets.
+    """Resolve an arbitrary volume_ml in [0.0, 984.55] to official NatuPy buckets.
+
+    - 0.0 mL (interpolate/nearest): returns ([], False) -> exact zero displacement.
+    - 0 < volume_ml < 100 mL (interpolate): scales the 100 mL FEM bucket linearly by volume_ml / 100.0.
+    - 100.0..984.55 mL: exact or linear interpolation between adjacent official NatuPy FEM buckets.
+    - strict mode: requires one of the 9 exact official FEM buckets (100.0..984.55 mL).
 
     Returns ([(bucket_ml, weight), ...], is_exact_fem_bucket).
     """
@@ -111,11 +117,18 @@ def resolve_volume_weights(
         )
 
     if volume_mode == "nearest":
+        if v < 0.5 * MIN_OFFICIAL_VOLUME_ML:
+            return [], False
         nearest = min(OFFICIAL_VOLUMES_ML, key=lambda x: abs(x - v))
         return [(nearest, 1.0)], False
 
     if volume_mode != "interpolate":
         raise ValueError(f"Unknown volume_mode={volume_mode!r}; expected 'interpolate', 'nearest', or 'strict'.")
+
+    if v <= 1e-6:
+        return [], False
+    if v < MIN_OFFICIAL_VOLUME_ML:
+        return [(MIN_OFFICIAL_VOLUME_ML, v / MIN_OFFICIAL_VOLUME_ML)], False
 
     for lo, hi in zip(OFFICIAL_VOLUMES_ML[:-1], OFFICIAL_VOLUMES_ML[1:]):
         if lo <= v <= hi:
@@ -469,6 +482,20 @@ def _step_dual_from_drives(
     points = natupy.POINTS
 
     def _run_one_side(side_name: str):
+        if not bucket_weights:
+            # 0 mL: borrow 100 mL rest frame geometry for ROI anchoring, with exact 0.0 displacement
+            m0 = natupy.SwayModel(
+                MIN_OFFICIAL_VOLUME_ML,
+                condition,
+                adult=True,
+                side=side_name,
+                softness=softness,
+                damping=damping,
+            )
+            rest_zero = {pt: (float(m0.rest[pt][0]), float(m0.rest[pt][1]), float(m0.rest[pt][2])) for pt in points}
+            zero_frame = {pt: (0.0, 0.0, 0.0) for pt in points}
+            return rest_zero, [dict(zero_frame) for _ in sample_indices]
+
         models = [
             (
                 natupy.SwayModel(
@@ -483,11 +510,13 @@ def _step_dual_from_drives(
             )
             for b_ml, weight in bucket_weights
         ]
+        # Normalize rest-geometry weights so sub-100 mL linear scaling preserves valid anatomical rest coordinates
+        w_rest_sum = max(sum(w for _, w in models), 1e-9)
         rest_blended: dict[str, tuple[float, float, float]] = {}
         for pt in points:
-            rx = sum(w * m.rest[pt][0] for m, w in models)
-            ry = sum(w * m.rest[pt][1] for m, w in models)
-            rz = sum(w * m.rest[pt][2] for m, w in models)
+            rx = sum((w / w_rest_sum) * m.rest[pt][0] for m, w in models)
+            ry = sum((w / w_rest_sum) * m.rest[pt][1] for m, w in models)
+            rz = sum((w / w_rest_sum) * m.rest[pt][2] for m, w in models)
             rest_blended[pt] = (rx, ry, rz)
 
         per_model_sim = [

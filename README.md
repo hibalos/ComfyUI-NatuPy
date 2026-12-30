@@ -2,7 +2,7 @@
 
 [日本語 README](README.ja.md)
 
-ComfyUI custom nodes (`v0.2.0`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) into modern AI video generation workflows (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo, or any ComfyUI V2V pipeline).
+ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) into modern AI video generation workflows (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo, or any ComfyUI V2V pipeline).
 
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
@@ -29,11 +29,11 @@ ComfyUI custom nodes (`v0.2.0`) integrating **[NatuPy](https://github.com/mino-m
 
 | Node | Purpose | Key Outputs |
 |---|---|---|
-| **`NatuPySimulate`** | Dual-side (`L` + `R`) NatuPy simulator (`100.0–984.55 mL`, `interpolate` / `nearest` / `strict`) at `>= 60 Hz`. | `motion`, `metrics_json`, `summary` |
-| **`NatuPyPromptGateAndInject`** | Zero-VRAM EN/JA auto-gate with shared fail-closed minor guard + zero-number visual prose + re-guarded optional LLM blend. | `prompt`, `applied`, `gate_reason`, `physics_clause`, `metrics_json` |
-| **`NatuPyTrackAndAnalyze`** | Shot-cut segmentation, multi-source pose/Haar/skin detection, multi-person fail-closed tracklets, camera stabilization, continuous yaw, SNR-gated observed motion & occlusion mask. | `track`, `occlusion_mask_out`, `track_debug`, `has_eligible_subject`, `track_json` |
+| **`NatuPySimulate`** | Dual-side (`L` + `R`) NatuPy simulator (`0.0–984.55 mL`, `interpolate` / `nearest` / `strict`; `0–100 mL` scales linearly from `100 mL`) at `>= 60 Hz`. | `motion`, `metrics_json`, `summary` |
+| **`NatuPyPromptGateAndInject`** | Zero-VRAM EN/JA auto-gate with shared fail-closed minor guard, `0 mL` passthrough, optional `allow_male_subjects` (adult pectoral humor prose), zero-number visual prose & re-guarded optional LLM blend. | `prompt`, `applied`, `gate_reason`, `physics_clause`, `metrics_json` |
+| **`NatuPyTrackAndAnalyze`** | Shot-cut segmentation, multi-source pose/Haar/skin detection with `#0/#1` debug labels, multi-person fail-closed (or `track_all_people=True`), camera stabilization, continuous yaw, SNR-gated observed motion & occlusion mask. | `track`, `occlusion_mask_out`, `track_debug`, `has_eligible_subject`, `track_json` |
 | **`NatuPySemanticAdvisor`** | Optional loopback VLM/LLM advisor (`systemone` for `d1-2B`, `chat_json` for OpenAI-compatible VLMs, or `auto`) with monotonic veto & `IS_CHANGED` probe. | `advice`, `advice_json` |
-| **`NatuPyPhysicsWarpV2V`** | Dual-side canonical-TPS warp with `det J >= 0.2` guard, hybrid occlusion remap (normalized convolution or zero-displacement), residual demodulation, and dual `bust_mask` + `latent_mask`. | `images`, `bust_mask`, `debug_preview`, `applied`, `gate_reason`, `telemetry_json`, `latent_mask`, `needs_stage2` |
+| **`NatuPyPhysicsWarpV2V`** | Dual-side canonical-TPS warp (`0.0–984.55 mL`), `det J >= 0.2` guard, hybrid occlusion remap, residual demodulation, optional `multi_person_mode="all_confirmed_adults"` + `per_track_volumes_json`, and dual `bust_mask` + `latent_mask`. | `images`, `bust_mask`, `debug_preview`, `applied`, `gate_reason`, `telemetry_json`, `latent_mask`, `needs_stage2` |
 | **`NatuPyCompositeStage2`** | ComfyUI lazy `1x` Stage-2 compositor with boundary-ring low-frequency color match (`stage2_images` evaluated only when `needs_stage2=True`). | `images`, `used_stage2` |
 | **`NatuPyMotionPreview`** | Pure-OpenCV 3-panel waveform diagnostic plot (`Thorax Y`, `N3/U3/B3 dY`, `N3 dZ`) for `PreviewImage`. | `image`, `summary`, `metrics_json` |
 

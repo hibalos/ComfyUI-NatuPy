@@ -10,9 +10,13 @@ from typing import Any
 import cv2
 import numpy as np
 
+from ._http import safe_json_loads
 from .advisor import CONDITION_MOBILITY_RANK, AdvisorResult, apply_monotonic_advice
 from .physics import (
     ACTIVITIES,
+    CONDITIONS,
+    MAX_VOLUME_ML,
+    MIN_VOLUME_ML,
     MOVING_CONTROL_POINTS,
     MotionSimulationResult,
     simulate_dual_from_thorax_drives,
@@ -30,6 +34,44 @@ from .tracker import (
 
 VAE_STRIDES: tuple[str, ...] = ("pixel_1x", "wan_4x", "ltx_8x", "h3_17_5")
 WARP_MODES: tuple[str, ...] = ("residual", "additive")
+MULTI_PERSON_MODES: tuple[str, ...] = ("skip_if_multiple", "all_confirmed_adults")
+
+
+def _parse_per_track_volumes_json(
+    raw_json: str,
+    default_condition: str,
+) -> tuple[dict[int, tuple[float, str]] | None, str]:
+    """Parse optional per-track mL/condition overrides defensively (fail-closed on malformed JSON)."""
+    txt = (raw_json or "").strip()
+    if not txt:
+        return ({}, "")
+    parsed = safe_json_loads(txt)
+    if not isinstance(parsed, dict):
+        return (None, "SKIPPED_INVALID_PER_TRACK_VOLUMES: expected JSON object mapping track_id -> volume_ml or {volume_ml, condition}.")
+    out: dict[int, tuple[float, str]] = {}
+    for k, v in parsed.items():
+        if not isinstance(k, str) or not k.isdigit():
+            return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: invalid track key {k!r} (expected non-negative integer string).")
+        tid = int(k)
+        if isinstance(v, bool):
+            return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: boolean is not a valid volume for track {tid}.")
+        if isinstance(v, (int, float)):
+            vol = float(v)
+            cond = default_condition
+        elif isinstance(v, dict):
+            raw_v = v.get("volume_ml")
+            if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+                return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: missing/invalid numeric volume_ml for track {tid}.")
+            vol = float(raw_v)
+            cond = str(v.get("condition", default_condition))
+            if cond not in CONDITIONS:
+                return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: invalid condition {cond!r} for track {tid}.")
+        else:
+            return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: invalid entry type for track {tid}.")
+        if not math.isfinite(vol) or vol < MIN_VOLUME_ML - 1e-6 or vol > MAX_VOLUME_ML + 1e-6:
+            return (None, f"SKIPPED_INVALID_PER_TRACK_VOLUMES: volume_ml={vol} out of [{MIN_VOLUME_ML:g}, {MAX_VOLUME_ML:g}] for track {tid}.")
+        out[tid] = (max(MIN_VOLUME_ML, min(MAX_VOLUME_ML, vol)), cond)
+    return (out, "")
 
 
 def _smoothstep(x: float | np.ndarray, edge0: float, edge1: float):
@@ -715,7 +757,21 @@ def _warp_single_frame_float32(
         occ_bin = (occ_roi > 0.35).astype(np.float32)
         k_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
         occ_exp = cv2.dilate(occ_bin, k_pad)
-        occ_feathered = np.maximum(occ_bin, cv2.GaussianBlur(occ_exp, (7, 7), 1.6))
+        # Scale the feather outside occ_bin with local displacement so occluder pixels stay strictly 0
+        # without inducing spurious det J < 0.20 folds from a steep 3px cutoff ramp.
+        max_d_roi = float(max(np.max(np.abs(dx_roi)), np.max(np.abs(dy_roi))))
+        sig = max(4.0, min(14.0, 0.55 * max_d_roi + 2.5))
+        if sig > 5.0 and rh >= 32 and rw >= 32:
+            sh, sw_d = max(8, rh // 2), max(8, rw // 2)
+            small_occ = cv2.resize(occ_exp, (sw_d, sh), interpolation=cv2.INTER_AREA)
+            sig_s = sig * 0.5
+            ks_s = int(2 * math.ceil(2.5 * sig_s) + 1)
+            blur_s = cv2.GaussianBlur(small_occ, (ks_s, ks_s), sig_s)
+            occ_blur = cv2.resize(blur_s, (rw, rh), interpolation=cv2.INTER_LINEAR)
+        else:
+            ks = int(2 * math.ceil(2.5 * sig) + 1)
+            occ_blur = cv2.GaussianBlur(occ_exp, (ks, ks), sig)
+        occ_feathered = np.maximum(occ_bin, occ_blur)
         keep_px = np.clip(1.0 - occ_feathered, 0.0, 1.0)
         dx_roi = (dx_roi * keep_px).astype(np.float32)
         dy_roi = (dy_roi * keep_px).astype(np.float32)
@@ -724,10 +780,28 @@ def _warp_single_frame_float32(
     min_det_j_px = compute_pixel_det_j_min(dx_roi, dy_roi)
     if min_det_j_px < 0.20:
         det_j_clamped = True
+        # Precompute linear & quadratic Jacobian terms once for O(1)-derivative binary search:
+        # det(I - s * grad(d)) = 1 - s * (ux + vy) + s^2 * (ux * vy - uy * vx)
+        dx64 = dx_roi.astype(np.float64, copy=False)
+        dy64 = dy_roi.astype(np.float64, copy=False)
+        ux_t, ux_b = dx64[:-1, 1:] - dx64[:-1, :-1], dx64[1:, 1:] - dx64[1:, :-1]
+        uy_l, uy_r = dx64[1:, :-1] - dx64[:-1, :-1], dx64[1:, 1:] - dx64[:-1, 1:]
+        vx_t, vx_b = dy64[:-1, 1:] - dy64[:-1, :-1], dy64[1:, 1:] - dy64[1:, :-1]
+        vy_l, vy_r = dy64[1:, :-1] - dy64[:-1, :-1], dy64[1:, 1:] - dy64[:-1, 1:]
+        uy_c, ux_c = np.gradient(dx64)
+        vy_c, vx_c = np.gradient(dy64)
+        quad_terms = (
+            (ux_t + vy_l, ux_t * vy_l - uy_l * vx_t),
+            (ux_t + vy_r, ux_t * vy_r - uy_r * vx_t),
+            (ux_b + vy_l, ux_b * vy_l - uy_l * vx_b),
+            (ux_b + vy_r, ux_b * vy_r - uy_r * vx_b),
+            (ux_c + vy_c, ux_c * vy_c - uy_c * vx_c),
+        )
         lo, hi = 0.0, 1.0
         for _ in range(14):
             mid = 0.5 * (lo + hi)
-            if compute_pixel_det_j_min(dx_roi * mid, dy_roi * mid) >= 0.205:
+            m2 = mid * mid
+            if all(float(np.min(1.0 - mid * tr + m2 * det_d)) >= 0.205 for tr, det_d in quad_terms):
                 lo = mid
             else:
                 hi = mid
@@ -1010,8 +1084,10 @@ def warp_video_self_refine(
     motion_override: MotionSimulationResult | None = None,
     render_debug: bool = False,
     capture_pixel_fields: bool = False,
+    multi_person_mode: str = "skip_if_multiple",
+    per_track_volumes_json: str = "",
 ) -> WarpResult:
-    """Shot-aware v0.2 physics warp engine with dual-side NatuPy, 4-corner pixel det J >= 0.20, and hybrid occlusion."""
+    """Shot-aware v0.2 physics warp engine with dual-side NatuPy, 4-corner pixel det J >= 0.20, hybrid occlusion, and optional multi-person support."""
     arr = np.asarray(images_rgb_f32, dtype=np.float32)
     if arr.ndim != 4 or arr.shape[-1] != 3:
         raise ValueError(f"Expected images shape (B, H, W, 3), got {arr.shape}.")
@@ -1031,6 +1107,11 @@ def warp_video_self_refine(
     if confirm_generated_or_cg is not True:
         return _passthrough_result(arr, "SKIPPED_GENERATED_OR_CG_NOT_CONFIRMED: confirm_generated_or_cg must be True.")
 
+    if multi_person_mode not in MULTI_PERSON_MODES:
+        return _passthrough_result(
+            arr, f"SKIPPED_INVALID_MULTI_PERSON_MODE: unknown multi_person_mode={multi_person_mode!r}."
+        )
+
     # When motion_override is supplied, initialize base condition from motion_override.condition (matching still mode!)
     # so motion_override is NEVER silently downgraded by the warp node's default condition widget when no advisor is connected!
     base_condition = motion_override.condition if motion_override is not None else condition
@@ -1042,6 +1123,10 @@ def warp_video_self_refine(
             arr, f"SKIPPED_BY_ADVISOR: {adv_veto_reason}", {"advisor": advice.to_dict() if advice else None}
         )
 
+    per_track_map, pt_err = _parse_per_track_volumes_json(per_track_volumes_json, eff_condition)
+    if pt_err or per_track_map is None:
+        return _passthrough_result(arr, pt_err)
+
     if b < 3:
         return _passthrough_result(
             arr,
@@ -1049,9 +1134,33 @@ def warp_video_self_refine(
             {"frames": b},
         )
 
+    want_all_people = multi_person_mode == "all_confirmed_adults"
+
     # ---- Step 1: Obtain & Validate Shot-Segmented TrackAnalysisResult ----
     supplied_track = track is not None and track.frames == b and track.height == h and track.width == w
-    if supplied_track:
+    if supplied_track and want_all_people:
+        assert track is not None
+        needs_retrack_all = any(s.person_count > 1 and not s.sub_tracks for s in track.shots)
+        if needs_retrack_all:
+            track = analyze_video_track(
+                arr,
+                fps=fps,
+                pose_keypoints=pose_keypoints,
+                pose_keypoints_json=pose_keypoints_json,
+                occlusion_mask=occlusion_mask if occlusion_mask is not None else (track.occlusion_mask if track.has_external_matte else None),
+                target_track=-1,
+                roi_mode=roi_mode,
+                view_angle=view_angle,
+                camera_stabilize=camera_stabilize,
+                manual_chest_x=manual_chest_x,
+                manual_chest_y=manual_chest_y,
+                manual_px_per_mm=manual_px_per_mm,
+                chest_tilt_deg=chest_tilt_deg,
+                render_debug=False,
+                analyze_all_people=True,
+            )
+            supplied_track = False
+    elif supplied_track:
         assert track is not None
         track, supplied_track, tt_err = _validate_or_retrack_target(
             track,
@@ -1078,7 +1187,7 @@ def warp_video_self_refine(
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occlusion_mask,
-            target_track=target_track,
+            target_track=(-1 if want_all_people else target_track),
             roi_mode=roi_mode,
             view_angle=view_angle,
             camera_stabilize=camera_stabilize,
@@ -1087,6 +1196,7 @@ def warp_video_self_refine(
             manual_px_per_mm=manual_px_per_mm,
             chest_tilt_deg=chest_tilt_deg,
             render_debug=False,
+            analyze_all_people=want_all_people,
         )
 
     if not track.has_eligible_subject:
@@ -1130,88 +1240,285 @@ def warp_video_self_refine(
             )
             continue
 
-        if motion_override is not None and len(track.shots) == 1 and motion_override.frames >= n:
-            sim = _enforce_advisor_on_sim(motion_override, eff_condition, shot=shot, fps=fps)
-        else:
-            sim = simulate_dual_from_thorax_drives(
-                thorax_x_m=shot.drive_x_m,
-                thorax_y_m=shot.drive_y_m,
-                thorax_z_m=shot.drive_z_m,
-                yaw_rad=shot.yaw_rad,
-                fps=fps,
-                volume_ml=volume_ml,
-                condition=eff_condition,
-                confirm_adult_character=True,
-                side="R" if shot.view_angle == "side_right" else "L",
-                softness=softness,
-                damping=damping,
-                volume_mode=volume_mode,
-                sim_fps=max(120, int(round(fps * 4))),
+        person_tracks = (
+            [sub for sub in shot.sub_tracks if sub.eligible]
+            if (want_all_people and shot.sub_tracks)
+            else [shot]
+        )
+        multi_in_shot = len(person_tracks) > 1
+        shot_persons_tel: list[dict[str, Any]] = []
+        shot_any_applied = False
+
+        for p_idx, p_shot in enumerate(person_tracks):
+            p_tid = int(p_shot.selected_track) if p_shot.selected_track >= 0 else 0
+            p_vol, p_raw_cond = per_track_map.get(p_tid, (volume_ml, eff_condition))
+            # Enforce advisor monotonic condition cap on EVERY per-track override too!
+            _, _, p_cond, _, _ = apply_monotonic_advice(p_raw_cond, eff_strength, advice)
+
+            if (
+                motion_override is not None
+                and len(track.shots) == 1
+                and not multi_in_shot
+                and p_tid not in per_track_map
+                and motion_override.frames >= n
+            ):
+                sim = _enforce_advisor_on_sim(motion_override, p_cond, shot=p_shot, fps=fps)
+            else:
+                sim = simulate_dual_from_thorax_drives(
+                    thorax_x_m=p_shot.drive_x_m,
+                    thorax_y_m=p_shot.drive_y_m,
+                    thorax_z_m=p_shot.drive_z_m,
+                    yaw_rad=p_shot.yaw_rad,
+                    fps=fps,
+                    volume_ml=p_vol,
+                    condition=p_cond,
+                    confirm_adult_character=True,
+                    side="R" if p_shot.view_angle == "side_right" else "L",
+                    softness=softness,
+                    damping=damping,
+                    volume_mode=volume_mode,
+                    sim_fps=max(120, int(round(fps * 4))),
+                )
+
+            if primary_sim is None:
+                primary_sim = sim
+
+            if multi_in_shot:
+                if supplied_track and occlusion_mask is not None:
+                    p_occ_cov, p_is_qs = compute_occ_metrics_for_shot(
+                        eff_occ_full[st:en],
+                        p_shot.anchor_x_px,
+                        p_shot.anchor_y_px,
+                        p_shot.anchor_type,
+                        p_shot.yaw_rad,
+                        p_shot.px_per_mm,
+                    )
+                    p_has_ext = True
+                else:
+                    p_occ_cov, p_is_qs, p_has_ext = (
+                        p_shot.occ_coverage,
+                        p_shot.is_quasi_static_occ,
+                        p_shot.has_external_matte,
+                    )
+            else:
+                p_occ_cov, p_is_qs, p_has_ext = per_shot_occ_override[s_idx]
+
+            w_occ = _compute_occlusion_weights_with_hysteresis(
+                p_occ_cov,
+                p_is_qs,
+                has_external_matte=p_has_ext,
+                cautious_occlusion=adv_cautious_occ,
+            )
+            hard_zero = (
+                (p_shot.w_track <= 1e-6)
+                | (p_shot.w_yaw <= 1e-6)
+                | (p_shot.w_visible <= 1e-6)
+                | (w_occ <= 1e-6)
+                | (p_shot.w_pose <= 1e-6)
+            )
+            w_raw = p_shot.w_track * p_shot.w_yaw * p_shot.w_visible * w_occ * p_shot.w_pose
+            w_smooth = _smooth_shot_weights_preserving_hard_zeros(w_raw, hard_zero)
+
+            tilt_rad = math.radians(p_shot.chest_tilt_deg)
+            ppm = float(p_shot.px_per_mm)
+
+            shot_deltas_by_side: list[dict[str, tuple[np.ndarray, np.ndarray]]] = []
+            shot_side_weights: list[dict[str, float]] = []
+            shot_max_px = 0.0
+
+            for lt in range(n):
+                yaw_t = float(p_shot.yaw_rad[lt])
+                sw_map = _side_visibility_weights_for_yaw(yaw_t)
+                shot_side_weights.append(sw_map)
+                wf = float(w_smooth[lt]) * eff_strength
+
+                obs_sub_mm = 0.0
+                if use_residual:
+                    obs_scale = min(0.7, 0.7 * float(p_shot.observed_conf[lt]))
+                    obs_sub_mm = (obs_scale * float(p_shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
+
+                per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+                for sd in ("L", "R"):
+                    if sw_map[sd] <= 1e-6:
+                        continue
+                    disp_d = sim.displacements_L[lt] if sd == "L" else sim.displacements_R[lt]
+                    n3_dy_abs = max(abs(disp_d["N3"][1]), 1e-4)
+                    du_l: list[float] = []
+                    dv_l: list[float] = []
+                    for k in MOVING_CONTROL_POINTS:
+                        du_mm, dv_mm = _project_3d_to_canonical_mm(disp_d[k], yaw_t, tilt_rad)
+                        if use_residual and obs_sub_mm != 0.0:
+                            pt_rel = 1.0 if k in ("N2", "N3", "N4", "M3", "B3") else max(0.35, min(1.0, abs(disp_d[k][1]) / n3_dy_abs))
+                            dv_mm = dv_mm - obs_sub_mm * pt_rel
+                        du_l.append(du_mm * wf)
+                        dv_l.append(dv_mm * wf)
+                    du_a = np.asarray(du_l, dtype=np.float32)
+                    dv_a = np.asarray(dv_l, dtype=np.float32)
+                    per_side_d[sd] = (du_a, dv_a)
+                    peak_f = float(np.max(np.hypot(du_a, dv_a))) * ppm * sw_map[sd]
+                    if peak_f > shot_max_px:
+                        shot_max_px = peak_f
+                shot_deltas_by_side.append(per_side_d)
+
+            deadband_px = max(1.25 * float(h) / 768.0, 3.0 * float(p_shot.tracker_noise_px))
+            if shot_max_px < deadband_px:
+                shot_persons_tel.append(
+                    {
+                        "track_id": p_tid,
+                        "volume_ml": round(float(p_vol), 2),
+                        "condition": p_cond,
+                        "applied": False,
+                        "reason": "SKIPPED_STATIC_DEADBAND",
+                        "max_disp_px": round(shot_max_px, 3),
+                        "deadband_px": round(deadband_px, 3),
+                        "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                    }
+                )
+                continue
+
+            if out_f32 is None:
+                out_f32 = arr.copy()
+            if render_debug and dbg_u8 is None:
+                dbg_u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+
+            any_shot_applied = True
+            shot_any_applied = True
+            if shot_max_px > max_disp_global_px:
+                max_disp_global_px = shot_max_px
+
+            # Cache per-side single-breast canonical TPS bases (rebuilt only when |Δyaw| > 3 deg!)
+            tps_cache_by_side: dict[str, _SingleSideTPSBasis] = {}
+            basis_rebuilds = 0
+            shot_det_j_clamped = False
+            shot_min_det_j = 1.0
+            shot_max_hole = 0.0
+            shot_profile_tear = False
+
+            for lt in range(n):
+                f = st + lt
+                yaw_t = float(p_shot.yaw_rad[lt])
+                sw_map = shot_side_weights[lt]
+                per_side_d = shot_deltas_by_side[lt]
+
+                for sd in ("L", "R"):
+                    if sw_map[sd] <= 1e-6:
+                        continue
+                    cur_b = tps_cache_by_side.get(sd)
+                    if cur_b is None or abs(yaw_t - cur_b.yaw_rad) > math.radians(3.0):
+                        rest_s = sim.rest_L if sd == "L" else sim.rest_R
+                        tps_cache_by_side[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_rad)
+                        basis_rebuilds += 1
+
+                peak_frame_px = max(
+                    (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
+                    default=0.0,
+                )
+                if bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3 or peak_frame_px < 0.05:
+                    continue
+
+                ox, oy = _thorax_origin_from_anchor(
+                    float(p_shot.anchor_x_px[lt]),
+                    float(p_shot.anchor_y_px[lt]),
+                    p_shot.anchor_type,
+                    sim.rest_L,
+                    sim.rest_R,
+                    sw_map,
+                    yaw_t,
+                    tilt_rad,
+                    ppm,
+                )
+
+                src_f = out_f32[f].copy() if (multi_in_shot and p_idx > 0) else arr[f]
+                cm_f, lm_f, clamped_f, hfrac_f, tear_f, min_j_f, fld = _warp_single_frame_float32(
+                    src_f,
+                    out_f32[f],
+                    tps_cache_by_side,
+                    per_side_d,
+                    sw_map,
+                    ox,
+                    oy,
+                    ppm,
+                    eff_occ_full[f],
+                    has_external_matte=p_has_ext,
+                    yaw_rad=yaw_t,
+                    capture_field=capture_pixel_fields,
+                )
+                comp_masks[f] = np.maximum(comp_masks[f], cm_f)
+                latent_masks[f] = np.maximum(latent_masks[f], lm_f)
+                if captured_fields is not None and fld is not None:
+                    captured_fields.append(fld)
+
+                if clamped_f:
+                    shot_det_j_clamped = True
+                    any_det_j_clamped = True
+                if min_j_f < shot_min_det_j:
+                    shot_min_det_j = min_j_f
+                if min_j_f < min_det_j_global:
+                    min_det_j_global = min_j_f
+                if hfrac_f > shot_max_hole:
+                    shot_max_hole = hfrac_f
+                if hfrac_f > max_hole_frac:
+                    max_hole_frac = hfrac_f
+                if tear_f:
+                    shot_profile_tear = True
+                    any_profile_tear = True
+
+                if render_debug and dbg_u8 is not None:
+                    vis = np.clip(np.round(out_f32[f] * 255.0), 0, 255).astype(np.uint8)
+                    for sd, (du_s, dv_s) in per_side_d.items():
+                        tps_s = tps_cache_by_side[sd]
+                        col = (255, 225, 60) if sd == "L" else (90, 235, 255)
+                        for j in range(len(tps_s.ctrl_rest_mm)):
+                            px = int(round(ox + (float(tps_s.ctrl_rest_mm[j, 0]) + float(du_s[j]) * sw_map[sd]) * ppm))
+                            py = int(round(oy + (float(tps_s.ctrl_rest_mm[j, 1]) + float(dv_s[j]) * sw_map[sd]) * ppm))
+                            if 0 <= px < w and 0 <= py < h:
+                                cv2.circle(vis, (px, py), 3, col, -1, cv2.LINE_AA)
+                    if multi_in_shot:
+                        ax_i, ay_i = int(round(p_shot.anchor_x_px[lt])), int(round(p_shot.anchor_y_px[lt]))
+                        cv2.putText(
+                            vis,
+                            f"#{p_tid}:{sim.volume_ml:g}mL",
+                            (max(4, ax_i - 28), max(40, ay_i - 18)),
+                            cv2.FONT_HERSHEY_SIMPLEX,
+                            0.50,
+                            (70, 240, 255),
+                            2,
+                            cv2.LINE_AA,
+                        )
+                    cv2.putText(
+                        vis,
+                        f"NatuPy v0.2 S{s_idx} f={f:03d} {sim.volume_ml:g}mL {sim.condition} ({p_shot.view_angle}) detJ>={min_j_f:.2f}",
+                        (10, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        (255, 255, 255),
+                        2,
+                        cv2.LINE_AA,
+                    )
+                    dbg_u8[f] = vis
+
+            shot_persons_tel.append(
+                {
+                    "track_id": p_tid,
+                    "volume_ml": round(float(p_vol), 2),
+                    "condition": p_cond,
+                    "applied": True,
+                    "view_angle": p_shot.view_angle,
+                    "active_sides_f0": list(_active_sides_for_weights(shot_side_weights[0])),
+                    "px_per_mm": round(ppm, 3),
+                    "max_disp_px": round(shot_max_px, 2),
+                    "deadband_px": round(deadband_px, 2),
+                    "tps_basis_rebuilds": basis_rebuilds,
+                    "det_j_clamped": shot_det_j_clamped,
+                    "min_det_j": round(shot_min_det_j, 3),
+                    "max_hole_frac": round(shot_max_hole, 4),
+                    "profile_tear": shot_profile_tear,
+                    "camera_comp_method": p_shot.camera_comp_method,
+                }
             )
 
-        if primary_sim is None:
-            primary_sim = sim
-
-        shot_occ_cov, shot_is_qs, shot_has_ext = per_shot_occ_override[s_idx]
-        w_occ = _compute_occlusion_weights_with_hysteresis(
-            shot_occ_cov,
-            shot_is_qs,
-            has_external_matte=shot_has_ext,
-            cautious_occlusion=adv_cautious_occ,
-        )
-        hard_zero = (
-            (shot.w_track <= 1e-6)
-            | (shot.w_yaw <= 1e-6)
-            | (shot.w_visible <= 1e-6)
-            | (w_occ <= 1e-6)
-            | (shot.w_pose <= 1e-6)
-        )
-        w_raw = shot.w_track * shot.w_yaw * shot.w_visible * w_occ * shot.w_pose
-        w_smooth = _smooth_shot_weights_preserving_hard_zeros(w_raw, hard_zero)
-
-        tilt_rad = math.radians(shot.chest_tilt_deg)
-        ppm = float(shot.px_per_mm)
-
-        shot_deltas_by_side: list[dict[str, tuple[np.ndarray, np.ndarray]]] = []
-        shot_side_weights: list[dict[str, float]] = []
-        shot_max_px = 0.0
-
-        for lt in range(n):
-            yaw_t = float(shot.yaw_rad[lt])
-            sw_map = _side_visibility_weights_for_yaw(yaw_t)
-            shot_side_weights.append(sw_map)
-            wf = float(w_smooth[lt]) * eff_strength
-
-            obs_sub_mm = 0.0
-            if use_residual:
-                obs_scale = min(0.7, 0.7 * float(shot.observed_conf[lt]))
-                obs_sub_mm = (obs_scale * float(shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
-
-            per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-            for sd in ("L", "R"):
-                if sw_map[sd] <= 1e-6:
-                    continue
-                disp_d = sim.displacements_L[lt] if sd == "L" else sim.displacements_R[lt]
-                n3_dy_abs = max(abs(disp_d["N3"][1]), 1e-4)
-                du_l: list[float] = []
-                dv_l: list[float] = []
-                for k in MOVING_CONTROL_POINTS:
-                    du_mm, dv_mm = _project_3d_to_canonical_mm(disp_d[k], yaw_t, tilt_rad)
-                    if use_residual and obs_sub_mm != 0.0:
-                        pt_rel = 1.0 if k in ("N2", "N3", "N4", "M3", "B3") else max(0.35, min(1.0, abs(disp_d[k][1]) / n3_dy_abs))
-                        dv_mm = dv_mm - obs_sub_mm * pt_rel
-                    du_l.append(du_mm * wf)
-                    dv_l.append(dv_mm * wf)
-                du_a = np.asarray(du_l, dtype=np.float32)
-                dv_a = np.asarray(dv_l, dtype=np.float32)
-                per_side_d[sd] = (du_a, dv_a)
-                peak_f = float(np.max(np.hypot(du_a, dv_a))) * ppm * sw_map[sd]
-                if peak_f > shot_max_px:
-                    shot_max_px = peak_f
-            shot_deltas_by_side.append(per_side_d)
-
-        deadband_px = max(1.25 * float(h) / 768.0, 3.0 * float(shot.tracker_noise_px))
-        if shot_max_px < deadband_px:
+        if not shot_any_applied:
+            p0 = shot_persons_tel[0] if shot_persons_tel else {}
             shot_telemetry.append(
                 {
                     "shot": s_idx,
@@ -1219,139 +1526,35 @@ def warp_video_self_refine(
                     "end": en,
                     "applied": False,
                     "reason": "SKIPPED_STATIC_DEADBAND",
-                    "max_disp_px": round(shot_max_px, 3),
-                    "deadband_px": round(deadband_px, 3),
-                    "tracker_noise_px": round(float(shot.tracker_noise_px), 3),
+                    "max_disp_px": p0.get("max_disp_px", 0.0),
+                    "deadband_px": p0.get("deadband_px", 0.0),
+                    "tracker_noise_px": p0.get("tracker_noise_px", 0.0),
+                    "persons": shot_persons_tel,
                 }
             )
-            continue
-
-        if out_f32 is None:
-            out_f32 = arr.copy()
-        if render_debug and dbg_u8 is None:
-            dbg_u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
-
-        any_shot_applied = True
-        if shot_max_px > max_disp_global_px:
-            max_disp_global_px = shot_max_px
-
-        # Cache per-side single-breast canonical TPS bases (rebuilt only when |Δyaw| > 3 deg!)
-        tps_cache_by_side: dict[str, _SingleSideTPSBasis] = {}
-        basis_rebuilds = 0
-        shot_det_j_clamped = False
-        shot_min_det_j = 1.0
-        shot_max_hole = 0.0
-        shot_profile_tear = False
-
-        for lt in range(n):
-            f = st + lt
-            yaw_t = float(shot.yaw_rad[lt])
-            sw_map = shot_side_weights[lt]
-            per_side_d = shot_deltas_by_side[lt]
-
-            for sd in ("L", "R"):
-                if sw_map[sd] <= 1e-6:
-                    continue
-                cur_b = tps_cache_by_side.get(sd)
-                if cur_b is None or abs(yaw_t - cur_b.yaw_rad) > math.radians(3.0):
-                    rest_s = sim.rest_L if sd == "L" else sim.rest_R
-                    tps_cache_by_side[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_rad)
-                    basis_rebuilds += 1
-
-            peak_frame_px = max(
-                (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
-                default=0.0,
+        else:
+            p_app = next((p for p in shot_persons_tel if p.get("applied")), shot_persons_tel[0])
+            shot_telemetry.append(
+                {
+                    "shot": s_idx,
+                    "start": st,
+                    "end": en,
+                    "applied": True,
+                    "view_angle": p_app["view_angle"],
+                    "active_sides_f0": p_app["active_sides_f0"],
+                    "px_per_mm": p_app["px_per_mm"],
+                    "max_disp_px": round(max(float(p.get("max_disp_px", 0.0)) for p in shot_persons_tel), 2),
+                    "deadband_px": p_app["deadband_px"],
+                    "tps_basis_rebuilds": sum(int(p.get("tps_basis_rebuilds", 0)) for p in shot_persons_tel),
+                    "det_j_clamped": any(bool(p.get("det_j_clamped", False)) for p in shot_persons_tel),
+                    "min_det_j": round(min(float(p.get("min_det_j", 1.0)) for p in shot_persons_tel), 3),
+                    "max_hole_frac": round(max(float(p.get("max_hole_frac", 0.0)) for p in shot_persons_tel), 4),
+                    "profile_tear": any(bool(p.get("profile_tear", False)) for p in shot_persons_tel),
+                    "camera_comp_method": p_app["camera_comp_method"],
+                    "persons_applied": sum(1 for p in shot_persons_tel if p.get("applied")),
+                    "persons": shot_persons_tel,
+                }
             )
-            if bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3 or peak_frame_px < 0.05:
-                continue
-
-            ox, oy = _thorax_origin_from_anchor(
-                float(shot.anchor_x_px[lt]),
-                float(shot.anchor_y_px[lt]),
-                shot.anchor_type,
-                sim.rest_L,
-                sim.rest_R,
-                sw_map,
-                yaw_t,
-                tilt_rad,
-                ppm,
-            )
-
-            cm_f, lm_f, clamped_f, hfrac_f, tear_f, min_j_f, fld = _warp_single_frame_float32(
-                arr[f],
-                out_f32[f],
-                tps_cache_by_side,
-                per_side_d,
-                sw_map,
-                ox,
-                oy,
-                ppm,
-                eff_occ_full[f],
-                has_external_matte=shot_has_ext,
-                yaw_rad=yaw_t,
-                capture_field=capture_pixel_fields,
-            )
-            comp_masks[f] = cm_f
-            latent_masks[f] = lm_f
-            if captured_fields is not None and fld is not None:
-                captured_fields.append(fld)
-
-            if clamped_f:
-                shot_det_j_clamped = True
-                any_det_j_clamped = True
-            if min_j_f < shot_min_det_j:
-                shot_min_det_j = min_j_f
-            if min_j_f < min_det_j_global:
-                min_det_j_global = min_j_f
-            if hfrac_f > shot_max_hole:
-                shot_max_hole = hfrac_f
-            if hfrac_f > max_hole_frac:
-                max_hole_frac = hfrac_f
-            if tear_f:
-                shot_profile_tear = True
-                any_profile_tear = True
-
-            if render_debug and dbg_u8 is not None:
-                vis = np.clip(np.round(out_f32[f] * 255.0), 0, 255).astype(np.uint8)
-                for sd, (du_s, dv_s) in per_side_d.items():
-                    tps_s = tps_cache_by_side[sd]
-                    col = (255, 225, 60) if sd == "L" else (90, 235, 255)
-                    for j in range(len(tps_s.ctrl_rest_mm)):
-                        px = int(round(ox + (float(tps_s.ctrl_rest_mm[j, 0]) + float(du_s[j]) * sw_map[sd]) * ppm))
-                        py = int(round(oy + (float(tps_s.ctrl_rest_mm[j, 1]) + float(dv_s[j]) * sw_map[sd]) * ppm))
-                        if 0 <= px < w and 0 <= py < h:
-                            cv2.circle(vis, (px, py), 3, col, -1, cv2.LINE_AA)
-                cv2.putText(
-                    vis,
-                    f"NatuPy v0.2 S{s_idx} f={f:03d} {sim.volume_ml:g}mL {sim.condition} ({shot.view_angle}) detJ>={min_j_f:.2f}",
-                    (10, 24),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.48,
-                    (255, 255, 255),
-                    2,
-                    cv2.LINE_AA,
-                )
-                dbg_u8[f] = vis
-
-        shot_telemetry.append(
-            {
-                "shot": s_idx,
-                "start": st,
-                "end": en,
-                "applied": True,
-                "view_angle": shot.view_angle,
-                "active_sides_f0": list(_active_sides_for_weights(shot_side_weights[0])),
-                "px_per_mm": round(ppm, 3),
-                "max_disp_px": round(shot_max_px, 2),
-                "deadband_px": round(deadband_px, 2),
-                "tps_basis_rebuilds": basis_rebuilds,
-                "det_j_clamped": shot_det_j_clamped,
-                "min_det_j": round(shot_min_det_j, 3),
-                "max_hole_frac": round(shot_max_hole, 4),
-                "profile_tear": shot_profile_tear,
-                "camera_comp_method": shot.camera_comp_method,
-            }
-        )
 
     if not any_shot_applied or out_f32 is None:
         return _passthrough_result(
