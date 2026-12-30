@@ -74,11 +74,12 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-任意で `NatuPySemanticAdvisor` に **`LiquidAI/d1-2B`** を CPU のみ（動画生成用 GPU VRAM 消費ゼロ）で接続する場合：
+**通常利用では `d1-2B` などの外部モデルは不要です**（`workflow_01`・`workflow_02` および上記すべての検証結果は CPU 単体・外部モデルなしで動作します）。鎧・厚手コート・マネキン／銅像・胸元の静止接触遮蔽・スポブラ等の過剰揺れ抑制・画像側での未成年疑い Veto といった**特殊エッジケースの追加安全ブレーキ**を有効にしたい場合のみ、任意で `NatuPySemanticAdvisor` に **`LiquidAI/d1-2B`** を CPU のみ（動画生成用 GPU VRAM 消費ゼロ）で接続してください：
 ```bash
-llama-server -m d1-2B.gguf --mmproj d1-2B-mmproj.gguf \
+llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \
   -ngl 0 --no-mmproj-offload -b 8192 -ub 8192 --host 127.0.0.1 --port 8080
 ```
+- より軽量な `:Q4_K_M` 量子化や、既存のローカル VLM（Ollama / LM Studio の `Qwen3-VL-2B` 等、`backend="chat_json"` または `"auto"`）でも接続できます。
 - サーバー側環境変数（ワークフロー JSON へ秘匿鍵を保存しません）：`NATUPY_ADVISOR_API_KEY`・`NATUPY_LLM_API_KEY`・`NATUPY_ALLOW_REMOTE_ADVISOR=1`・`NATUPY_ALLOW_REMOTE_LLM=1`・`NATUPY_ADVISOR_ALLOWED_ORIGINS`・`NATUPY_LLM_ALLOWED_ORIGINS`（非ループバックへ認証ヘッダを送る場合は明示的なオリジン許可リストが必要）。
 - **外部モデルライセンス注記**：`LiquidAI/d1-2B` 等の重みは本リポジトリには同梱・自動ダウンロードされません。別途ご利用の際は **LFM Open License v1.0** の条件をご確認ください。
 - 作例ワークフローは `examples/` 配下に 3 本（プロンプト連携・標準 Track→Warp→Lazy Stage-2・`d1-2B` アドバイザー連携）同梱しています。

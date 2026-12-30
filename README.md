@@ -80,12 +80,15 @@ pip install -r requirements.txt
 ```
 
 ### Optional: Running `LiquidAI/d1-2B` on CPU for `NatuPySemanticAdvisor`
-Run `llama-server` strictly on CPU (0 GPU VRAM impact on video diffusion) on loopback port `8080`:
+**Not required for normal use:** `workflow_01` and `workflow_02` (and all verification results above) run 100% standalone on CPU with zero external models. Enable `NatuPySemanticAdvisor` only if you want an extra monotonic safety/edge-case brake that automatically reduces or vetoes warps on rigid armor/heavy coats, mannequins/statues/robots, static resting contact occlusion, mismatched garment support, or visual under-18 risk.
+
+Run `llama-server` (`llama.cpp`) strictly on CPU (0 GPU VRAM impact on video diffusion) on loopback port `8080`:
 ```bash
-llama-server -m d1-2B.gguf --mmproj d1-2B-mmproj.gguf \
+llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \
   -ngl 0 --no-mmproj-offload -b 8192 -ub 8192 --host 127.0.0.1 --port 8080
 ```
-- Enable `NatuPySemanticAdvisor` with `base_url="http://127.0.0.1:8080"`, `model="d1-2B"`, `backend="systemone"` (or `"auto"` for automatic fallback to `/v1/chat/completions` with `LFM3-VL-2B` / `Qwen3-VL-2B` / Ollama).
+- You can also use `:Q4_K_M` for a smaller footprint, or connect an existing local VLM (Ollama / LM Studio / `Qwen3-VL-2B` / `LFM3-VL-2B`) using `backend="chat_json"` (or `"auto"`).
+- Enable `NatuPySemanticAdvisor` with `base_url="http://127.0.0.1:8080"`, `model="d1-2B"`, `backend="systemone"` (or `"auto"` for automatic fallback to `/v1/chat/completions`).
 - Server-side environment variables (never stored in workflow JSON): `NATUPY_ADVISOR_API_KEY` (optional advisor bearer token), `NATUPY_LLM_API_KEY` (optional `NatuPyPromptGateAndInject` LLM bearer token), `NATUPY_ALLOW_REMOTE_ADVISOR=1` / `NATUPY_ALLOW_REMOTE_LLM=1` (opt-in for non-loopback endpoints), and `NATUPY_ADVISOR_ALLOWED_ORIGINS` / `NATUPY_LLM_ALLOWED_ORIGINS` (comma-separated origin allowlist required before sending bearer tokens to non-loopback endpoints).
 - **License notice for external Liquid AI models**: `LiquidAI/d1-2B` and `LFM` weights are **not** bundled or installed by `ComfyUI-NatuPy`; if you choose to download and run them separately, review the **LFM Open License v1.0** terms before use.
 
