@@ -1840,8 +1840,8 @@ def test_v021_hog_multiframe_drift_outlier_rejection_and_backview_turn(monkeypat
     shot = tr.shots[0]
     assert shot.detection_method == "opencv_hog"
     assert shot.person_count == 1
-    # Outlier box at call 5 MUST be rejected so anchor_y stays near 42 + 0.23*260 = 101.8 px (never jumps to 150+)!
-    assert float(np.max(np.abs(shot.anchor_y_px - 101.8))) < 18.0
+    # Outlier box at call 5 MUST be rejected so anchor_y stays near calibrated 42 + 0.285*260 = 116.1 px!
+    assert float(np.max(np.abs(shot.anchor_y_px - 116.1))) < 18.0
     # Back-view segment (frames 9..14) MUST fade w_yaw down to 0.0 while front frames stay >= 0.8!
     assert float(np.min(shot.w_yaw[9:15])) == 0.0
     assert float(np.mean(shot.w_yaw[:6])) >= 0.85

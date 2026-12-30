@@ -585,19 +585,22 @@ def _detect_haar_shot(
             eff_v = v_lbl if view_hint == "auto" else view_hint
             if eff_v == "side_right":
                 yaw = math.pi * 0.5
-                ppm = float(np.clip(fh / 175.0, 0.25, 3.0))
-                thorax_x = face_cx - 0.22 * fw
-                thorax_y = face_bot + 1.42 * fh
+                # Profile Haar box covers eyebrow-to-mouth/jaw (~138 mm) on the front half of the head;
+                # offset back toward the ear/ribcage midline (z=0) and down to the bust apex line (y=0).
+                ppm = float(np.clip(fh / 138.0, 0.25, 3.0))
+                thorax_x = face_cx - 0.65 * fw
+                thorax_y = face_bot + 2.04 * fh
             elif eff_v == "side_left":
                 yaw = -math.pi * 0.5
-                ppm = float(np.clip(fh / 175.0, 0.25, 3.0))
-                thorax_x = face_cx + 0.22 * fw
-                thorax_y = face_bot + 1.42 * fh
+                ppm = float(np.clip(fh / 138.0, 0.25, 3.0))
+                thorax_x = face_cx + 0.65 * fw
+                thorax_y = face_bot + 2.04 * fh
             else:
                 yaw = 0.0
-                ppm = float(np.clip(fh / 215.0, 0.25, 3.0))
+                # Frontal Haar box covers eyebrows-to-chin (~155 mm); chin-to-bust-apex (N3 y=0) is ~260 mm.
+                ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx
-                thorax_y = face_bot + 1.18 * fh
+                thorax_y = face_bot + 1.68 * fh
             bbox = (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, face_bot + 2.2 * fh)
             obs_by_frame[int(idx)].append(
                 _PersonObs(
@@ -679,7 +682,7 @@ def _detect_hog_people_shot(
             # HOG pedestrian boxes include ~10% top/bottom padding around a standing adult (~1650 mm)
             ppm = float(np.clip((0.85 * bh) / 1650.0, 0.16, 2.2))
             thorax_x = float(bx + 0.50 * bw)
-            thorax_y = float(by + 0.23 * bh)
+            thorax_y = float(by + 0.285 * bh)
             bbox = (float(bx), float(by), float(bx + bw), float(by + bh))
             frame_cands.append(
                 _PersonObs(
@@ -2246,28 +2249,63 @@ def _analyze_single_shot(
                     med_x = float(np.median([o.torso_xy[0] for o in anchor_obs]))
                     med_y = float(np.median([o.torso_xy[1] for o in anchor_obs]))
                     existing_f = {o.frame_idx for o in anchor_obs}
+                    bridge_cands: list[_PersonObs] = []
                     for fi, flist in enumerate(hog_bridge):
                         if not flist or fi in existing_f:
                             continue
                         best_h = min(flist, key=lambda o: math.hypot(o.torso_xy[0] - med_x, o.torso_xy[1] - med_y))
                         if math.hypot(best_h.torso_xy[0] - med_x, best_h.torso_xy[1] - med_y) <= 0.14 * max(w, h):
-                            anchor_obs.append(best_h)
+                            bridge_cands.append(best_h)
+                    if bridge_cands:
+                        # Filter HOG scale outliers against the HOG median itself, then carry the track's px_per_mm
+                        # so valid HOG bridge points are never dropped by Haar-vs-HOG scale convention differences!
+                        hog_med_ppm = float(np.median([o.px_per_mm for o in bridge_cands]))
+                        for bc in bridge_cands:
+                            if 0.85 * hog_med_ppm <= bc.px_per_mm <= 1.18 * hog_med_ppm:
+                                anchor_obs.append(
+                                    _PersonObs(
+                                        frame_idx=bc.frame_idx,
+                                        bbox=bc.bbox,
+                                        torso_xy=bc.torso_xy,
+                                        anchor_type=bc.anchor_type,
+                                        px_per_mm=px_per_mm,
+                                        yaw_rad=bc.yaw_rad,
+                                        confidence=bc.confidence,
+                                        method=bc.method,
+                                    )
+                                )
                     anchor_obs.sort(key=lambda o: o.frame_idx)
 
-        # Reject single-frame head-cropped/outlier detector boxes (e.g. HOG scale jump > 15%)
-        clean_obs = [o for o in anchor_obs if 0.85 * px_per_mm <= o.px_per_mm <= 1.18 * px_per_mm]
+        # Reject single-frame head-cropped/outlier detector boxes (using both px_per_mm AND raw bbox height
+        # so scale jumps are still caught even when px_per_mm hits its 0.16 floor on low-res clips!)
+        med_bh_anc = float(np.median([max(1.0, o.bbox[3] - o.bbox[1]) for o in anchor_obs]))
+        clean_obs = [
+            o
+            for o in anchor_obs
+            if (0.85 * px_per_mm <= o.px_per_mm <= 1.18 * px_per_mm)
+            and (
+                o.method != det_method
+                or (0.82 * med_bh_anc <= max(1.0, o.bbox[3] - o.bbox[1]) <= 1.22 * med_bh_anc)
+            )
+        ]
         if len(clean_obs) < 2:
             clean_obs = anchor_obs
         k_idx = np.array([o.frame_idx for o in clean_obs], dtype=np.float64)
         k_err_x = np.array([o.torso_xy[0] - anchor_x[o.frame_idx] for o in clean_obs], dtype=np.float64)
         k_err_y = np.array([o.torso_xy[1] - anchor_y[o.frame_idx] for o in clean_obs], dtype=np.float64)
+        # Do NOT apply a global median filter to cumulative DIS drift k_err (a legitimate 180-deg turn causes
+        # smooth drift > 24 px between start and mid-shot, which would falsely reject f=0!); instead reject only
+        # isolated single-frame spikes whose raw torso_xy deviates sharply from both neighbors.
         if len(clean_obs) >= 4:
-            med_ex, med_ey = float(np.median(k_err_x)), float(np.median(k_err_y))
-            mad_ex = float(np.median(np.abs(k_err_x - med_ex)))
-            mad_ey = float(np.median(np.abs(k_err_y - med_ey)))
-            keep = (np.abs(k_err_x - med_ex) <= max(24.0, 3.5 * mad_ex)) & (
-                np.abs(k_err_y - med_ey) <= max(24.0, 3.5 * mad_ey)
-            )
+            raw_kx = np.array([o.torso_xy[0] for o in clean_obs], dtype=np.float64)
+            raw_ky = np.array([o.torso_xy[1] for o in clean_obs], dtype=np.float64)
+            keep = np.ones(len(clean_obs), dtype=bool)
+            spike_thr = max(24.0, 0.08 * min(w, h))
+            for idx_k in range(1, len(clean_obs) - 1):
+                exp_x = 0.5 * (raw_kx[idx_k - 1] + raw_kx[idx_k + 1])
+                exp_y = 0.5 * (raw_ky[idx_k - 1] + raw_ky[idx_k + 1])
+                if math.hypot(raw_kx[idx_k] - exp_x, raw_ky[idx_k] - exp_y) > spike_thr:
+                    keep[idx_k] = False
             if int(keep.sum()) >= 2:
                 k_idx, k_err_x, k_err_y = k_idx[keep], k_err_x[keep], k_err_y[keep]
         all_t = np.arange(n, dtype=np.float64)
@@ -2349,13 +2387,20 @@ def _analyze_single_shot(
     # and hard-zero w_yaw during the back-view segment, smoothly recovering when they turn back!
     if det_method != "openpose_keypoints" and roi_mode != "manual" and n >= 12:
         hh_px = max(20.0, 245.0 * px_per_mm)
-        hy_mult = 1.15 if det_method == "opencv_haar" else 1.05
+        # Bust apex (anchor_y) sits ~335 mm below face center for calibrated Haar/HOG (~136 mm face box),
+        # vs ~260 mm for skin fallback.
+        is_cal = det_method in ("opencv_haar", "opencv_hog")
+        hy_mult = 1.37 if is_cal else 1.05
+        hx_off_mm = 65.0 if det_method == "opencv_haar" else 64.0
+        r_face_x = 0.30 if is_cal else 0.38
+        r_face_y = 0.30 if is_cal else 0.36
         face_skin = np.zeros(n, dtype=np.float32)
         for t in range(n):
-            hx_c = float(anchor_x[t]) + (0.0 if det_method == "opencv_haar" else 0.26 * hh_px * math.sin(float(yaw_rad[t])))
+            is_side_t = abs(float(yaw_rad[t])) > 0.5
+            hx_c = float(anchor_x[t]) + hx_off_mm * px_per_mm * math.sin(float(yaw_rad[t]))
             hy_c = float(anchor_y[t]) - hy_mult * hh_px
-            rx = max(8, int(round(0.38 * hh_px)))
-            ry = max(8, int(round(0.36 * hh_px)))
+            rx = max(8, int(round((0.38 if is_side_t else r_face_x) * hh_px)))
+            ry = max(8, int(round((0.36 if is_side_t else r_face_y) * hh_px)))
             x0_h, x1_h = max(0, int(round(hx_c - rx))), min(w, int(round(hx_c + rx)))
             y0_h, y1_h = max(0, int(round(hy_c - ry))), min(h, int(round(hy_c + ry)))
             if x1_h - x0_h >= 8 and y1_h - y0_h >= 8:
