@@ -345,3 +345,189 @@ def test_cli_real_video_audio_passthrough_and_guide(tmp_path: Path, capsys: pyte
             check=False,
         )
         assert "audio" in probe.stdout
+
+
+def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+):
+    """Regression tests for R1 P1-1 (short audio truncation), P1-2 (auxiliary input overwrite), and Carbon P1-1 (NaN/inf/bounds)."""
+    # 1. P1-2: Auxiliary inputs (--pose-json, --occlusion-mask) MUST NEVER be overwritten in-place!
+    src = tmp_path / "src.mp4"
+    _make_synthetic_video(src, frames=12)
+    occ = tmp_path / "occ.mp4"
+    _make_synthetic_video(occ, frames=12)
+    occ_bytes = occ.read_bytes()
+    assert cli.main([str(src), "--occlusion-mask", str(occ), "-o", str(occ), "--confirm-adult", "--confirm-cg"]) == 2
+    assert cli.main([str(src), "--occlusion-mask", str(occ), "--mask-out", str(occ), "--confirm-adult", "--confirm-cg"]) == 2
+    assert occ.read_bytes() == occ_bytes
+
+    pose = tmp_path / "pose.json"
+    pose.write_text("[]", encoding="utf-8")
+    assert cli.main([str(src), "--inspect", "--pose-json", str(pose), "--json-out", str(pose)]) == 2
+    assert pose.read_text(encoding="utf-8") == "[]"
+
+    # --prompt-only --json-out <dir> and non-UTF-8 --pose-json and parent-is-file must exit 2 cleanly (no traceback!)
+    assert cli.main(["--prompt-only", "--prompt", "An adult woman jogging.", "--confirm-adult", "--json-out", str(tmp_path)]) == 2
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+    assert cli.main([str(src), "--inspect", "--pose-json", str(bad_utf8)]) == 2
+    parent_file = tmp_path / "not_a_dir"
+    parent_file.write_text("x", encoding="utf-8")
+    assert cli.main([str(src), "-o", str(parent_file / "out.mp4"), "--confirm-adult", "--confirm-cg"]) == 2
+
+    # 2. Carbon P1-1: NaN / inf / out-of-range numeric flags + --frames 2 + still multi-person must all exit 2!
+    for bad_flags in (
+        ["--strength", "nan"],
+        ["--strength", "inf"],
+        ["--volume", "nan"],
+        ["--volume", "inf"],
+        ["--fps", "nan"],
+        ["--fps", "inf"],
+        ["--fps", "0.0001"],
+        ["--manual-chest-x", "nan"],
+        ["--manual-px-per-mm", "-1.0"],
+        ["--chest-tilt-deg", "inf"],
+        ["--frames", "2"],
+    ):
+        assert cli.main([str(src), "-o", str(tmp_path / "o.mp4"), *bad_flags]) == 2, f"Expected exit 2 for {bad_flags}"
+
+    still = tmp_path / "s.png"
+    _make_synthetic_still(still, h=240, w=320)
+    assert (
+        cli.main(
+            [
+                str(still),
+                "-o",
+                str(tmp_path / "still_bad.mp4"),
+                "--per-track-volumes",
+                '{"0": 0}',
+                "--confirm-adult",
+                "--confirm-cg",
+            ]
+        )
+        == 2
+    )
+
+    # 3. P1-1: Short audio (0.5 s AAC on a 48-frame 2.0 s video) MUST preserve ALL 48 frames (and all 28 when --start-frame 20)!
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        raw_48 = tmp_path / "raw_48.mp4"
+        _make_synthetic_video(raw_48, frames=48, h=240, w=320, fps=24.0)
+        short_aud_mp4 = tmp_path / "short_audio_48f.mp4"
+        mk = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(raw_48),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(short_aud_mp4),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert mk.returncode == 0, mk.stderr.decode("utf-8", errors="replace")
+
+        def _count_frames(p: Path) -> int:
+            cap = cv2.VideoCapture(str(p))
+            n = 0
+            while cap.read()[0]:
+                n += 1
+            cap.release()
+            return n
+
+        # Full 48-frame clip with 0.5 s audio -> MUST keep all 48 video frames!
+        out_48 = tmp_path / "out_short_aud_48.mp4"
+        rc_48 = cli.main(
+            [
+                str(short_aud_mp4),
+                "-o",
+                str(out_48),
+                "--roi-mode",
+                "manual",
+                "--view-angle",
+                "side_right",
+                "--volume",
+                "400",
+                "--condition",
+                "none",
+                "--warp-mode",
+                "additive",
+                "--confirm-adult",
+                "--confirm-cg",
+                "--print-json",
+            ]
+        )
+        assert rc_48 == 0
+        d48 = json.loads(capsys.readouterr().out)
+        assert _count_frames(out_48) == 48
+        assert d48["outputs"]["video"]["audio_muxed"] is True
+        # Non-0600 permissions (readable by group/others per standard umask)
+        assert (out_48.stat().st_mode & 0o444) == 0o444
+
+        # --start-frame 20 (0.833 s, past 0.5 s audio EOF) -> MUST keep all 28 video frames!
+        out_28 = tmp_path / "out_past_aud_28.mp4"
+        rc_28 = cli.main(
+            [
+                str(short_aud_mp4),
+                "-o",
+                str(out_28),
+                "--start-frame",
+                "20",
+                "--roi-mode",
+                "manual",
+                "--view-angle",
+                "side_right",
+                "--volume",
+                "400",
+                "--condition",
+                "none",
+                "--warp-mode",
+                "additive",
+                "--confirm-adult",
+                "--confirm-cg",
+                "--print-json",
+            ]
+        )
+        assert rc_28 == 0
+        d28 = json.loads(capsys.readouterr().out)
+        assert _count_frames(out_28) == 28
+        assert d28["outputs"]["video"]["audio_muxed"] is False
+
+        # Silent video (no audio stream) -> MUST accurately report audio_muxed == False!
+        out_silent = tmp_path / "out_silent.mp4"
+        rc_sil = cli.main(
+            [
+                str(raw_48),
+                "-o",
+                str(out_silent),
+                "--end-frame",
+                "16",
+                "--roi-mode",
+                "manual",
+                "--view-angle",
+                "side_right",
+                "--volume",
+                "400",
+                "--condition",
+                "none",
+                "--warp-mode",
+                "additive",
+                "--confirm-adult",
+                "--confirm-cg",
+                "--print-json",
+            ]
+        )
+        assert rc_sil == 0
+        dsil = json.loads(capsys.readouterr().out)
+        assert _count_frames(out_silent) == 16
+        assert dsil["outputs"]["video"]["audio_muxed"] is False
