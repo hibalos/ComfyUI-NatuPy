@@ -2026,3 +2026,123 @@ def test_v021_audit_p0_p1_regressions(monkeypatch):
         roi_mode="manual",
     )
     assert r_tiny.applied is False and "TOO_SMALL" in r_tiny.reason
+
+
+def test_v021_r2_b2_haar_skin_filter_never_hides_colored_or_desaturated_second_person(monkeypatch):
+    """R2 pre-publish B2: HOG cross-check on Haar tracks keeps a blue-lit/desaturated 2nd person counted."""
+    import natupy_comfy.tracker as tr_mod
+
+    n, h, w = 20, 320, 640
+    # Left half warm-lit avatar (#0), right half blue-lit / desaturated avatar (#1)
+    frames = np.full((n, h, w, 3), 0.72, dtype=np.float32)
+    frames[:, :, w // 2 :, 0] *= 0.25
+    frames[:, :, w // 2 :, 1] *= 0.55
+    frames[:, :, w // 2 :, 2] = np.clip(frames[:, :, w // 2 :, 2] * 1.4, 0.0, 1.0)
+
+    def _haar_only_left(shot_u8, view_hint="auto"):
+        nf = shot_u8.shape[0]
+        obs = [[] for _ in range(nf)]
+        for i in range(0, nf, 4):
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(90.0, 40.0, 210.0, 260.0),
+                    torso_xy=(150.0, 140.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.80,
+                    method="opencv_haar",
+                )
+            )
+        return (obs, 4)
+
+    def _hog_both_people(shot_u8, view_hint="auto"):
+        nf = shot_u8.shape[0]
+        obs = [[] for _ in range(nf)]
+        for i in range(0, nf, 4):
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(85.0, 35.0, 215.0, 300.0),
+                    torso_xy=(152.0, 142.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.72,
+                    method="opencv_hog",
+                )
+            )
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(420.0, 35.0, 550.0, 300.0),
+                    torso_xy=(485.0, 142.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.72,
+                    method="opencv_hog",
+                )
+            )
+        return (obs, 4)
+
+    monkeypatch.setattr(tr_mod, "_detect_haar_shot", _haar_only_left)
+    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_both_people)
+
+    # 1. Video (20f): default skip_if_multiple MUST detect 2 people and fail closed!
+    tr_skip = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
+    assert tr_skip.has_eligible_subject is False
+    assert tr_skip.shots[0].person_count == 2
+    assert "MULTI_PERSON" in tr_skip.reason
+
+    r_warp = warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        multi_person_mode="skip_if_multiple",
+    )
+    assert r_warp.applied is False and "MULTI_PERSON" in r_warp.reason
+    assert np.array_equal(r_warp.images_rgb, frames)
+
+    # 2. Still image (1f): still detects 2 people and fails closed!
+    tr_still = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1)
+    assert tr_still.has_eligible_subject is False and tr_still.shots[0].person_count == 2
+
+    # 3. Single-frame stray HOG false positive on a 20f single-person clip MUST NOT cause false multi-person!
+    def _hog_left_plus_1f_noise(shot_u8, view_hint="auto"):
+        nf = shot_u8.shape[0]
+        obs = [[] for _ in range(nf)]
+        for i in range(0, nf, 4):
+            obs[i].append(
+                tr_mod._PersonObs(
+                    frame_idx=i,
+                    bbox=(85.0, 35.0, 215.0, 300.0),
+                    torso_xy=(152.0, 142.0),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.55,
+                    yaw_rad=0.0,
+                    confidence=0.72,
+                    method="opencv_hog",
+                )
+            )
+        obs[8].append(
+            tr_mod._PersonObs(
+                frame_idx=8,
+                bbox=(440.0, 40.0, 520.0, 260.0),
+                torso_xy=(480.0, 140.0),
+                anchor_type="thorax_midline",
+                px_per_mm=0.50,
+                yaw_rad=0.0,
+                confidence=0.55,
+                method="opencv_hog",
+            )
+        )
+        return (obs, 4)
+
+    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_left_plus_1f_noise)
+    tr_single = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
+    assert tr_single.has_eligible_subject is True and tr_single.shots[0].person_count == 1

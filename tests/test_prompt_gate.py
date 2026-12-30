@@ -653,6 +653,9 @@ def test_v021_allow_male_subjects_pectoral_humor_and_minor_guard_strict():
     for non_human in (
         "a male lion running across savanna",
         "a male dog jumping in a park",
+        "a male peacock fanning its tail",
+        "a male action figure on a desk",
+        "a male USB connector plug on a cable",
         "a male robot dancing on stage",
         "a male marble sculpture in a museum",
         "a dog and his ball in a sunlit park",
@@ -670,3 +673,73 @@ def test_v021_allow_male_subjects_pectoral_humor_and_minor_guard_strict():
     assert r_sub["applied"] is True and not _RAW_SPEC_RE.search(r_sub["physics_clause"])
     with pytest.raises(ValueError):
         evaluate_and_inject_prompt(en_w, volume_ml=-5.0, condition="none", confirm_adult_character=True)
+
+
+def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
+    """R2 pre-publish B1: symmetric age guard across ALL accepted human nouns, plurals, grades, JA & pupils."""
+    must_block = [
+        ("the bodybuilder is 16 running", True),
+        ("a bodybuilder 16 running", True),
+        ("the guys are 17 running", True),
+        ("the men are 16 running", True),
+        ("the businessman is 16, running", True),
+        ("the women are 16 running", False),
+        ("the wife is 16 running", False),
+        ("the girlfriend is 16 dancing", False),
+        ("the actress is 16 jogging", False),
+        ("the nurse is 16 walking", False),
+        ("the ladies are 17 dancing", False),
+        ("a woman's age is 16 dancing", False),
+        ("her age is 17 running", False),
+        ("his age is sixteen jogging", True),
+        ("a woman turns 17 dancing", False),
+        ("a man turns sixteen running", True),
+        ("a woman in 11th grade running", False),
+        ("a woman in grade 11 running", False),
+        ("a woman who is not an adult", False),
+        ("the women aren't adults dancing", False),
+        ("the women aren't yet 18 dancing", False),
+        ("a woman and her pupils running", False),
+        ("a woman teaching his pupils", False),
+        ("中二の女性が走る", False),
+        ("高三の女性", False),
+        ("小6の女性", False),
+        ("小五の女性", False),
+        ("女性は17です", False),
+        ("男性は16です", True),
+        ("彼女は十七です", False),
+    ]
+    for prompt, male in must_block:
+        res = evaluate_and_inject_prompt(
+            prompt,
+            volume_ml=400.0,
+            condition="none",
+            confirm_adult_character=True,
+            allow_male_subjects=male,
+        )
+        assert res["applied"] is False, f"R2 B1 minor leaked: {prompt!r} -> {res}"
+        assert res["gate_status"] == "BLOCKED_MINOR_OR_AMBIGUOUS_AGE", f"{prompt!r} -> {res}"
+        assert res["prompt"] == prompt
+
+    # Adult controls MUST remain eligible without false positives
+    must_allow = [
+        ("the bodybuilder is 28 running", True),
+        ("the women are 24 running", False),
+        ("the men are 30 running", True),
+        ("her age is 26 dancing", False),
+        ("a woman turns 21 dancing", False),
+        ("a woman with dilated pupils in dim studio light dancing", False),
+        ("a woman with bright eyes and her pupils focused while jogging", False),
+        ("man 1 with a hat jogging", True),
+        ("person 1 in red, adult woman jogging", False),
+        ("女性は25です、ジョギングしている", False),
+        ("女性は二十五です、ジョギングしている", False),
+        ("小1時間ジョギングする大人の女性", False),
+        ("中二階で踊る大人の女性", False),
+        ("a woman jogging, not 10 meters away", False),
+    ]
+    for prompt, male in must_allow:
+        dec = evaluate_prompt_gate(
+            prompt, confirm_adult_character=True, allow_male_subjects=male
+        )
+        assert dec.eligible is True, f"R2 B1 adult false positive: {prompt!r} -> {dec}"

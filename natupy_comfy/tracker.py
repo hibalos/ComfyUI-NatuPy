@@ -1734,6 +1734,30 @@ def _analyze_single_shot(
             max_same_f = 0
 
         if tracks:
+            # Cross-check with persistent HOG standing people outside accepted Haar tracks so a 2nd person
+            # under blue/neon/desaturated lighting (or facing away from camera) is NEVER hidden by the Haar skin check!
+            hog_cross_obs, hog_cross_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
+            if hog_cross_obs:
+                hc_max_stale = max(30, hog_cross_stride * 2 + 2)
+                raw_hc = _match_tracklets(hog_cross_obs, w, h, max_stale_frames=hc_max_stale)
+                pers_hc = [tr for tr in raw_hc if len(tr) >= 2]
+                hc_tracks = pers_hc if n >= 16 else raw_hc
+                extra_hog: list[list[_PersonObs]] = []
+                for tr_h in hc_tracks:
+                    hx_med = float(np.median([o.torso_xy[0] for o in tr_h]))
+                    bw_med = float(np.median([o.bbox[2] - o.bbox[0] for o in tr_h]))
+                    covered = False
+                    for tr_f in tracks:
+                        fx_med = float(np.median([o.torso_xy[0] for o in tr_f]))
+                        if abs(hx_med - fx_med) <= max(0.60 * bw_med, 0.14 * w):
+                            covered = True
+                            break
+                    if not covered:
+                        extra_hog.append(tr_h)
+                if extra_hog:
+                    tracks = tracks + extra_hog
+                    tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
+
             det_method = "opencv_haar"
             detected_people_f0 = _summarize_detected_people(tracks)
             if analyze_all_people and len(tracks) > 1:
