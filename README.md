@@ -59,7 +59,7 @@ All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-
 | **P1: Front Jog (Moving Camera)** | `opencv_haar` (`front`) | Independent dual L+R warp (`400 → 744 mL` monotonic increase), RANSAC camera comp | `0.0000` |
 | **P2: Static Standing** | `opencv_haar` (`front`) | Static deadband skips default `bra` `residual` warp — 100% bit-identical passthrough | `0.0000` |
 | **P3: Hands Crossing Chest** | `opencv_haar` + DIS occ | Red DIS occlusion mask protects crossed forearms, resumes smoothly when arms open | `0.0000` |
-| **P4: 180° Turn / Back View** | `opencv_haar` + HOG gap bridge + face turn guard | Drift-free anchor + automatic `w_yaw → 0.0` fade during back-view frames, resumes on front | `0.0000` |
+| **P4: 180° Turn / Back View** | `opencv_haar` + HOG gap bridge + face turn guard | Drift-free anchor + best-effort `w_yaw → 0.0` back-view fade via face-skin continuity (DWPose/OpenPose keypoints with `view_angle=auto` recommended for reliable back-view suppression under bright backlit hair) | `0.0000` |
 | **P5: Two Adults Side-by-Side** | `opencv_haar` (`ppl=2`) | Default fails closed with `#0/#1` overlay; `all_confirmed_adults` applies per-track mL (`#0=0 mL` untouched in `additive`, `#1=744 mL` warped) | `0.0000` |
 | **P6: Adult Male Humor Mode** | `allow_male_subjects=True` (`opencv_haar`, `side_right`) | Default skips male-only prompts; opt-in enables adult pectoral prose + side-profile pectoral warp (hard minor guard remains strict) | `0.0000` |
 | **P7: Hard Scene Cut (3 Shots)** | `detect_shot_cuts` (`shots=3`) | Zero cross-cut bleed: Non-human (`diff=0.0000`) → Front Jog (warped) → Static Stand (`diff=0.0000`) | `0.0000` |

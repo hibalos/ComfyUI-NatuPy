@@ -2278,7 +2278,9 @@ def _analyze_single_shot(
 
         # Reject single-frame head-cropped/outlier detector boxes (using both px_per_mm AND raw bbox height
         # so scale jumps are still caught even when px_per_mm hits its 0.16 floor on low-res clips!)
-        med_bh_anc = float(np.median([max(1.0, o.bbox[3] - o.bbox[1]) for o in anchor_obs]))
+        med_bh_anc = float(
+            np.median([max(1.0, o.bbox[3] - o.bbox[1]) for o in anchor_obs if o.method == det_method] or [1.0])
+        )
         clean_obs = [
             o
             for o in anchor_obs
