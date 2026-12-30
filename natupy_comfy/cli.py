@@ -1,0 +1,1057 @@
+"""Standalone CLI for ComfyUI-NatuPy (no ComfyUI or PyTorch required).
+
+Supports:
+- Adult-only video-to-video physics warp (MP4/MOV/MKV/WEBM -> MP4 with lossless audio passthrough via ffmpeg)
+- Still-image to animated canvas MP4 generation
+- Read-only multi-person / shot inspection (`--inspect`) with `#0/#1` labels
+- Scientific verification guide video export (`--guide-out`: ruler grid, REF/live dY lines, |Diff|x6 PiP, live waveform)
+- Prompt-only NatuPy physics clause translation (`--prompt-only`)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Sequence
+
+import cv2
+import numpy as np
+
+from .advisor import AdvisorResult, query_semantic_advisor
+from .physics import ACTIVITIES, CONDITIONS, simulate_from_activity
+from .prompt_gate import check_minor_guard, evaluate_and_inject_prompt, evaluate_prompt_gate
+from .tracker import TrackAnalysisResult, analyze_video_track
+from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
+
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+_MAX_POSE_JSON_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+
+
+def _is_image_path(path: Path) -> bool:
+    return path.suffix.lower() in _IMAGE_EXTS
+
+
+def _load_media(
+    path: Path,
+    *,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    max_frames: int = 600,
+    fps_override: float | None = None,
+) -> tuple[np.ndarray, float, float, bool]:
+    """Load an image or video into float32 RGB [0, 1] shape (B, H, W, 3).
+
+    Returns (frames_rgb_f32, fps, src_fps, is_still_image).
+    """
+    if not path.is_file():
+        raise FileNotFoundError(f"Input file not found: {path}")
+
+    if _is_image_path(path):
+        bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            raise ValueError(f"Failed to decode image file: {path}")
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        fps = float(fps_override) if (fps_override is not None and fps_override > 0.0) else 24.0
+        return (rgb[None, ...], fps, fps, True)
+
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise ValueError(f"Failed to open video file: {path}")
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if not math.isfinite(src_fps) or src_fps <= 0.1 or src_fps > 240.0:
+            src_fps = 24.0
+        fps = float(fps_override) if (fps_override is not None and fps_override > 0.0) else src_fps
+
+        start_idx = max(0, int(start_frame))
+        if start_idx > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_idx))
+
+        frames: list[np.ndarray] = []
+        cur_idx = start_idx
+        while True:
+            if end_frame is not None and cur_idx >= end_frame:
+                break
+            if max_frames > 0 and len(frames) >= max_frames:
+                break
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            cur_idx += 1
+    finally:
+        cap.release()
+
+    if not frames:
+        raise ValueError(f"No readable video frames in {path} (start_frame={start_frame}, end_frame={end_frame}).")
+    arr = np.stack(frames, axis=0).astype(np.float32) / 255.0
+    return (arr, fps, src_fps, False)
+
+
+def _load_occlusion_mask(
+    mask_path: Path,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    start_frame: int = 0,
+) -> np.ndarray:
+    """Load an external grayscale occlusion mask (image or video) aligned to (B, H, W) float32 [0, 1]."""
+    if not mask_path.is_file():
+        raise FileNotFoundError(f"Occlusion mask file not found: {mask_path}")
+
+    if _is_image_path(mask_path):
+        gray = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            raise ValueError(f"Failed to decode occlusion mask image: {mask_path}")
+        if gray.shape != (height, width):
+            gray = cv2.resize(gray, (width, height), interpolation=cv2.INTER_LINEAR)
+        m0 = np.clip(gray.astype(np.float32) / 255.0, 0.0, 1.0)
+        return np.repeat(m0[None, ...], num_frames, axis=0)
+
+    cap = cv2.VideoCapture(str(mask_path))
+    if not cap.isOpened():
+        raise ValueError(f"Failed to open occlusion mask video: {mask_path}")
+    frames: list[np.ndarray] = []
+    try:
+        if start_frame > 0:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
+        while len(frames) < num_frames:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if g.shape != (height, width):
+                g = cv2.resize(g, (width, height), interpolation=cv2.INTER_LINEAR)
+            frames.append(np.clip(g.astype(np.float32) / 255.0, 0.0, 1.0))
+    finally:
+        cap.release()
+
+    if not frames:
+        raise ValueError(f"No readable frames in occlusion mask video: {mask_path}")
+    while len(frames) < num_frames:
+        frames.append(frames[-1].copy())
+    return np.stack(frames[:num_frames], axis=0)
+
+
+def _write_video_atomic(
+    frames_rgb_f32: np.ndarray,
+    out_path: Path,
+    *,
+    fps: float,
+    audio_source: Path | None = None,
+    crf: int = 18,
+    start_frame: int = 0,
+    audio_fps: float | None = None,
+) -> dict[str, Any]:
+    """Encode float32 RGB [0, 1] frames (B, H, W, 3) to MP4 atomically, preserving audio via ffmpeg when available."""
+    arr_u8 = np.clip(np.rint(np.asarray(frames_rgb_f32, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
+    arr_u8 = np.ascontiguousarray(arr_u8)
+    b, h, w, c = arr_u8.shape
+    if c != 3 or b <= 0:
+        raise ValueError(f"Expected non-empty (B, H, W, 3) frames, got {arr_u8.shape}.")
+
+    out_abs = out_path.resolve()
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    suffix = out_abs.suffix or ".mp4"
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".natupy_tmp_", suffix=suffix, dir=str(out_abs.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+
+    ffmpeg_bin = shutil.which("ffmpeg")
+    audio_muxed = False
+    encoder_used = "opencv_mp4v"
+
+    try:
+        if ffmpeg_bin is not None:
+            raw_bytes = arr_u8.tobytes()
+            vf_even = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
+            crf_clamped = max(0, min(51, int(crf)))
+
+            def _run_ffmpeg(with_audio: bool, audio_codec: str = "copy") -> tuple[int, str]:
+                cmd: list[str] = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "rawvideo",
+                    "-vcodec",
+                    "rawvideo",
+                    "-pix_fmt",
+                    "rgb24",
+                    "-s",
+                    f"{w}x{h}",
+                    "-r",
+                    f"{fps:.6f}",
+                    "-i",
+                    "-",
+                ]
+                if with_audio and audio_source is not None and audio_source.is_file():
+                    src_abs = str(audio_source.resolve())
+                    if start_frame > 0 and audio_fps and audio_fps > 0.0:
+                        cmd.extend(["-ss", f"{start_frame / audio_fps:.6f}"])
+                    cmd.extend(["-i", src_abs, "-map", "0:v:0", "-map", "1:a?", "-shortest"])
+                else:
+                    cmd.extend(["-map", "0:v:0", "-an"])
+                cmd.extend(["-vf", vf_even, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", str(crf_clamped)])
+                if with_audio and audio_source is not None and audio_source.is_file():
+                    if audio_codec == "copy":
+                        cmd.extend(["-c:a", "copy"])
+                    else:
+                        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                cmd.extend(["-movflags", "+faststart", str(tmp_path)])
+                proc = subprocess.run(
+                    cmd,
+                    input=raw_bytes,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=max(60.0, b * 0.5),
+                    check=False,
+                )
+                return (proc.returncode, proc.stderr.decode("utf-8", errors="replace").strip())
+
+            rc = 1
+            if audio_source is not None and audio_source.is_file():
+                rc, _ = _run_ffmpeg(with_audio=True, audio_codec="copy")
+                if rc == 0:
+                    audio_muxed = True
+                    encoder_used = "ffmpeg_libx264_audio_copy"
+                else:
+                    rc, _ = _run_ffmpeg(with_audio=True, audio_codec="aac")
+                    if rc == 0:
+                        audio_muxed = True
+                        encoder_used = "ffmpeg_libx264_audio_aac"
+            if rc != 0:
+                rc, err_msg = _run_ffmpeg(with_audio=False)
+                if rc == 0:
+                    audio_muxed = False
+                    encoder_used = "ffmpeg_libx264_video_only"
+                else:
+                    ffmpeg_bin = None  # fall through to OpenCV writer cleanly
+
+        if ffmpeg_bin is None:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            writer = cv2.VideoWriter(str(tmp_path), fourcc, float(fps), (w, h))
+            if not writer.isOpened():
+                raise RuntimeError(f"OpenCV VideoWriter failed to open: {tmp_path}")
+            try:
+                for f in range(b):
+                    writer.write(cv2.cvtColor(arr_u8[f], cv2.COLOR_RGB2BGR))
+            finally:
+                writer.release()
+            encoder_used = "opencv_mp4v"
+
+        os.replace(str(tmp_path), str(out_abs))
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+    return {
+        "path": str(out_abs),
+        "frames": b,
+        "width": w,
+        "height": h,
+        "fps": round(float(fps), 4),
+        "encoder": encoder_used,
+        "audio_muxed": audio_muxed,
+    }
+
+
+def _extract_signed_dy_series(
+    pixel_fields: list[tuple[np.ndarray, np.ndarray]] | None,
+    bust_mask: np.ndarray,
+) -> np.ndarray:
+    """Align ROI-cropped pixel_warp_fields to every frame 0..B-1 using non-zero bust_mask frames."""
+    n = int(bust_mask.shape[0])
+    out = np.zeros(n, dtype=np.float32)
+    it = iter(pixel_fields or [])
+    for f in range(n):
+        if float(bust_mask[f].max()) <= 1e-6:
+            continue
+        item = next(it, None)
+        if item is None:
+            break
+        dx, dy = item
+        mag = np.hypot(dx, dy)
+        active = mag > 0.25
+        vals = dy[active] if active.any() else dy.ravel()
+        if vals.size == 0:
+            continue
+        pos = float(np.percentile(vals, 95))
+        neg = float(np.percentile(vals, 5))
+        out[f] = pos if abs(pos) >= abs(neg) else neg
+    return out
+
+
+def _draw_dashed_hline(
+    img: np.ndarray, y: int, x0: int, x1: int, color: tuple[int, int, int], thickness: int = 2, dash: int = 10, gap: int = 6
+) -> None:
+    h, w = img.shape[:2]
+    if not (0 <= y < h):
+        return
+    x = max(0, x0)
+    end = min(w - 1, x1)
+    while x < end:
+        cv2.line(img, (x, y), (min(end, x + dash), y), color, thickness, cv2.LINE_AA)
+        x += dash + gap
+
+
+def _draw_ruler_grid(panel: np.ndarray, step_px: int = 36, y_top: int = 44) -> None:
+    h, w = panel.shape[:2]
+    ov = panel.copy()
+    for y in range(y_top, h, step_px):
+        cv2.line(ov, (0, y), (w - 1, y), (210, 235, 255), 1)
+        cv2.line(panel, (0, y), (8, y), (180, 230, 255), 1)
+    for x in range(40, w, 64):
+        cv2.line(ov, (x, y_top), (x, h - 1), (210, 235, 255), 1)
+    cv2.addWeighted(ov, 0.20, panel, 0.80, 0.0, dst=panel)
+
+
+def render_guided_verification_frames(
+    orig_rgb_f32: np.ndarray,
+    warp_res: WarpResult,
+    track: TrackAnalysisResult | None,
+    *,
+    volume_ml: float,
+    condition: str,
+    fps: float,
+) -> np.ndarray:
+    """Render a side-by-side scientific verification video (Original vs Warped + ruler, REF/dY lines, |Diff|x6 PiP & waveform)."""
+    src = orig_rgb_f32
+    dst = warp_res.images_rgb
+    b, h, w, _ = dst.shape
+    if src.shape[0] != b:
+        src = np.repeat(src[:1], b, axis=0)
+
+    # Fit each panel to ~540 px wide (even dimensions) while keeping exact aspect ratio
+    pw = min(640, max(320, int(round(w * min(1.0, 540.0 / max(w, 1)))) // 2 * 2))
+    ph = max(240, int(round(h * (pw / max(w, 1)))) // 2 * 2)
+    sx = pw / float(max(w, 1))
+    sy = ph / float(max(h, 1))
+
+    # Build per-frame anchor_y reference across shots (broadcast frame 0 for still-image canvas)
+    anchor_y = np.full(b, 0.50 * h, dtype=np.float32)
+    anchor_x = np.full(b, 0.50 * w, dtype=np.float32)
+    if track is not None:
+        if track.frames == 1 and b > 1:
+            elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1), None)
+            if elig_s is not None:
+                anchor_y[:] = float(elig_s.anchor_y_px[0])
+                anchor_x[:] = float(elig_s.anchor_x_px[0])
+        else:
+            for sh in track.shots:
+                if sh.eligible and sh.length > 0:
+                    s_end = min(b, sh.end)
+                    n_s = s_end - sh.start
+                    if n_s > 0 and len(sh.anchor_y_px) >= n_s:
+                        anchor_y[sh.start:s_end] = sh.anchor_y_px[:n_s]
+                        anchor_x[sh.start:s_end] = sh.anchor_x_px[:n_s]
+
+    dy_series = _extract_signed_dy_series(warp_res.pixel_warp_fields, warp_res.bust_mask)
+    if (
+        warp_res.applied
+        and warp_res.pixel_warp_fields is None
+        and warp_res.sim is not None
+        and warp_res.sim.displacements
+    ):
+        # Still-image canvas mode does not populate pixel_warp_fields: derive signed dY (px) directly from sim N3
+        ppm = float(warp_res.telemetry.get("px_per_mm", 0.5))
+        n_copy = min(b, len(warp_res.sim.displacements))
+        for fi in range(n_copy):
+            pt = warp_res.sim.displacements[fi].get("N3")
+            if pt is not None:
+                # NatuPy +y is upward; image +y is downward -> negate
+                dy_series[fi] = -float(pt[1]) * 1000.0 * ppm
+    det_j = float(warp_res.telemetry.get("min_det_j", 1.0))
+    eff_cond = str(warp_res.telemetry.get("effective_condition", condition))
+    out_mask_max = 0.0
+    if warp_res.applied and warp_res.bust_mask.shape[:3] == (b, h, w):
+        out_zone = warp_res.bust_mask <= 1e-6
+        if out_zone.any():
+            out_mask_max = float(np.max(np.abs(dst - src)[out_zone]))
+
+    wave_h = 128
+    max_abs = max(10.0, float(np.max(np.abs(dy_series))) * 1.2)
+    out_frames: list[np.ndarray] = []
+
+    for f in range(b):
+        p_src = cv2.resize(np.clip(np.rint(src[f] * 255.0), 0, 255).astype(np.uint8), (pw, ph), interpolation=cv2.INTER_AREA)
+        p_dst = cv2.resize(np.clip(np.rint(dst[f] * 255.0), 0, 255).astype(np.uint8), (pw, ph), interpolation=cv2.INTER_AREA)
+        _draw_ruler_grid(p_src, y_top=44)
+        _draw_ruler_grid(p_dst, y_top=44)
+
+        y_ref = int(round(float(anchor_y[f]) * sy))
+        x_ref = int(round(float(anchor_x[f]) * sx))
+        dy_f = float(dy_series[f])
+        y_cur = int(round(y_ref + dy_f * sy))
+
+        # Bust ROI green contour on warped panel
+        if warp_res.applied and warp_res.bust_mask.shape[0] > f:
+            mc = cv2.resize((warp_res.bust_mask[f] > 0.15).astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_NEAREST)
+            cnts, _ = cv2.findContours(mc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            ov = p_dst.copy()
+            cv2.drawContours(ov, cnts, -1, (100, 255, 140), 1, cv2.LINE_AA)
+            cv2.addWeighted(ov, 0.45, p_dst, 0.55, 0.0, dst=p_dst)
+
+        # Yellow dashed REF line on both panels
+        _draw_dashed_hline(p_src, y_ref, 10, pw - 10, (255, 230, 80), 2)
+        _draw_dashed_hline(p_dst, y_ref, 10, pw - 10, (255, 230, 80), 2)
+        cv2.putText(p_src, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(p_dst, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+
+        # Magenta live dY guide line + arrow + |Diff|x6 heatmap PiP
+        if warp_res.applied:
+            cv2.line(p_dst, (10, y_cur), (pw - 10, y_cur), (255, 90, 210), 2, cv2.LINE_AA)
+            xm = min(pw - 36, max(36, x_ref))
+            if abs(y_cur - y_ref) >= 3:
+                cv2.arrowedLine(p_dst, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
+            cv2.circle(p_dst, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
+
+            diff_f = np.mean(np.abs(dst[f] - src[f]), axis=-1) * 255.0
+            heat = cv2.cvtColor(
+                cv2.applyColorMap(np.clip(diff_f * 6.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO),
+                cv2.COLOR_BGR2RGB,
+            )
+            pip_w = max(84, pw // 5)
+            pip_h = max(56, int(round(pip_w * ph / max(pw, 1))))
+            pip = cv2.resize(heat, (pip_w, pip_h), interpolation=cv2.INTER_AREA)
+            px0, py0 = pw - pip_w - 8, ph - pip_h - 8
+            p_dst[py0 : py0 + pip_h, px0 : px0 + pip_w] = pip
+            cv2.rectangle(p_dst, (px0, py0), (px0 + pip_w, py0 + pip_h), (210, 220, 230), 1)
+            cv2.putText(p_dst, "|Diff|x6", (px0 + 4, py0 + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
+
+        # Headers
+        cv2.rectangle(p_src, (0, 0), (pw, 42), (14, 18, 24), -1)
+        cv2.putText(p_src, "Original (Reference)", (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 230, 80), 1, cv2.LINE_AA)
+        cv2.putText(p_src, f"f={f:03d}/{b-1:03d} ({f/max(fps,1.0):.2f}s)", (10, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (210, 220, 230), 1, cv2.LINE_AA)
+
+        cv2.rectangle(p_dst, (0, 0), (pw, 42), (14, 18, 24), -1)
+        hdr = f"NatuPy {volume_ml:g} mL ({eff_cond})" if warp_res.applied else f"Skipped ({warp_res.reason[:28]})"
+        cv2.putText(p_dst, hdr, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 90, 210), 1, cv2.LINE_AA)
+        cv2.putText(
+            p_dst,
+            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_max:.4f}",
+            (10, 35),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.38,
+            (210, 220, 230),
+            1,
+            cv2.LINE_AA,
+        )
+
+        top = np.hstack([p_src, p_dst])
+
+        # Synchronized bottom waveform strip
+        strip = np.full((wave_h, top.shape[1], 3), (18, 22, 28), dtype=np.uint8)
+        pl, pr, pt, pb = 68, 20, 24, 20
+        ww = top.shape[1] - pl - pr
+        wh = wave_h - pt - pb
+        yz = pt + wh // 2
+        cv2.rectangle(strip, (pl, pt), (pl + ww, pt + wh), (45, 52, 62), 1)
+        cv2.line(strip, (pl, yz), (pl + ww, yz), (90, 100, 115), 1)
+        cv2.putText(strip, f"+{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(strip, "  0px", (6, yz + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(strip, f"-{max_abs:.0f}px", (6, pt + wh), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+        cv2.putText(
+            strip,
+            f"NatuPy Verified Bust dY (CLI standalone) | {volume_ml:g} mL {eff_cond} | dY={dy_f:+5.1f}px",
+            (pl, 16),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.44,
+            (235, 240, 248),
+            1,
+            cv2.LINE_AA,
+        )
+
+        pts = []
+        for fi in range(b):
+            px = pl + int(round((fi / max(b - 1, 1)) * ww))
+            py = int(round(yz + (float(dy_series[fi]) / max_abs) * (wh * 0.46)))
+            py = max(pt + 1, min(pt + wh - 1, py))
+            pts.append((px, py))
+        if len(pts) >= 2:
+            cv2.polylines(strip, [np.array(pts, dtype=np.int32)], False, (255, 90, 210), 2, cv2.LINE_AA)
+        px_cur, py_cur = pts[f]
+        cv2.line(strip, (px_cur, pt), (px_cur, pt + wh), (255, 255, 255), 1, cv2.LINE_AA)
+        cv2.circle(strip, (px_cur, py_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
+
+        out_frames.append(np.vstack([top, strip]))
+
+    return np.stack(out_frames, axis=0).astype(np.float32) / 255.0
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="natupy-warp",
+        description=(
+            "Standalone CPU CLI for ComfyUI-NatuPy (adult AI/CG characters only; no ComfyUI or PyTorch required). "
+            "Apply FEM-fitted NatuPy secondary chest physics to MP4 videos or still images, inspect #0/#1 multi-person "
+            "tracks, or translate prompts into physics prose."
+        ),
+    )
+    p.add_argument("input", nargs="?", help="Input video (.mp4/.mov/.mkv/.webm) or still image (.png/.jpg/.webp).")
+    p.add_argument("-o", "--output", default="", help="Output video path (e.g. out.mp4). Never overwrites input in-place.")
+    p.add_argument("--inspect", action="store_true", help="Read-only tracking & multi-person #0/#1 inspection (no warp applied).")
+    p.add_argument("--prompt-only", action="store_true", help="Run prompt gate + NatuPy prose translation only (no input file needed).")
+
+    # Core physics & garment parameters
+    p.add_argument("--volume", "--ml", dest="volume_ml", type=float, default=400.0, help="Bust volume in mL (0.0 to 984.55; default: 400.0).")
+    p.add_argument(
+        "--condition",
+        choices=("auto", *CONDITIONS),
+        default="auto",
+        help="Garment support level: auto (from prompt or bra), sports, bra, bikini, none (default: auto).",
+    )
+    p.add_argument(
+        "--activity",
+        choices=("auto", *ACTIVITIES),
+        default="auto",
+        help="Activity preset for still-image or --prompt-only mode (default: auto).",
+    )
+    p.add_argument("--warp-mode", choices=WARP_MODES, default="residual", help="residual (dampens/replaces Stage-1 bounce; 0 mL dampens) or additive (default: residual).")
+    p.add_argument("--volume-mode", choices=("interpolate", "strict"), default="interpolate", help="Interpolate arbitrary mL or require exact NatuPy buckets (default: interpolate).")
+    p.add_argument("--strength", type=float, default=1.0, help="Warp displacement strength multiplier (default: 1.0).")
+    p.add_argument("--softness", type=float, default=1.0, help="Tissue softness multiplier (default: 1.0).")
+    p.add_argument("--damping", type=float, default=1.0, help="Damping multiplier (default: 1.0).")
+
+    # Mandatory fail-closed safety flags
+    p.add_argument("--confirm-adult", action="store_true", help="REQUIRED to apply physics: confirm all depicted subjects are adults.")
+    p.add_argument("--confirm-cg", action="store_true", help="REQUIRED to warp video/images: confirm input is AI-generated or CG (not real footage).")
+    p.add_argument("--prompt", default="", help="Optional scene prompt (always checked by hard EN/JA minor guard; also drives auto condition/activity).")
+    p.add_argument("--allow-male", action="store_true", help="Opt-in adult male pectoral humor mode for prompt gating (minor guard remains strict).")
+
+    # Tracking, multi-person & external masks/poses
+    p.add_argument("--view-angle", choices=("auto", "front", "side_right", "side_left"), default="auto", help="Camera view angle hint (default: auto).")
+    p.add_argument("--roi-mode", choices=("auto", "manual"), default="auto", help="Chest ROI detection mode (default: auto).")
+    p.add_argument("--no-camera-stabilize", action="store_true", help="Disable RANSAC camera motion compensation.")
+    p.add_argument("--target-track", type=int, default=-1, help="Select specific person track index (#0, #1, ...) or -1 for single-person auto (default: -1).")
+    p.add_argument(
+        "--multi-person",
+        choices=("skip_if_multiple", "all_confirmed_adults"),
+        default="skip_if_multiple",
+        help="Multi-person policy (default: skip_if_multiple fail-closed).",
+    )
+    p.add_argument("--per-track-volumes", default="", help='Optional per-track JSON map, e.g. \'{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}\'.')
+    p.add_argument("--pose-json", default="", help="Optional path to OpenPose/DWPose keypoints JSON file.")
+    p.add_argument("--occlusion-mask", default="", help="Optional external grayscale occlusion mask image/video path.")
+    p.add_argument("--manual-chest-x", type=float, default=0.56, help="Normalized manual chest X [0..1] when --roi-mode manual.")
+    p.add_argument("--manual-chest-y", type=float, default=0.74, help="Normalized manual chest Y [0..1] when --roi-mode manual.")
+    p.add_argument("--manual-px-per-mm", type=float, default=0.0, help="Manual px/mm scale (0 = auto).")
+    p.add_argument("--chest-tilt-deg", type=float, default=-12.0, help="Forward thorax tilt in degrees (default: -12.0).")
+
+    # Still-image & video slicing / encoding options
+    p.add_argument("--frames", type=int, default=48, help="Output frame count when input is a still image (default: 48).")
+    p.add_argument("--fps", type=float, default=0.0, help="Override FPS (0 = preserve input video FPS, or 24 for still images).")
+    p.add_argument("--start-frame", type=int, default=0, help="First video frame index to read (default: 0).")
+    p.add_argument("--end-frame", type=int, default=None, help="Exclusive end frame index to read (default: full clip up to --max-frames).")
+    p.add_argument("--max-frames", type=int, default=600, help="Safety frame cap per run (0 = unlimited; default: 600).")
+    p.add_argument("--crf", type=int, default=18, help="ffmpeg libx264 CRF quality when ffmpeg is available (default: 18).")
+    p.add_argument("--no-audio", action="store_true", help="Do not copy audio stream from input video.")
+
+    # Optional semantic advisor (disabled by default; loopback-only unless server env opt-in)
+    p.add_argument("--advisor-url", default="", help="Optional loopback semantic advisor URL (e.g. http://127.0.0.1:8080 for d1-2B). Disabled when omitted.")
+    p.add_argument("--advisor-model", default="d1-2B", help="Advisor model name (default: d1-2B).")
+    p.add_argument("--advisor-backend", choices=("auto", "systemone", "chat_json"), default="auto", help="Advisor API backend (default: auto).")
+    p.add_argument("--advisor-timeout", type=float, default=8.0, help="Advisor wall-clock timeout in seconds (default: 8.0).")
+    p.add_argument("--advisor-on-unavailable", choices=("use_rules", "skip"), default="use_rules", help="Behavior when advisor is unreachable (default: use_rules).")
+
+    # Optional diagnostic / verification outputs
+    p.add_argument("--debug-out", default="", help="Optional debug preview MP4 path (control points, #0/#1 labels, occlusion overlay).")
+    p.add_argument("--guide-out", default="", help="Optional side-by-side scientific verification MP4 (ruler grid, REF/dY lines, |Diff|x6 PiP, live waveform).")
+    p.add_argument("--mask-out", default="", help="Optional grayscale bust mask MP4 path for external compositing.")
+    p.add_argument("--json-out", default="", help="Optional output path for structured JSON telemetry.")
+    p.add_argument("--print-json", action="store_true", help="Print structured JSON result to stdout.")
+    p.add_argument("--fail-on-skip", action="store_true", help="Exit with code 3 if safety/eligibility gating skips warping.")
+    return p
+
+
+def _validate_non_colliding_paths(input_path: Path | None, output_paths: dict[str, str]) -> None:
+    seen: dict[Path, str] = {}
+    if input_path is not None:
+        seen[input_path.resolve()] = "input"
+    for label, raw in output_paths.items():
+        if not raw:
+            continue
+        rp = Path(raw).resolve()
+        if rp.exists() and rp.is_dir():
+            raise ValueError(f"Output path --{label} ({rp}) is an existing directory.")
+        if rp in seen:
+            raise ValueError(f"Output path --{label} ({rp}) collides with {seen[rp]}; refusing in-place overwrite.")
+        seen[rp] = f"--{label}"
+
+
+def _emit_json(data: dict[str, Any], json_out: str, print_json: bool) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if json_out:
+        out_p = Path(json_out).resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=".natupy_json_", suffix=".tmp", dir=str(out_p.parent))
+        os.close(fd)
+        tmp_p = Path(tmp_name)
+        try:
+            tmp_p.write_text(payload, encoding="utf-8")
+            os.replace(str(tmp_p), str(out_p))
+        finally:
+            if tmp_p.exists():
+                try:
+                    tmp_p.unlink()
+                except OSError:
+                    pass
+    if print_json:
+        print(payload, end="")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
+
+    # ---- Mode 1: Prompt-only translation (zero input media needed) ----
+    if args.prompt_only:
+        prompt_text = (args.prompt or "").strip()
+        if not prompt_text and args.input:
+            prompt_text = str(args.input).strip()
+        if not prompt_text:
+            parser.error("--prompt-only requires --prompt '...' (or a positional prompt string).")
+        try:
+            res = evaluate_and_inject_prompt(
+                prompt_text,
+                volume_ml=float(args.volume_ml),
+                condition=str(args.condition),
+                activity=str(args.activity),
+                confirm_adult_character=bool(args.confirm_adult),
+                allow_male_subjects=bool(args.allow_male),
+                softness=float(args.softness),
+                damping=float(args.damping),
+                volume_mode=str(args.volume_mode),
+            )
+        except ValueError as exc:
+            print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+        summary = {
+            "mode": "prompt_only",
+            "applied": bool(res["applied"]),
+            "gate_status": res["gate_status"],
+            "gate_reason": res["gate_reason"],
+            "prompt": res["prompt"],
+            "physics_clause": res["physics_clause"],
+            "metrics": json.loads(res["metrics_json"]),
+        }
+        _emit_json(summary, args.json_out, args.print_json)
+        if not args.print_json:
+            print(res["prompt"])
+            print(f"[natupy-warp] {res['gate_status']}: {res['gate_reason']}", file=sys.stderr)
+        if args.fail_on_skip and not res["applied"]:
+            return 3
+        return 0
+
+    # ---- Modes 2 & 3 require an input video or image ----
+    if not args.input:
+        parser.error("An input video or image path is required (or pass --prompt-only).")
+    if float(args.volume_ml) < 0.0:
+        print("[natupy-warp] ERROR: --volume must be >= 0.0.", file=sys.stderr)
+        return 2
+    if float(args.strength) < 0.0 or float(args.softness) <= 0.0 or float(args.damping) <= 0.0:
+        print("[natupy-warp] ERROR: --strength must be >= 0, --softness and --damping must be > 0.", file=sys.stderr)
+        return 2
+    if int(args.start_frame) < 0 or int(args.max_frames) < 0 or int(args.frames) < 2:
+        print("[natupy-warp] ERROR: --start-frame >= 0, --max-frames >= 0, --frames >= 2 required.", file=sys.stderr)
+        return 2
+    if args.end_frame is not None and int(args.end_frame) <= int(args.start_frame):
+        print("[natupy-warp] ERROR: --end-frame must be greater than --start-frame.", file=sys.stderr)
+        return 2
+    if float(args.fps) < 0.0 or float(args.advisor_timeout) <= 0.0 or not (0 <= int(args.crf) <= 51):
+        print("[natupy-warp] ERROR: invalid --fps, --advisor-timeout, or --crf (0..51).", file=sys.stderr)
+        return 2
+
+    in_path = Path(args.input)
+    try:
+        _validate_non_colliding_paths(
+            in_path,
+            {
+                "output": args.output,
+                "debug-out": args.debug_out,
+                "guide-out": args.guide_out,
+                "mask-out": args.mask_out,
+                "json-out": args.json_out,
+            },
+        )
+    except ValueError as exc:
+        print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    # Hard adult-only minor guard runs unconditionally BEFORE any media work when --prompt is supplied
+    minor_hit = check_minor_guard(args.prompt or "")
+    if minor_hit is not None:
+        blocked = {
+            "mode": "inspect" if args.inspect else "warp",
+            "applied": False,
+            "status": "BLOCKED_MINOR_OR_AMBIGUOUS_AGE",
+            "reason": f"Hard adult-only guard triggered ({minor_hit}); refusing processing.",
+        }
+        _emit_json(blocked, args.json_out, args.print_json)
+        print(f"[natupy-warp] BLOCKED_MINOR_OR_AMBIGUOUS_AGE: {blocked['reason']}", file=sys.stderr)
+        return 3 if args.fail_on_skip else 0
+
+    # Load optional pose JSON safely
+    pose_json_str = ""
+    if args.pose_json:
+        pj_path = Path(args.pose_json)
+        if not pj_path.is_file():
+            print(f"[natupy-warp] ERROR: Pose JSON file not found: {pj_path}", file=sys.stderr)
+            return 2
+        if pj_path.stat().st_size > _MAX_POSE_JSON_BYTES:
+            print(f"[natupy-warp] ERROR: Pose JSON exceeds {_MAX_POSE_JSON_BYTES} byte limit.", file=sys.stderr)
+            return 2
+        pose_json_str = pj_path.read_text(encoding="utf-8")
+
+    # Load input media
+    try:
+        frames_f32, fps, src_fps, is_still = _load_media(
+            in_path,
+            start_frame=int(args.start_frame),
+            end_frame=args.end_frame,
+            max_frames=int(args.max_frames),
+            fps_override=float(args.fps) if float(args.fps) > 0.0 else None,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    fps_changed = (not is_still) and (float(args.fps) > 0.0) and (abs(fps - src_fps) > 0.05)
+
+    b, h, w, _ = frames_f32.shape
+    occ_mask: np.ndarray | None = None
+    if args.occlusion_mask:
+        try:
+            occ_mask = _load_occlusion_mask(
+                Path(args.occlusion_mask),
+                num_frames=b,
+                height=h,
+                width=w,
+                start_frame=int(args.start_frame),
+            )
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    # ---- Mode 2: Read-only multi-person / shot inspection (`--inspect`) ----
+    if args.inspect:
+        track = analyze_video_track(
+            frames_f32,
+            fps=fps,
+            pose_keypoints_json=pose_json_str,
+            occlusion_mask=occ_mask,
+            target_track=int(args.target_track),
+            roi_mode=str(args.roi_mode),
+            view_angle=str(args.view_angle),
+            camera_stabilize=not bool(args.no_camera_stabilize),
+            manual_chest_x=float(args.manual_chest_x),
+            manual_chest_y=float(args.manual_chest_y),
+            manual_px_per_mm=float(args.manual_px_per_mm),
+            chest_tilt_deg=float(args.chest_tilt_deg),
+            render_debug=bool(args.debug_out),
+            analyze_all_people=(args.multi_person == "all_confirmed_adults"),
+        )
+        outputs_written: dict[str, Any] = {}
+        if args.debug_out and track.debug_rgb is not None:
+            outputs_written["debug"] = _write_video_atomic(
+                track.debug_rgb,
+                Path(args.debug_out),
+                fps=fps,
+                audio_source=None if (is_still or args.no_audio or fps_changed) else in_path,
+                crf=int(args.crf),
+                start_frame=int(args.start_frame),
+                audio_fps=src_fps,
+            )
+        summary = {
+            "mode": "inspect",
+            "input": str(in_path.resolve()),
+            "is_still_image": is_still,
+            "frames": b,
+            "width": w,
+            "height": h,
+            "fps": round(fps, 4),
+            "has_eligible_subject": bool(track.has_eligible_subject),
+            "reason": track.reason,
+            "track": track.to_summary_dict(),
+            "outputs": outputs_written,
+        }
+        _emit_json(summary, args.json_out, args.print_json)
+        if not args.print_json:
+            print(f"[natupy-warp] INSPECT ({w}x{h}, {b}f @ {fps:.2f}fps): {track.reason}", file=sys.stderr)
+            for sh in track.shots:
+                ppl_str = ", ".join(
+                    f"#{p['track_id']}@{p['anchor_xy']}({p['view_angle']})" for p in sh.detected_people_f0
+                )
+                print(
+                    f"  shot [{sh.start}:{sh.end}] method={sh.detection_method} ppl={sh.person_count} "
+                    f"eligible={sh.eligible} {('people=[' + ppl_str + ']') if ppl_str else ''}",
+                    file=sys.stderr,
+                )
+        return 0
+
+    # ---- Mode 3: Physics Warp (Video or Still Image) ----
+    if not (args.output or args.debug_out or args.guide_out or args.mask_out):
+        parser.error("Specify at least one output (-o/--output, --debug-out, --guide-out, --mask-out) or --inspect.")
+
+    # Resolve prompt gating & auto condition/activity consistently with ComfyUI nodes
+    enable_gate = True
+    gate_block_reason: str | None = None
+    eff_condition = str(args.condition)
+    eff_activity = str(args.activity)
+    if (args.prompt or "").strip():
+        dec = evaluate_prompt_gate(
+            args.prompt,
+            confirm_adult_character=bool(args.confirm_adult),
+            activity=eff_activity,
+            condition=eff_condition,
+            allow_male_subjects=bool(args.allow_male),
+        )
+        if not dec.eligible:
+            enable_gate = False
+            gate_block_reason = f"{dec.status_code}: {dec.reason}"
+        else:
+            if eff_condition == "auto":
+                eff_condition = dec.inferred_condition
+            if eff_activity == "auto":
+                eff_activity = dec.inferred_activity
+    if eff_condition == "auto":
+        eff_condition = "bra"
+    if eff_activity == "auto":
+        eff_activity = "jump_rope"
+
+    # Pre-track once so advisor (if enabled) and guide overlay share exact track metadata without duplicate work
+    track: TrackAnalysisResult | None = None
+    advice: AdvisorResult | None = None
+    if enable_gate and args.confirm_adult and args.confirm_cg:
+        track = analyze_video_track(
+            frames_f32,
+            fps=fps,
+            pose_keypoints_json=pose_json_str,
+            occlusion_mask=occ_mask,
+            target_track=int(args.target_track),
+            roi_mode=str(args.roi_mode),
+            view_angle=str(args.view_angle),
+            camera_stabilize=not bool(args.no_camera_stabilize),
+            manual_chest_x=float(args.manual_chest_x),
+            manual_chest_y=float(args.manual_chest_y),
+            manual_px_per_mm=float(args.manual_px_per_mm),
+            chest_tilt_deg=float(args.chest_tilt_deg),
+            render_debug=False,
+            analyze_all_people=(not is_still and args.multi_person == "all_confirmed_adults"),
+        )
+        if (args.advisor_url or "").strip():
+            advice = query_semantic_advisor(
+                frames_f32,
+                base_url=str(args.advisor_url),
+                model=str(args.advisor_model),
+                backend=str(args.advisor_backend),
+                track=track,
+                prompt=str(args.prompt or ""),
+                enabled=True,
+                timeout_s=float(args.advisor_timeout),
+                on_unavailable=str(args.advisor_on_unavailable),
+            )
+
+    try:
+        if is_still:
+            sim_frames = max(2, int(args.frames))
+            if enable_gate and args.confirm_adult and args.confirm_cg:
+                sim = simulate_from_activity(
+                    volume_ml=float(args.volume_ml),
+                    condition=eff_condition,
+                    activity=eff_activity,
+                    frames=sim_frames,
+                    fps=fps,
+                    confirm_adult_character=True,
+                    softness=float(args.softness),
+                    damping=float(args.damping),
+                    volume_mode=str(args.volume_mode),
+                )
+            else:
+                # Minimal dummy placeholder; warp_still_image_canvas fails closed before reading sim arrays
+                sim = simulate_from_activity(
+                    volume_ml=max(1.0, float(args.volume_ml)),
+                    condition=eff_condition,
+                    activity=eff_activity,
+                    frames=sim_frames,
+                    fps=fps,
+                    confirm_adult_character=True,
+                )
+            warp_res = warp_still_image_canvas(
+                frames_f32,
+                sim,
+                confirm_adult_character=bool(args.confirm_adult),
+                confirm_generated_or_cg=bool(args.confirm_cg),
+                enable_gate=enable_gate,
+                prompt=str(args.prompt or ""),
+                track=track,
+                advice=advice,
+                occlusion_mask=occ_mask,
+                target_track=int(args.target_track),
+                warp_strength=float(args.strength),
+                roi_mode=str(args.roi_mode),
+                view_angle=str(args.view_angle),
+                pose_keypoints_json=pose_json_str,
+                manual_chest_x=float(args.manual_chest_x),
+                manual_chest_y=float(args.manual_chest_y),
+                manual_px_per_mm=float(args.manual_px_per_mm),
+                chest_tilt_deg=float(args.chest_tilt_deg),
+                render_debug=bool(args.debug_out),
+            )
+        else:
+            warp_res = warp_video_self_refine(
+                frames_f32,
+                fps=fps,
+                volume_ml=float(args.volume_ml),
+                condition=eff_condition,
+                confirm_adult_character=bool(args.confirm_adult),
+                confirm_generated_or_cg=bool(args.confirm_cg),
+                enable_gate=enable_gate,
+                prompt=str(args.prompt or ""),
+                track=track,
+                advice=advice,
+                softness=float(args.softness),
+                damping=float(args.damping),
+                volume_mode=str(args.volume_mode),
+                warp_strength=float(args.strength),
+                warp_mode=str(args.warp_mode),
+                roi_mode=str(args.roi_mode),
+                view_angle=str(args.view_angle),
+                pose_keypoints_json=pose_json_str,
+                occlusion_mask=occ_mask,
+                target_track=int(args.target_track),
+                camera_stabilize=not bool(args.no_camera_stabilize),
+                manual_chest_x=float(args.manual_chest_x),
+                manual_chest_y=float(args.manual_chest_y),
+                manual_px_per_mm=float(args.manual_px_per_mm),
+                chest_tilt_deg=float(args.chest_tilt_deg),
+                render_debug=bool(args.debug_out),
+                capture_pixel_fields=bool(args.guide_out),
+                multi_person_mode=str(args.multi_person),
+                per_track_volumes_json=str(args.per_track_volumes or ""),
+            )
+    except ValueError as exc:
+        print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    reason_str = gate_block_reason if (not enable_gate and gate_block_reason) else warp_res.reason
+    audio_src = None if (is_still or args.no_audio or fps_changed) else in_path
+    outputs_written = {}
+
+    if args.output:
+        outputs_written["video"] = _write_video_atomic(
+            warp_res.images_rgb,
+            Path(args.output),
+            fps=fps,
+            audio_source=audio_src,
+            crf=int(args.crf),
+            start_frame=int(args.start_frame),
+            audio_fps=src_fps,
+        )
+    if args.debug_out:
+        dbg_frames = warp_res.debug_rgb
+        if dbg_frames.shape[0] == 1 and warp_res.images_rgb.shape[0] > 1:
+            dbg_frames = np.repeat(dbg_frames, warp_res.images_rgb.shape[0], axis=0)
+        outputs_written["debug"] = _write_video_atomic(
+            dbg_frames,
+            Path(args.debug_out),
+            fps=fps,
+            audio_source=audio_src,
+            crf=int(args.crf),
+            start_frame=int(args.start_frame),
+            audio_fps=src_fps,
+        )
+    if args.mask_out:
+        m_rgb = np.repeat(np.clip(warp_res.bust_mask, 0.0, 1.0)[..., None], 3, axis=-1)
+        outputs_written["mask"] = _write_video_atomic(
+            m_rgb,
+            Path(args.mask_out),
+            fps=fps,
+            audio_source=None,
+            crf=int(args.crf),
+        )
+    if args.guide_out:
+        guide_f32 = render_guided_verification_frames(
+            frames_f32,
+            warp_res,
+            track,
+            volume_ml=float(args.volume_ml),
+            condition=eff_condition,
+            fps=fps,
+        )
+        outputs_written["guide"] = _write_video_atomic(
+            guide_f32,
+            Path(args.guide_out),
+            fps=fps,
+            audio_source=audio_src,
+            crf=int(args.crf),
+            start_frame=int(args.start_frame),
+            audio_fps=src_fps,
+        )
+
+    out_mask_max = 0.0
+    if warp_res.applied and not is_still and warp_res.bust_mask.shape[:3] == frames_f32.shape[:3]:
+        out_zone = warp_res.bust_mask <= 1e-6
+        if out_zone.any():
+            out_mask_max = float(np.max(np.abs(warp_res.images_rgb - frames_f32)[out_zone]))
+
+    summary = {
+        "mode": "still_image_canvas" if is_still else "video_self_refine",
+        "input": str(in_path.resolve()),
+        "applied": bool(warp_res.applied),
+        "reason": reason_str,
+        "needs_stage2": bool(warp_res.needs_stage2),
+        "outside_mask_max_diff": round(out_mask_max, 6),
+        "telemetry": warp_res.telemetry,
+        "outputs": outputs_written,
+    }
+    _emit_json(summary, args.json_out, args.print_json)
+
+    if not args.print_json:
+        status_tag = "APPLIED" if warp_res.applied else "SKIPPED"
+        print(f"[natupy-warp] {status_tag}: {reason_str}", file=sys.stderr)
+        if not warp_res.applied and (not args.confirm_adult or not args.confirm_cg):
+            print(
+                "[natupy-warp] Hint: pass both --confirm-adult and --confirm-cg to explicitly enable warping.",
+                file=sys.stderr,
+            )
+        elif warp_res.applied:
+            print(
+                f"[natupy-warp] detJ>={warp_res.telemetry.get('min_det_j', 1.0):.2f} | "
+                f"eff_disp={warp_res.telemetry.get('effective_disp_px', 0.0):.1f}px | "
+                f"outside_mask={out_mask_max:.4f}",
+                file=sys.stderr,
+            )
+        for k_out, info in outputs_written.items():
+            print(
+                f"[natupy-warp] wrote {k_out}: {info['path']} "
+                f"({info['width']}x{info['height']}, {info['frames']}f @ {info['fps']}fps, {info['encoder']})",
+                file=sys.stderr,
+            )
+
+    if args.fail_on_skip and not warp_res.applied:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

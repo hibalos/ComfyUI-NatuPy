@@ -74,6 +74,35 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
+### スタンドアロン CLI（ComfyUI・PyTorch 不要）
+物理計算・追従・安全ゲート・ワープ本体は ComfyUI にも PyTorch にも依存せず CPU 単体で動作します。`pip install -e .`（または `python -m natupy_comfy.cli`）で、既存 MP4 動画や静止画をターミナルからそのまま処理できます（`ffmpeg` がある環境では音声も無劣化コピーされます）：
+
+```bash
+# 1. 事前確認のみ（#0/#1 ラベル・検出人数・向きの確認、ワープなし）
+natupy-warp input.mp4 --inspect --debug-out inspect.mp4 --print-json
+
+# 2. 動画への物理ワープ適用（補助線・ヒートマップ・同期波形付き検証動画も同時出力）
+natupy-warp input.mp4 -o output.mp4 --guide-out verify.mp4 \
+  --volume 534.21 --condition none --warp-mode additive \
+  --confirm-adult --confirm-cg
+
+# 3. 2 人同時の個別 mL 指定（#0 は additive 0 mL 無変化、#1 のみ 743.54 mL 適用）
+natupy-warp two_adults.mp4 -o output.mp4 \
+  --multi-person all_confirmed_adults \
+  --per-track-volumes '{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}' \
+  --warp-mode additive --confirm-adult --confirm-cg
+
+# 4. 静止画 1 枚から物理揺れ MP4 を生成
+natupy-warp character.png -o bounce.mp4 --volume 400 --condition bra \
+  --activity jump_rope --frames 48 --fps 24 --confirm-adult --confirm-cg
+
+# 5. プロンプト変換のみ（動画不要）
+natupy-warp --prompt-only --prompt "体育館で縄跳びをする20代の女性、横向き固定カメラ。" \
+  --volume 534 --condition none --confirm-adult
+```
+
+- CLI でも ComfyUI ノードと完全に同一の安全設計（`--confirm-adult`・`--confirm-cg` 必須、日英ハード未成年ガード、入力ファイル上書き拒否、任意 `--advisor-url` は既定 loopback 限定）を強制します。
+
 **通常利用では `d1-2B` などの外部モデルは不要です**（`workflow_01`・`workflow_02` および上記すべての検証結果は CPU 単体・外部モデルなしで動作します）。鎧・厚手コート・マネキン／銅像・胸元の静止接触遮蔽・スポブラ等の過剰揺れ抑制・画像側での未成年疑い Veto といった**特殊エッジケースの追加安全ブレーキ**を有効にしたい場合のみ、任意で `NatuPySemanticAdvisor` に **`LiquidAI/d1-2B`** を CPU のみ（動画生成用 GPU VRAM 消費ゼロ）で接続してください：
 ```bash
 llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \

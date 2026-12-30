@@ -79,6 +79,35 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
+### Standalone CLI (No ComfyUI or PyTorch Required)
+The core physics, tracking, safety gate, and warp engine run on pure CPU (`numpy` / `scipy` / `opencv-python` / `NatuPy`) without ComfyUI or PyTorch. Install with `pip install -e .` (or run `python -m natupy_comfy.cli`) to process MP4 videos or still images directly from the terminal (audio streams are copied losslessly when `ffmpeg` is on `PATH`):
+
+```bash
+# 1. Inspect #0/#1 multi-person tracks & view angles read-only (no warp applied)
+natupy-warp input.mp4 --inspect --debug-out inspect.mp4 --print-json
+
+# 2. Warp an adult AI/CG video (with scientific ruler/heatmap/waveform verification video)
+natupy-warp input.mp4 -o output.mp4 --guide-out verify.mp4 \
+  --volume 534.21 --condition none --warp-mode additive \
+  --confirm-adult --confirm-cg
+
+# 3. Multi-person per-track mL (#0 untouched in additive, #1 warped at 743.54 mL)
+natupy-warp two_adults.mp4 -o output.mp4 \
+  --multi-person all_confirmed_adults \
+  --per-track-volumes '{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}' \
+  --warp-mode additive --confirm-adult --confirm-cg
+
+# 4. Animate a single still image -> MP4 canvas
+natupy-warp character.png -o bounce.mp4 --volume 400 --condition bra \
+  --activity jump_rope --frames 48 --fps 24 --confirm-adult --confirm-cg
+
+# 5. Translate a prompt only (no video needed)
+natupy-warp --prompt-only --prompt "An adult woman in her twenties jumping rope in a gym." \
+  --volume 534 --condition none --confirm-adult
+```
+
+- All CLI commands enforce the exact same fail-closed defaults as the ComfyUI nodes (`--confirm-adult` + `--confirm-cg` required to warp, hard EN/JA minor guard, loopback-only optional `--advisor-url`, and refusal to overwrite input files in-place).
+
 ### Optional: Running `LiquidAI/d1-2B` on CPU for `NatuPySemanticAdvisor`
 **Not required for normal use:** `workflow_01` and `workflow_02` (and all verification results above) run 100% standalone on CPU with zero external models. Enable `NatuPySemanticAdvisor` only if you want an extra monotonic safety/edge-case brake that automatically reduces or vetoes warps on rigid armor/heavy coats, mannequins/statues/robots, static resting contact occlusion, mismatched garment support, or visual under-18 risk.
 

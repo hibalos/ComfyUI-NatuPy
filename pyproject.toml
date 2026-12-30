@@ -1,7 +1,11 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "comfyui-natupy"
 description = "ComfyUI custom nodes for adult-only NatuPy FEM-fitted secondary chest physics: auto-gated prompt translation, dual-side mL simulation, shot-aware thorax tracking, optional semantic advisor, and prompt-preserving V2V physics warping."
-version = "0.2.1"
+version = "0.2.2"
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.10"
@@ -15,6 +19,9 @@ dependencies = [
 [project.optional-dependencies]
 dev = ["pytest>=8.0.0"]
 
+[project.scripts]
+natupy-warp = "natupy_comfy.cli:main"
+
 [project.urls]
 Repository = "https://github.com/hibalos/ComfyUI-NatuPy"
 Upstream-NatuPy = "https://github.com/mino-minomushi/NatuPy"
@@ -23,6 +30,10 @@ Upstream-NatuPy = "https://github.com/mino-minomushi/NatuPy"
 PublisherId = "hibalos"
 DisplayName = "ComfyUI-NatuPy"
 Icon = ""
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["natupy_comfy*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
