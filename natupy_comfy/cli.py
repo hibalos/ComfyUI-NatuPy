@@ -15,6 +15,7 @@ import json
 import math
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -251,6 +252,29 @@ def _probe_audio_available(audio_source: Path, start_sec: float = 0.0) -> bool |
     return True
 
 
+def _probe_encoded_video_frames(video_path: Path) -> int | None:
+    """Return encoded video frame count via ffprobe (fast header or packet count), or None if unavailable."""
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is None or not video_path.is_file():
+        return None
+    src_abs = str(video_path.resolve())
+    for args_probe in (
+        [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", src_abs],
+        [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", src_abs],
+    ):
+        try:
+            proc = subprocess.run(args_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if proc.returncode == 0:
+            raw = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+            if raw:
+                val = raw[0].strip().rstrip(",")
+                if val.isdigit():
+                    return int(val)
+    return None
+
+
 def _apply_umask_file_mode(path: Path) -> None:
     """Replace mkstemp's 0600 mode with standard process-umask permissions (typically 0644)."""
     try:
@@ -308,7 +332,7 @@ def _write_video_stream_atomic(
 
     duration_sec = b / max(float(fps), 1e-3)
     timeout_s = float(timeout_s_override) if timeout_s_override is not None else max(60.0, b * 0.5)
-    prefer_aac_for_trim = start_sec > 0.0 and suffix.lower() == ".mkv"
+    prefer_aac_for_trim = start_sec > 0.0 and suffix.lower() in {".mkv", ".avi"}
 
     try:
         if ffmpeg_bin is not None:
@@ -348,15 +372,31 @@ def _write_video_stream_atomic(
                     if audio_codec == "copy":
                         cmd.extend(["-c:a", "copy"])
                     else:
-                        cmd.extend(["-c:a", "aac", "-b:a", "192k", "-avoid_negative_ts", "make_zero"])
+                        cmd.extend(["-c:a", "aac", "-b:a", "192k"])
+                        if prefer_aac_for_trim:
+                            cmd.extend(["-avoid_negative_ts", "make_zero"])
                 cmd.extend(["-movflags", "+faststart", str(tmp_path)])
-                proc = subprocess.Popen(
-                    cmd,
-                    stdin=subprocess.PIPE,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
+                popen_kw: dict[str, Any] = {
+                    "stdin": subprocess.PIPE,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.PIPE,
+                }
+                if os.name == "posix":
+                    popen_kw["start_new_session"] = True
+                proc = subprocess.Popen(cmd, **popen_kw)
                 stderr_chunks: list[bytes] = []
+
+                def _kill_proc_tree() -> None:
+                    try:
+                        if os.name == "posix" and proc.pid > 0:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        else:
+                            proc.kill()
+                    except OSError:
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
 
                 def _drain_stderr() -> None:
                     if proc.stderr is not None:
@@ -372,10 +412,7 @@ def _write_video_stream_atomic(
 
                 def _watchdog_kill() -> None:
                     timed_out[0] = True
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_proc_tree()
 
                 timer = threading.Timer(timeout_s, _watchdog_kill)
                 timer.daemon = True
@@ -400,10 +437,7 @@ def _write_video_stream_atomic(
                     except OSError:
                         write_error = True
                     if timed_out[0]:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        _kill_proc_tree()
                         try:
                             proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:
@@ -416,13 +450,14 @@ def _write_video_stream_atomic(
                     err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
                     if write_error or frames_written != b:
                         return (-1, err_txt or f"incomplete write ({frames_written}/{b} frames)")
+                    if rc_wait == 0:
+                        enc_frames = _probe_encoded_video_frames(tmp_path)
+                        if enc_frames is not None and enc_frames != b:
+                            return (-1, f"encoded output frame count mismatch ({enc_frames}/{b})")
                     return (rc_wait, err_txt)
                 except subprocess.TimeoutExpired:
                     timed_out[0] = True
-                    try:
-                        proc.kill()
-                    except OSError:
-                        pass
+                    _kill_proc_tree()
                     try:
                         proc.wait(timeout=5.0)
                     except subprocess.TimeoutExpired:
@@ -432,10 +467,7 @@ def _write_video_stream_atomic(
                 finally:
                     timer.cancel()
                     if proc.poll() is None:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
+                        _kill_proc_tree()
                         try:
                             proc.wait(timeout=5.0)
                         except subprocess.TimeoutExpired:

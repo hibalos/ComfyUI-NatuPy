@@ -726,10 +726,33 @@ def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
     )
     assert res_pass.latent_mask.shape == (0, 0, 0) and res_pass.latent_mask.nbytes == 0
 
-    # 2. P1-5: normalize_external_occlusion_mask MUST scale uint8 [0..255] by 1/255.0 (NOT clip 26 -> 1.0!)
+    # 2. P1-5 & R2 P1: normalize_external_occlusion_mask MUST preserve binary {0,1} uint8 masks as 1.0
+    # while scaling [0..255] uint8 mattes (max > 1) by 1/255.0!
     m_u8 = np.full((4, 32, 32), 26, dtype=np.uint8)
     m_f32 = tracker.normalize_external_occlusion_mask(m_u8, 4, 32, 32)
     assert m_f32 is not None and abs(float(m_f32.mean()) - (26.0 / 255.0)) < 1e-4
+    m_bin = np.ones((4, 32, 32), dtype=np.uint8)
+    m_bin_f32 = tracker.normalize_external_occlusion_mask(m_bin, 4, 32, 32)
+    assert m_bin_f32 is not None and float(m_bin_f32.min()) == 1.0 and float(m_bin_f32.max()) == 1.0
+
+    # End-to-end protection check: all-ones binary uint8 mask MUST preserve 100% of pixels during warp!
+    synth_f32 = np.zeros((12, 240, 320, 3), dtype=np.float32)
+    for fi in range(12):
+        cy = int(120 + 18 * np.sin(2.0 * np.pi * fi / 6.0))
+        cv2.circle(synth_f32[fi], (160, cy), 45, (0.85, 0.55, 0.45), -1)
+    res_bin_occ = warp.warp_video_self_refine(
+        synth_f32,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        warp_mode="additive",
+        roi_mode="manual",
+        view_angle="front",
+        occlusion_mask=np.ones((240, 320), dtype=np.uint8),
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+    )
+    assert float(np.max(np.abs(res_bin_occ.images_rgb - synth_f32))) == 0.0
 
     # 3. P2-4: Still-image signed_dy_series_px MUST reflect warp_strength=0 vs 1 and keep static REF on Original!
     still_img = np.full((1, 240, 320, 3), 0.5, dtype=np.float32)
@@ -751,9 +774,9 @@ def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
     ctx_s1 = cli._prepare_guide_context(still_img, res_s1, None, volume_ml=400.0, condition="none", fps=24.0)
     assert float(np.ptp(ctx_s1["src_anchor_y"])) == 0.0  # Static Original panel REF never moves!
 
-    # 4. P1-2: Watchdog MUST interrupt a blocked proc.stdin.write() when ffmpeg stalls without reading!
+    # 4. P1-2 & Opus P3-1: Watchdog MUST kill even a non-exec shell wrapper spawning a background sleeper!
     stall_ff = tmp_path / "stall_ffmpeg.sh"
-    stall_ff.write_text("#!/bin/sh\nexec sleep 30\n", encoding="utf-8")
+    stall_ff.write_text("#!/bin/sh\nsleep 30 &\nwait\n", encoding="utf-8")
     stall_ff.chmod(stall_ff.stat().st_mode | stat.S_IXUSR)
     orig_which = cli.shutil.which
     monkeypatch.setattr(cli.shutil, "which", lambda name: str(stall_ff) if name == "ffmpeg" else orig_which(name))
@@ -770,9 +793,33 @@ def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
     assert _count_frames(out_stall) == 6
     assert not list(tmp_path.glob(".natupy_tmp_*"))
 
-    # 5. P1-3: Early exit-0 broken pipe MUST NEVER promote a truncated video!
+    # 5. P1-3 & Devin R2 P2-1: Even tiny buffered 3-frame 32x32 input where ffmpeg writes 1 frame and exits 0
+    # MUST be rejected by _probe_encoded_video_frames and fall back to OpenCV writing all 3 frames!
+    real_ff = orig_which("ffmpeg")
+    if real_ff is not None:
+        trunc1_ff = tmp_path / "trunc1_ffmpeg.sh"
+        trunc1_ff.write_text(
+            f"#!/bin/sh\n"
+            f"# Inject -frames:v 1 right before the output path (last argument) to simulate silent 1-frame truncation\n"
+            f"args=''\n"
+            f"for a in \"$@\"; do last=\"$a\"; done\n"
+            f"set --\n"
+            f"exec \"{real_ff}\" -y -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s 32x32 -r 24 -i - -frames:v 1 -c:v libx264 -pix_fmt yuv420p \"$last\"\n",
+            encoding="utf-8",
+        )
+        trunc1_ff.chmod(trunc1_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc1_ff) if name == "ffmpeg" else orig_which(name))
+        tiny3 = np.full((3, 32, 32, 3), 120, dtype=np.uint8)
+        out_tiny = tmp_path / "tiny3_fallback.mp4"
+        meta_tiny = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_tiny, fps=24.0,
+        )
+        assert meta_tiny["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_tiny) == 3
+
     trunc_ff = tmp_path / "trunc_ffmpeg.sh"
-    trunc_ff.write_text("#!/bin/sh\n# Exit 0 immediately without reading all frames, leaving empty/partial output\nexit 0\n", encoding="utf-8")
+    trunc_ff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     trunc_ff.chmod(trunc_ff.stat().st_mode | stat.S_IXUSR)
     monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc_ff) if name == "ffmpeg" else orig_which(name))
     out_trunc = tmp_path / "trunc_fallback.mp4"

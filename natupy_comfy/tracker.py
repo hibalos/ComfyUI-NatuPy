@@ -1388,7 +1388,8 @@ def normalize_external_occlusion_mask(mask: np.ndarray | None, b: int, h: int, w
     if mask is None:
         return None
     raw_m = np.asarray(mask)
-    if raw_m.dtype == np.uint8:
+    # Preserve legacy binary {0, 1} uint8 masks as [0.0, 1.0], while scaling [0..255] uint8 mattes by 1/255.0.
+    if raw_m.dtype == np.uint8 and raw_m.size > 0 and int(raw_m.max()) > 1:
         m = raw_m.astype(np.float32) * (1.0 / 255.0)
     else:
         m = np.asarray(raw_m, dtype=np.float32)

@@ -1323,12 +1323,19 @@ def warp_video_self_refine(
         assert track is not None
         needs_retrack_all = any(s.person_count > 1 and not s.sub_tracks for s in track.shots)
         if needs_retrack_all:
+            retrack_occ = occlusion_mask
+            if retrack_occ is None and track.has_external_matte:
+                # Explicitly decode compact uint8 [0..255] cached track mattes (even if max == 1!)
+                if track.occlusion_mask.dtype == np.uint8:
+                    retrack_occ = track.occlusion_mask.astype(np.float32) * (1.0 / 255.0)
+                else:
+                    retrack_occ = track.occlusion_mask
             track = analyze_video_track(
                 arr,
                 fps=fps,
                 pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
-                occlusion_mask=occlusion_mask if occlusion_mask is not None else (track.occlusion_mask if track.has_external_matte else None),
+                occlusion_mask=retrack_occ,
                 target_track=-1,
                 roi_mode=roi_mode,
                 view_angle=view_angle,
