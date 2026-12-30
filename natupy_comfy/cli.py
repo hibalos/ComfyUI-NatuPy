@@ -10,6 +10,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -17,28 +18,32 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Iterator, Sequence
 
 import cv2
 import numpy as np
 
 from . import __version__
-from .advisor import AdvisorResult, query_semantic_advisor
+from .advisor import AdvisorResult, query_semantic_advisor, select_advisor_frame_indices
 from .physics import ACTIVITIES, CONDITIONS, simulate_from_activity
 from .prompt_gate import check_minor_guard, evaluate_and_inject_prompt, evaluate_prompt_gate
 from .tracker import TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
+_VIDEO_OUT_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 _MAX_POSE_JSON_BYTES = 50 * 1024 * 1024  # 50 MiB safety cap
+_MAX_FRAME_ARG = 10_000_000
 
 
 def _is_image_path(path: Path) -> bool:
     return path.suffix.lower() in _IMAGE_EXTS
 
 
-def _load_media(
+def _load_media_u8(
     path: Path,
     *,
     start_frame: int = 0,
@@ -46,9 +51,9 @@ def _load_media(
     max_frames: int = 600,
     fps_override: float | None = None,
 ) -> tuple[np.ndarray, float, float, bool]:
-    """Load an image or video into float32 RGB [0, 1] shape (B, H, W, 3).
+    """Load an image or video directly into uint8 RGB [0, 255] shape (B, H, W, 3) with minimal peak RAM.
 
-    Returns (frames_rgb_f32, fps, src_fps, is_still_image).
+    Returns (frames_rgb_u8, fps, src_fps, is_still_image).
     """
     if not path.is_file():
         raise FileNotFoundError(f"Input file not found: {path}")
@@ -58,7 +63,7 @@ def _load_media(
         bgr = cv2.imread(path_abs, cv2.IMREAD_COLOR)
         if bgr is None:
             raise ValueError(f"Failed to decode image file: {path}")
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         fps = float(fps_override) if (fps_override is not None and fps_override > 0.0) else 24.0
         return (rgb[None, ...], fps, fps, True)
 
@@ -92,8 +97,39 @@ def _load_media(
 
     if not frames:
         raise ValueError(f"No readable video frames in {path} (start_frame={start_frame}, end_frame={end_frame}).")
-    arr = np.stack(frames, axis=0).astype(np.float32) / 255.0
-    return (arr, fps, src_fps, False)
+    b = len(frames)
+    h, w, c = frames[0].shape
+    arr_u8 = np.empty((b, h, w, c), dtype=np.uint8)
+    for idx in range(b):
+        arr_u8[idx] = frames[idx]
+        frames[idx] = None  # type: ignore[assignment]
+    frames.clear()
+    return (arr_u8, fps, src_fps, False)
+
+
+def _load_media(
+    path: Path,
+    *,
+    start_frame: int = 0,
+    end_frame: int | None = None,
+    max_frames: int = 600,
+    fps_override: float | None = None,
+) -> tuple[np.ndarray, float, float, bool]:
+    """Load an image or video into float32 RGB [0, 1] shape (B, H, W, 3) without multi-copy spikes.
+
+    Returns (frames_rgb_f32, fps, src_fps, is_still_image).
+    """
+    arr_u8, fps, src_fps, is_still = _load_media_u8(
+        path,
+        start_frame=start_frame,
+        end_frame=end_frame,
+        max_frames=max_frames,
+        fps_override=fps_override,
+    )
+    arr_f32 = np.empty(arr_u8.shape, dtype=np.float32)
+    for idx in range(arr_u8.shape[0]):
+        arr_f32[idx] = arr_u8[idx].astype(np.float32) * (1.0 / 255.0)
+    return (arr_f32, fps, src_fps, is_still)
 
 
 def _load_occlusion_mask(
@@ -143,6 +179,29 @@ def _load_occlusion_mask(
     return np.stack(frames[:num_frames], axis=0)
 
 
+def _parse_ffprobe_duration_sec(val: Any) -> float | None:
+    """Parse either float seconds or HH:MM:SS.ffffff (MKV/WebM DURATION tag) into finite seconds."""
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.upper() == "N/A":
+        return None
+    try:
+        f = float(s)
+        return f if math.isfinite(f) and f >= 0.0 else None
+    except ValueError:
+        pass
+    parts = s.split(":")
+    if len(parts) == 3:
+        try:
+            hh, mm, ss = float(parts[0]), float(parts[1]), float(parts[2])
+            tot = hh * 3600.0 + mm * 60.0 + ss
+            return tot if math.isfinite(tot) and tot >= 0.0 else None
+        except ValueError:
+            return None
+    return None
+
+
 def _probe_audio_available(audio_source: Path, start_sec: float = 0.0) -> bool | None:
     """Return True if audio_source has an audio stream extending past start_sec, False if absent/past EOF, or None if ffprobe unavailable."""
     ffprobe_bin = shutil.which("ffprobe")
@@ -157,7 +216,7 @@ def _probe_audio_available(audio_source: Path, start_sec: float = 0.0) -> bool |
                 "-select_streams",
                 "a:0",
                 "-show_entries",
-                "stream=codec_type,duration:format=duration",
+                "stream=codec_type,duration:stream_tags=DURATION,duration:format=duration",
                 "-of",
                 "json",
                 str(audio_source.resolve()),
@@ -178,14 +237,17 @@ def _probe_audio_available(audio_source: Path, start_sec: float = 0.0) -> bool |
     streams = info.get("streams") or []
     if not streams:
         return False
-    dur_raw = streams[0].get("duration") or (info.get("format") or {}).get("duration")
-    if dur_raw is not None:
-        try:
-            dur = float(dur_raw)
-            if math.isfinite(dur) and start_sec >= dur - 1e-3:
-                return False
-        except (TypeError, ValueError):
-            pass
+    st0 = streams[0]
+    tags = st0.get("tags") or {}
+    # Prefer stream duration, then MKV/WebM stream DURATION tag, then container format duration
+    dur = (
+        _parse_ffprobe_duration_sec(st0.get("duration"))
+        or _parse_ffprobe_duration_sec(tags.get("DURATION"))
+        or _parse_ffprobe_duration_sec(tags.get("duration"))
+        or _parse_ffprobe_duration_sec((info.get("format") or {}).get("duration"))
+    )
+    if dur is not None and start_sec >= dur - 1e-3:
+        return False
     return True
 
 
@@ -199,22 +261,30 @@ def _apply_umask_file_mode(path: Path) -> None:
         pass
 
 
-def _write_video_atomic(
-    frames_rgb_f32: np.ndarray,
-    out_path: Path,
+def _frame_to_rgb_u8(frame: np.ndarray) -> np.ndarray:
+    """Convert a single (H, W, 3) uint8 or float32 [0, 1] RGB frame to contiguous uint8."""
+    if frame.dtype == np.uint8:
+        return np.ascontiguousarray(frame)
+    return np.ascontiguousarray(np.clip(np.rint(np.asarray(frame, dtype=np.float32) * 255.0), 0.0, 255.0).astype(np.uint8))
+
+
+def _write_video_stream_atomic(
+    frame_iter_factory: Callable[[], Iterator[np.ndarray]],
     *,
+    num_frames: int,
+    width: int,
+    height: int,
+    out_path: Path,
     fps: float,
     audio_source: Path | None = None,
     crf: int = 18,
     start_frame: int = 0,
     audio_fps: float | None = None,
 ) -> dict[str, Any]:
-    """Encode float32 RGB [0, 1] frames (B, H, W, 3) to MP4 atomically, preserving audio via ffmpeg when available."""
-    arr_u8 = np.clip(np.rint(np.asarray(frames_rgb_f32, dtype=np.float32) * 255.0), 0, 255).astype(np.uint8)
-    arr_u8 = np.ascontiguousarray(arr_u8)
-    b, h, w, c = arr_u8.shape
-    if c != 3 or b <= 0:
-        raise ValueError(f"Expected non-empty (B, H, W, 3) frames, got {arr_u8.shape}.")
+    """Stream uint8 RGB frames one-by-one into ffmpeg (or OpenCV fallback) atomically, avoiding multi-GB copies."""
+    b, h, w = int(num_frames), int(height), int(width)
+    if b <= 0 or h <= 0 or w <= 0:
+        raise ValueError(f"Expected positive video dimensions, got ({b}, {h}, {w}).")
 
     out_abs = out_path.resolve()
     out_abs.parent.mkdir(parents=True, exist_ok=True)
@@ -236,14 +306,14 @@ def _write_video_atomic(
             want_audio = False
 
     duration_sec = b / max(float(fps), 1e-3)
+    timeout_s = max(60.0, b * 0.5)
 
     try:
         if ffmpeg_bin is not None:
-            raw_bytes = arr_u8.tobytes()
             vf_even = "pad=ceil(iw/2)*2:ceil(ih/2)*2"
             crf_clamped = max(0, min(51, int(crf)))
 
-            def _run_ffmpeg(with_audio: bool, audio_codec: str = "copy") -> tuple[int, str]:
+            def _run_ffmpeg_stream(with_audio: bool, audio_codec: str = "copy") -> tuple[int, str]:
                 cmd: list[str] = [
                     ffmpeg_bin,
                     "-y",
@@ -278,32 +348,79 @@ def _write_video_atomic(
                     else:
                         cmd.extend(["-c:a", "aac", "-b:a", "192k"])
                 cmd.extend(["-movflags", "+faststart", str(tmp_path)])
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                stderr_chunks: list[bytes] = []
+
+                def _drain_stderr() -> None:
+                    if proc.stderr is not None:
+                        try:
+                            stderr_chunks.append(proc.stderr.read())
+                        except OSError:
+                            pass
+
+                t_err = threading.Thread(target=_drain_stderr, daemon=True)
+                t_err.start()
+                deadline = time.monotonic() + timeout_s
+                timed_out = False
                 try:
-                    proc = subprocess.run(
-                        cmd,
-                        input=raw_bytes,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        timeout=max(60.0, b * 0.5),
-                        check=False,
-                    )
-                    return (proc.returncode, proc.stderr.decode("utf-8", errors="replace").strip())
+                    assert proc.stdin is not None
+                    for frm in frame_iter_factory():
+                        if time.monotonic() > deadline:
+                            timed_out = True
+                            break
+                        u8 = _frame_to_rgb_u8(frm)
+                        try:
+                            proc.stdin.write(u8.tobytes())
+                        except (BrokenPipeError, OSError):
+                            break
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                    if timed_out:
+                        proc.kill()
+                        proc.wait(timeout=5.0)
+                        t_err.join(timeout=2.0)
+                        return (-1, "ffmpeg timed out")
+                    rem = max(1.0, deadline - time.monotonic())
+                    rc_wait = proc.wait(timeout=rem)
+                    t_err.join(timeout=2.0)
+                    err_txt = b"".join(stderr_chunks).decode("utf-8", errors="replace").strip()
+                    return (rc_wait, err_txt)
                 except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+                    t_err.join(timeout=2.0)
                     return (-1, "ffmpeg timed out")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            pass
 
             rc = 1
             if want_audio and audio_source is not None:
-                rc, _ = _run_ffmpeg(with_audio=True, audio_codec="copy")
+                rc, _ = _run_ffmpeg_stream(with_audio=True, audio_codec="copy")
                 if rc == 0:
                     audio_muxed = _probe_audio_available(tmp_path) is not False
                     encoder_used = "ffmpeg_libx264_audio_copy" if audio_muxed else "ffmpeg_libx264_video_only"
                 else:
-                    rc, _ = _run_ffmpeg(with_audio=True, audio_codec="aac")
+                    rc, _ = _run_ffmpeg_stream(with_audio=True, audio_codec="aac")
                     if rc == 0:
                         audio_muxed = _probe_audio_available(tmp_path) is not False
                         encoder_used = "ffmpeg_libx264_audio_aac" if audio_muxed else "ffmpeg_libx264_video_only"
             if rc != 0:
-                rc, _ = _run_ffmpeg(with_audio=False)
+                rc, _ = _run_ffmpeg_stream(with_audio=False)
                 if rc == 0:
                     audio_muxed = False
                     encoder_used = "ffmpeg_libx264_video_only"
@@ -321,8 +438,9 @@ def _write_video_atomic(
             if not writer.isOpened():
                 raise RuntimeError(f"OpenCV VideoWriter failed to open: {tmp_path}")
             try:
-                for f in range(b):
-                    writer.write(cv2.cvtColor(arr_u8[f], cv2.COLOR_RGB2BGR))
+                for frm in frame_iter_factory():
+                    u8 = _frame_to_rgb_u8(frm)
+                    writer.write(cv2.cvtColor(u8, cv2.COLOR_RGB2BGR))
             finally:
                 writer.release()
             encoder_used = "opencv_mp4v"
@@ -345,6 +463,35 @@ def _write_video_atomic(
         "encoder": encoder_used,
         "audio_muxed": audio_muxed,
     }
+
+
+def _write_video_atomic(
+    frames_rgb: np.ndarray,
+    out_path: Path,
+    *,
+    fps: float,
+    audio_source: Path | None = None,
+    crf: int = 18,
+    start_frame: int = 0,
+    audio_fps: float | None = None,
+) -> dict[str, Any]:
+    """Encode uint8 [0, 255] or float32 [0, 1] RGB frames (B, H, W, 3) to MP4 atomically via streaming pipe."""
+    arr = np.asarray(frames_rgb)
+    if arr.ndim != 4 or arr.shape[-1] != 3 or arr.shape[0] <= 0:
+        raise ValueError(f"Expected non-empty (B, H, W, 3) frames, got {arr.shape}.")
+    b, h, w, _ = arr.shape
+    return _write_video_stream_atomic(
+        lambda: (arr[f] for f in range(b)),
+        num_frames=b,
+        width=w,
+        height=h,
+        out_path=out_path,
+        fps=fps,
+        audio_source=audio_source,
+        crf=crf,
+        start_frame=start_frame,
+        audio_fps=audio_fps,
+    )
 
 
 def _extract_signed_dy_series(
@@ -397,32 +544,65 @@ def _draw_ruler_grid(panel: np.ndarray, step_px: int = 36, y_top: int = 44) -> N
     cv2.addWeighted(ov, 0.20, panel, 0.80, 0.0, dst=panel)
 
 
-def render_guided_verification_frames(
-    orig_rgb_f32: np.ndarray,
+def _compute_outside_mask_max_diff(
+    orig_rgb: np.ndarray,
+    dst_rgb: np.ndarray,
+    bust_mask: np.ndarray,
+) -> float:
+    """Compute max absolute RGB difference [0, 1] outside bust_mask frame-by-frame with near-zero RAM."""
+    b, h, w = dst_rgb.shape[:3]
+    if orig_rgb.shape[:3] != (b, h, w) or bust_mask.shape[:3] != (b, h, w):
+        return 0.0
+    src_u8 = orig_rgb.dtype == np.uint8
+    dst_u8 = dst_rgb.dtype == np.uint8
+    mask_u8 = bust_mask.dtype == np.uint8
+    max_diff = 0.0
+    for f in range(b):
+        out_zone = (bust_mask[f] == 0) if mask_u8 else (bust_mask[f] <= 1e-6)
+        if not out_zone.any():
+            continue
+        if src_u8 and dst_u8:
+            d = np.abs(dst_rgb[f].astype(np.int16) - orig_rgb[f].astype(np.int16))
+            mv = float(np.max(d[out_zone])) / 255.0
+        else:
+            sf = (orig_rgb[f].astype(np.float32) * (1.0 / 255.0)) if src_u8 else orig_rgb[f]
+            df = (dst_rgb[f].astype(np.float32) * (1.0 / 255.0)) if dst_u8 else dst_rgb[f]
+            mv = float(np.max(np.abs(df - sf)[out_zone]))
+        if mv > max_diff:
+            max_diff = mv
+    return max_diff
+
+
+def _prepare_guide_context(
+    orig_rgb: np.ndarray,
     warp_res: WarpResult,
     track: TrackAnalysisResult | None,
     *,
     volume_ml: float,
     condition: str,
     fps: float,
-) -> np.ndarray:
-    """Render a side-by-side scientific verification video (Original vs Warped + ruler, REF/dY lines, |Diff|x6 PiP & waveform)."""
-    src = orig_rgb_f32
+) -> dict[str, Any]:
+    """Precompute lightweight 1D guide geometry (N3 apex REF line, signed dY series, panel dimensions)."""
+    src = orig_rgb
     dst = warp_res.images_rgb
     b, h, w, _ = dst.shape
-    if src.shape[0] != b:
-        src = np.repeat(src[:1], b, axis=0)
 
-    # Fit each panel to ~540 px wide (even dimensions) while keeping exact aspect ratio
     pw = min(640, max(320, int(round(w * min(1.0, 540.0 / max(w, 1)))) // 2 * 2))
     ph = max(240, int(round(h * (pw / max(w, 1)))) // 2 * 2)
     sx = pw / float(max(w, 1))
     sy = ph / float(max(h, 1))
+    wave_h = 128
 
-    # Build per-frame anchor_y reference across shots (broadcast frame 0 for still-image canvas)
+    # Prefer exact simulated N3 bust-apex coordinates recorded by warp.py so the yellow REF line
+    # sits directly on the actual bust apex rather than the lower thorax origin!
     anchor_y = np.full(b, 0.50 * h, dtype=np.float32)
     anchor_x = np.full(b, 0.50 * w, dtype=np.float32)
-    if track is not None:
+    tel_ay = warp_res.telemetry.get("apex_y_series_px")
+    tel_ax = warp_res.telemetry.get("apex_x_series_px")
+    if isinstance(tel_ay, list) and len(tel_ay) == b and isinstance(tel_ax, list) and len(tel_ax) == b:
+        anchor_y = np.asarray(tel_ay, dtype=np.float32)
+        anchor_x = np.asarray(tel_ax, dtype=np.float32)
+    elif track is not None:
         if track.frames == 1 and b > 1:
             elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1), None)
             if elig_s is not None:
@@ -437,38 +617,98 @@ def render_guided_verification_frames(
                         anchor_y[sh.start:s_end] = sh.anchor_y_px[:n_s]
                         anchor_x[sh.start:s_end] = sh.anchor_x_px[:n_s]
 
-    dy_series = _extract_signed_dy_series(warp_res.pixel_warp_fields, warp_res.bust_mask)
-    if (
-        warp_res.applied
-        and warp_res.pixel_warp_fields is None
-        and warp_res.sim is not None
-        and warp_res.sim.displacements
-    ):
-        # Still-image canvas mode does not populate pixel_warp_fields: derive signed dY (px) directly from sim N3
-        ppm = float(warp_res.telemetry.get("px_per_mm", 0.5))
-        eff_str = float(warp_res.telemetry.get("effective_strength", 1.0))
-        n_copy = min(b, len(warp_res.sim.displacements))
-        for fi in range(n_copy):
-            pt = warp_res.sim.displacements[fi].get("N3")
-            if pt is not None:
-                # NatuPy +y is upward; image +y is downward -> negate
-                dy_series[fi] = -float(pt[1]) * 1000.0 * ppm * eff_str
+    tel_dy = warp_res.telemetry.get("signed_dy_series_px")
+    if isinstance(tel_dy, list) and len(tel_dy) == b:
+        dy_series = np.asarray(tel_dy, dtype=np.float32)
+    else:
+        dy_series = _extract_signed_dy_series(warp_res.pixel_warp_fields, warp_res.bust_mask)
+        if (
+            warp_res.applied
+            and warp_res.pixel_warp_fields is None
+            and warp_res.sim is not None
+            and warp_res.sim.displacements
+        ):
+            ppm = float(warp_res.telemetry.get("px_per_mm", 0.5))
+            eff_str = float(warp_res.telemetry.get("effective_strength", 1.0))
+            n_copy = min(b, len(warp_res.sim.displacements))
+            for fi in range(n_copy):
+                pt = warp_res.sim.displacements[fi].get("N3")
+                if pt is not None:
+                    dy_series[fi] = -float(pt[1]) * 1000.0 * ppm * eff_str
+
     det_j = float(warp_res.telemetry.get("min_det_j", 1.0))
     eff_cond = str(warp_res.telemetry.get("effective_condition", condition))
     is_still_mode = str(warp_res.telemetry.get("mode", "")) == "still_image_canvas"
-    out_mask_max = 0.0
-    if warp_res.applied and not is_still_mode and warp_res.bust_mask.shape[:3] == (b, h, w):
-        out_zone = warp_res.bust_mask <= 1e-6
-        if out_zone.any():
-            out_mask_max = float(np.max(np.abs(dst - src)[out_zone]))
-
-    wave_h = 128
+    out_mask_max = (
+        _compute_outside_mask_max_diff(src, dst, warp_res.bust_mask)
+        if (warp_res.applied and not is_still_mode and src.shape[0] == b)
+        else 0.0
+    )
     max_abs = max(10.0, float(np.max(np.abs(dy_series))) * 1.2)
-    out_frames: list[np.ndarray] = []
+    return {
+        "b": b,
+        "h": h,
+        "w": w,
+        "pw": pw,
+        "ph": ph,
+        "out_w": pw * 2,
+        "out_h": ph + wave_h,
+        "sx": sx,
+        "sy": sy,
+        "wave_h": wave_h,
+        "anchor_x": anchor_x,
+        "anchor_y": anchor_y,
+        "dy_series": dy_series,
+        "det_j": det_j,
+        "eff_cond": eff_cond,
+        "out_mask_max": out_mask_max,
+        "max_abs": max_abs,
+        "volume_ml": volume_ml,
+        "fps": fps,
+    }
+
+
+def _iter_guided_verification_frames_u8(
+    orig_rgb: np.ndarray,
+    warp_res: WarpResult,
+    ctx: dict[str, Any],
+) -> Iterator[np.ndarray]:
+    """Yield one uint8 RGB scientific verification frame at a time (~15 MB peak RAM vs ~5 GB stacked float32)."""
+    src = orig_rgb
+    dst = warp_res.images_rgb
+    b = int(ctx["b"])
+    pw, ph = int(ctx["pw"]), int(ctx["ph"])
+    sx, sy = float(ctx["sx"]), float(ctx["sy"])
+    wave_h = int(ctx["wave_h"])
+    anchor_x = ctx["anchor_x"]
+    anchor_y = ctx["anchor_y"]
+    dy_series = ctx["dy_series"]
+    det_j = float(ctx["det_j"])
+    eff_cond = str(ctx["eff_cond"])
+    out_mask_max = float(ctx["out_mask_max"])
+    max_abs = float(ctx["max_abs"])
+    volume_ml = float(ctx["volume_ml"])
+    fps = float(ctx["fps"])
+    mask_is_u8 = warp_res.bust_mask.dtype == np.uint8
+
+    # Precompute waveform polyline points once
+    pl, pr, pt, pb = 68, 20, 24, 20
+    ww = (pw * 2) - pl - pr
+    wh = wave_h - pt - pb
+    yz = pt + wh // 2
+    pts = []
+    for fi in range(b):
+        px = pl + int(round((fi / max(b - 1, 1)) * ww))
+        py = int(round(yz + (float(dy_series[fi]) / max_abs) * (wh * 0.46)))
+        py = max(pt + 1, min(pt + wh - 1, py))
+        pts.append((px, py))
+    pts_arr = np.array(pts, dtype=np.int32) if len(pts) >= 2 else None
 
     for f in range(b):
-        p_src = cv2.resize(np.clip(np.rint(src[f] * 255.0), 0, 255).astype(np.uint8), (pw, ph), interpolation=cv2.INTER_AREA)
-        p_dst = cv2.resize(np.clip(np.rint(dst[f] * 255.0), 0, 255).astype(np.uint8), (pw, ph), interpolation=cv2.INTER_AREA)
+        src_f_u8 = _frame_to_rgb_u8(src[f if src.shape[0] == b else 0])
+        dst_f_u8 = _frame_to_rgb_u8(dst[f])
+        p_src = cv2.resize(src_f_u8, (pw, ph), interpolation=cv2.INTER_AREA)
+        p_dst = cv2.resize(dst_f_u8, (pw, ph), interpolation=cv2.INTER_AREA)
         _draw_ruler_grid(p_src, y_top=44)
         _draw_ruler_grid(p_dst, y_top=44)
 
@@ -479,13 +719,14 @@ def render_guided_verification_frames(
 
         # Bust ROI green contour on warped panel
         if warp_res.applied and warp_res.bust_mask.shape[0] > f:
-            mc = cv2.resize((warp_res.bust_mask[f] > 0.15).astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_NEAREST)
+            m_thr = 38 if mask_is_u8 else 0.15
+            mc = cv2.resize((warp_res.bust_mask[f] > m_thr).astype(np.uint8) * 255, (pw, ph), interpolation=cv2.INTER_NEAREST)
             cnts, _ = cv2.findContours(mc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             ov = p_dst.copy()
             cv2.drawContours(ov, cnts, -1, (100, 255, 140), 1, cv2.LINE_AA)
             cv2.addWeighted(ov, 0.45, p_dst, 0.55, 0.0, dst=p_dst)
 
-        # Yellow dashed REF line on both panels
+        # Yellow dashed REF line on both panels (locked to simulated N3 bust apex)
         _draw_dashed_hline(p_src, y_ref, 10, pw - 10, (255, 230, 80), 2)
         _draw_dashed_hline(p_dst, y_ref, 10, pw - 10, (255, 230, 80), 2)
         cv2.putText(p_src, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
@@ -499,7 +740,7 @@ def render_guided_verification_frames(
                 cv2.arrowedLine(p_dst, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
             cv2.circle(p_dst, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
 
-            diff_f = np.mean(np.abs(dst[f] - src[f]), axis=-1) * 255.0
+            diff_f = np.mean(np.abs(dst_f_u8.astype(np.int16) - src_f_u8.astype(np.int16)), axis=-1)
             heat = cv2.cvtColor(
                 cv2.applyColorMap(np.clip(diff_f * 6.0, 0, 255).astype(np.uint8), cv2.COLORMAP_INFERNO),
                 cv2.COLOR_BGR2RGB,
@@ -535,10 +776,6 @@ def render_guided_verification_frames(
 
         # Synchronized bottom waveform strip
         strip = np.full((wave_h, top.shape[1], 3), (18, 22, 28), dtype=np.uint8)
-        pl, pr, pt, pb = 68, 20, 24, 20
-        ww = top.shape[1] - pl - pr
-        wh = wave_h - pt - pb
-        yz = pt + wh // 2
         cv2.rectangle(strip, (pl, pt), (pl + ww, pt + wh), (45, 52, 62), 1)
         cv2.line(strip, (pl, yz), (pl + ww, yz), (90, 100, 115), 1)
         cv2.putText(strip, f"+{max_abs:.0f}px", (6, pt + 10), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
@@ -554,22 +791,32 @@ def render_guided_verification_frames(
             1,
             cv2.LINE_AA,
         )
-
-        pts = []
-        for fi in range(b):
-            px = pl + int(round((fi / max(b - 1, 1)) * ww))
-            py = int(round(yz + (float(dy_series[fi]) / max_abs) * (wh * 0.46)))
-            py = max(pt + 1, min(pt + wh - 1, py))
-            pts.append((px, py))
-        if len(pts) >= 2:
-            cv2.polylines(strip, [np.array(pts, dtype=np.int32)], False, (255, 90, 210), 2, cv2.LINE_AA)
+        if pts_arr is not None:
+            cv2.polylines(strip, [pts_arr], False, (255, 90, 210), 2, cv2.LINE_AA)
         px_cur, py_cur = pts[f]
         cv2.line(strip, (px_cur, pt), (px_cur, pt + wh), (255, 255, 255), 1, cv2.LINE_AA)
         cv2.circle(strip, (px_cur, py_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
 
-        out_frames.append(np.vstack([top, strip]))
+        yield np.vstack([top, strip])
 
-    return np.stack(out_frames, axis=0).astype(np.float32) / 255.0
+
+def render_guided_verification_frames(
+    orig_rgb_f32: np.ndarray,
+    warp_res: WarpResult,
+    track: TrackAnalysisResult | None,
+    *,
+    volume_ml: float,
+    condition: str,
+    fps: float,
+) -> np.ndarray:
+    """Render a side-by-side scientific verification video array (float32 [0, 1]) for programmatic callers/tests."""
+    ctx = _prepare_guide_context(
+        orig_rgb_f32, warp_res, track, volume_ml=volume_ml, condition=condition, fps=fps
+    )
+    out = np.empty((int(ctx["b"]), int(ctx["out_h"]), int(ctx["out_w"]), 3), dtype=np.float32)
+    for fi, frm_u8 in enumerate(_iter_guided_verification_frames_u8(orig_rgb_f32, warp_res, ctx)):
+        out[fi] = frm_u8.astype(np.float32) * (1.0 / 255.0)
+    return out
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -661,7 +908,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def _validate_non_colliding_paths(
     protected_inputs: dict[str, Path | None],
     output_paths: dict[str, str],
+    video_output_labels: set[str] | None = None,
 ) -> None:
+    vid_labels = video_output_labels or set()
     seen: dict[Path, str] = {}
     for label, inp in protected_inputs.items():
         if inp is not None:
@@ -674,6 +923,12 @@ def _validate_non_colliding_paths(
             raise ValueError(f"Output path --{label} ({rp}) is an existing directory.")
         if rp.parent.exists() and not rp.parent.is_dir():
             raise ValueError(f"Output parent for --{label} ({rp.parent}) is not a directory.")
+        if label in vid_labels:
+            ext = rp.suffix.lower()
+            if ext and ext not in _VIDEO_OUT_EXTS:
+                raise ValueError(
+                    f"Unsupported video output extension '{ext}' for --{label}; expected one of {sorted(_VIDEO_OUT_EXTS)}."
+                )
         if rp in seen:
             raise ValueError(f"Output path --{label} ({rp}) collides with {seen[rp]}; refusing in-place overwrite.")
         seen[rp] = f"--{label}"
@@ -699,10 +954,15 @@ def _validate_numeric_args(args: argparse.Namespace) -> None:
     fps_val = float(args.fps)
     if not math.isfinite(fps_val) or not (fps_val == 0.0 or (1.0 <= fps_val <= 240.0)):
         raise ValueError(f"--fps must be 0 (auto) or a finite number in [1.0, 240.0], got {fps_val}.")
-    if int(args.start_frame) < 0 or int(args.max_frames) < 0 or int(args.frames) < 3:
-        raise ValueError("--start-frame >= 0, --max-frames >= 0, and --frames >= 3 are required.")
-    if args.end_frame is not None and int(args.end_frame) <= int(args.start_frame):
-        raise ValueError("--end-frame must be greater than --start-frame.")
+    sf, mf, fr = int(args.start_frame), int(args.max_frames), int(args.frames)
+    if not (0 <= sf <= _MAX_FRAME_ARG) or not (0 <= mf <= _MAX_FRAME_ARG) or not (3 <= fr <= _MAX_FRAME_ARG):
+        raise ValueError(
+            f"--start-frame (0..{_MAX_FRAME_ARG}), --max-frames (0..{_MAX_FRAME_ARG}), and --frames (3..{_MAX_FRAME_ARG}) out of range."
+        )
+    if args.end_frame is not None:
+        ef = int(args.end_frame)
+        if not (sf < ef <= _MAX_FRAME_ARG):
+            raise ValueError(f"--end-frame must be in ({sf}, {_MAX_FRAME_ARG}], got {ef}.")
     if not (0 <= int(args.crf) <= 51):
         raise ValueError(f"--crf must be in [0, 51], got {args.crf}.")
 
@@ -799,6 +1059,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "mask-out": args.mask_out,
                 "json-out": args.json_out,
             },
+            video_output_labels={"output", "debug-out", "guide-out", "mask-out"},
         )
     except ValueError as exc:
         print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
@@ -837,9 +1098,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[natupy-warp] ERROR: Failed to read UTF-8 pose JSON ({pj_path}): {exc}", file=sys.stderr)
             return 2
 
-    # Load input media
+    # Load input media directly as uint8 to keep RAM ~4-8x lower on long / high-res clips
     try:
-        frames_f32, fps, src_fps, is_still = _load_media(
+        frames_u8, fps, src_fps, is_still = _load_media_u8(
             in_path,
             start_frame=int(args.start_frame),
             end_frame=args.end_frame,
@@ -861,7 +1122,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     fps_changed = (not is_still) and (float(args.fps) > 0.0) and (abs(fps - src_fps) > 0.05)
 
-    b, h, w, _ = frames_f32.shape
+    b, h, w, _ = frames_u8.shape
     occ_mask: np.ndarray | None = None
     if args.occlusion_mask:
         try:
@@ -880,7 +1141,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.inspect:
         try:
             track = analyze_video_track(
-                frames_f32,
+                frames_u8,
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
@@ -894,6 +1155,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chest_tilt_deg=float(args.chest_tilt_deg),
                 render_debug=bool(args.debug_out),
                 analyze_all_people=(not is_still and args.multi_person == "all_confirmed_adults"),
+                compact_output=True,
             )
             outputs_written: dict[str, Any] = {}
             if args.debug_out and track.debug_rgb is not None:
@@ -973,7 +1235,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if enable_gate and args.confirm_adult and args.confirm_cg:
             track = analyze_video_track(
-                frames_f32,
+                frames_u8,
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
@@ -987,10 +1249,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 chest_tilt_deg=float(args.chest_tilt_deg),
                 render_debug=False,
                 analyze_all_people=(not is_still and args.multi_person == "all_confirmed_adults"),
+                compact_output=True,
             )
             if (args.advisor_url or "").strip():
+                crop_ids, mid_id = select_advisor_frame_indices(b, track)
+                needed_ids = set(crop_ids) | {mid_id}
+                sampled_f32 = {
+                    fi: frames_u8[fi].astype(np.float32) * (1.0 / 255.0)
+                    for fi in needed_ids
+                    if 0 <= fi < b
+                }
                 advice = query_semantic_advisor(
-                    frames_f32,
+                    sampled_f32,
                     base_url=str(args.advisor_url),
                     model=str(args.advisor_model),
                     backend=str(args.advisor_backend),
@@ -999,6 +1269,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     enabled=True,
                     timeout_s=float(args.advisor_timeout),
                     on_unavailable=str(args.advisor_on_unavailable),
+                    sampled_frame_spec=(crop_ids, mid_id),
                 )
 
         if is_still:
@@ -1025,8 +1296,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     fps=fps,
                     confirm_adult_character=True,
                 )
+            ref_f32 = frames_u8.astype(np.float32) * (1.0 / 255.0)
             warp_res = warp_still_image_canvas(
-                frames_f32,
+                ref_f32,
                 sim,
                 confirm_adult_character=bool(args.confirm_adult),
                 confirm_generated_or_cg=bool(args.confirm_cg),
@@ -1048,7 +1320,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         else:
             warp_res = warp_video_self_refine(
-                frames_f32,
+                frames_u8,
                 fps=fps,
                 volume_ml=float(args.volume_ml),
                 condition=eff_condition,
@@ -1074,10 +1346,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 manual_px_per_mm=float(args.manual_px_per_mm),
                 chest_tilt_deg=float(args.chest_tilt_deg),
                 render_debug=bool(args.debug_out),
-                capture_pixel_fields=bool(args.guide_out),
+                capture_pixel_fields=False,
                 multi_person_mode=str(args.multi_person),
                 per_track_volumes_json=str(args.per_track_volumes or ""),
+                compact_output=True,
+                compute_latent_mask=False,
             )
+
+        # Free occlusion buffers immediately before streaming video outputs
+        if track is not None:
+            track.occlusion_mask = np.zeros((0, 0, 0), dtype=np.uint8)
+        occ_mask = None
+        gc.collect()
 
         reason_str = gate_block_reason if (not enable_gate and gate_block_reason) else warp_res.reason
         audio_src = None if (is_still or args.no_audio or fps_changed) else in_path
@@ -1095,38 +1375,66 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         if args.debug_out:
             dbg_frames = warp_res.debug_rgb
-            if dbg_frames.shape[0] == 1 and warp_res.images_rgb.shape[0] > 1:
-                dbg_frames = np.repeat(dbg_frames, warp_res.images_rgb.shape[0], axis=0)
-            outputs_written["debug"] = _write_video_atomic(
-                dbg_frames,
-                Path(args.debug_out),
-                fps=fps,
-                audio_source=audio_src,
-                crf=int(args.crf),
-                start_frame=int(args.start_frame),
-                audio_fps=src_fps,
-            )
+            n_out = int(warp_res.images_rgb.shape[0])
+            dh, dw = int(dbg_frames.shape[1]), int(dbg_frames.shape[2])
+            if dbg_frames.shape[0] == 1 and n_out > 1:
+                outputs_written["debug"] = _write_video_stream_atomic(
+                    lambda: (dbg_frames[0] for _ in range(n_out)),
+                    num_frames=n_out,
+                    width=dw,
+                    height=dh,
+                    out_path=Path(args.debug_out),
+                    fps=fps,
+                    audio_source=audio_src,
+                    crf=int(args.crf),
+                    start_frame=int(args.start_frame),
+                    audio_fps=src_fps,
+                )
+            else:
+                outputs_written["debug"] = _write_video_atomic(
+                    dbg_frames,
+                    Path(args.debug_out),
+                    fps=fps,
+                    audio_source=audio_src,
+                    crf=int(args.crf),
+                    start_frame=int(args.start_frame),
+                    audio_fps=src_fps,
+                )
         if args.mask_out:
-            m_rgb = np.repeat(np.clip(warp_res.bust_mask, 0.0, 1.0)[..., None], 3, axis=-1)
-            outputs_written["mask"] = _write_video_atomic(
-                m_rgb,
-                Path(args.mask_out),
+            bm = warp_res.bust_mask
+            mb, mh, mw = int(bm.shape[0]), int(bm.shape[1]), int(bm.shape[2])
+            bm_is_u8 = bm.dtype == np.uint8
+
+            def _mask_frames() -> Iterator[np.ndarray]:
+                for fi in range(mb):
+                    g = bm[fi] if bm_is_u8 else np.clip(np.rint(np.clip(bm[fi], 0.0, 1.0) * 255.0), 0.0, 255.0).astype(np.uint8)
+                    yield np.repeat(g[..., None], 3, axis=-1)
+
+            outputs_written["mask"] = _write_video_stream_atomic(
+                _mask_frames,
+                num_frames=mb,
+                width=mw,
+                height=mh,
+                out_path=Path(args.mask_out),
                 fps=fps,
                 audio_source=None,
                 crf=int(args.crf),
             )
         if args.guide_out:
-            guide_f32 = render_guided_verification_frames(
-                frames_f32,
+            g_ctx = _prepare_guide_context(
+                frames_u8,
                 warp_res,
                 track,
                 volume_ml=float(args.volume_ml),
                 condition=eff_condition,
                 fps=fps,
             )
-            outputs_written["guide"] = _write_video_atomic(
-                guide_f32,
-                Path(args.guide_out),
+            outputs_written["guide"] = _write_video_stream_atomic(
+                lambda: _iter_guided_verification_frames_u8(frames_u8, warp_res, g_ctx),
+                num_frames=int(g_ctx["b"]),
+                width=int(g_ctx["out_w"]),
+                height=int(g_ctx["out_h"]),
+                out_path=Path(args.guide_out),
                 fps=fps,
                 audio_source=audio_src,
                 crf=int(args.crf),
@@ -1134,11 +1442,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 audio_fps=src_fps,
             )
 
-        out_mask_max = 0.0
-        if warp_res.applied and not is_still and warp_res.bust_mask.shape[:3] == frames_f32.shape[:3]:
-            out_zone = warp_res.bust_mask <= 1e-6
-            if out_zone.any():
-                out_mask_max = float(np.max(np.abs(warp_res.images_rgb - frames_f32)[out_zone]))
+        out_mask_max = (
+            _compute_outside_mask_max_diff(frames_u8, warp_res.images_rgb, warp_res.bust_mask)
+            if (warp_res.applied and not is_still)
+            else 0.0
+        )
 
         summary = {
             "mode": "still_image_canvas" if is_still else "video_self_refine",

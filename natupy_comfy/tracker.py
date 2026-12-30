@@ -557,20 +557,35 @@ def _detect_haar_shot(
                         continue
             filtered_boxes.append(cand)
 
-        # Deduplicate overlapping frontal/profile boxes on the SAME head (prefer frontal, then larger area)
+        # Deduplicate overlapping frontal/profile boxes on the SAME head (prefer frontal, then larger area).
+        # Also suppress small contained boxes (IoMin >= 0.50) and tiny ear/hair/ponytail false positives
+        # sitting directly beside a much larger primary face (never merges side-by-side adults of similar scale).
         kept: list[tuple[str, float, float, float, float]] = []
         filtered_boxes.sort(key=lambda r: (1 if r[0] == "front" else 0, r[3] * r[4]), reverse=True)
         for cand in filtered_boxes:
             _, cx0, cy0, cw0, ch0 = cand
             cb = (cx0, cy0, cx0 + cw0, cy0 + ch0)
             ccx, ccy = cx0 + 0.5 * cw0, cy0 + 0.5 * ch0
+            c_area = max(cw0 * ch0, 1e-6)
             is_dup = False
             for k in kept:
                 _, kx0, ky0, kw0, kh0 = k
                 kb = (kx0, ky0, kx0 + kw0, ky0 + kh0)
                 kcx, kcy = kx0 + 0.5 * kw0, ky0 + 0.5 * kh0
+                ix0, iy0 = max(cx0, kx0), max(cy0, ky0)
+                ix1, iy1 = min(cx0 + cw0, kx0 + kw0), min(cy0 + ch0, ky0 + kh0)
+                inter_a = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+                io_min = inter_a / max(min(c_area, max(kw0 * kh0, 1e-6)), 1e-6)
+                is_ear_hair_ghost = (
+                    cw0 <= 0.45 * kw0
+                    and ch0 <= 0.45 * kh0
+                    and abs(ccx - kcx) <= 0.95 * kw0
+                    and abs(ccy - kcy) <= 0.65 * kh0
+                )
                 if (
                     _box_iou(cb, kb) >= 0.20
+                    or io_min >= 0.50
+                    or is_ear_hair_ghost
                     or (abs(ccx - kcx) <= 0.65 * max(cw0, kw0) and abs(ccy - kcy) <= 0.75 * max(ch0, kh0))
                 ):
                     is_dup = True
@@ -585,22 +600,23 @@ def _detect_haar_shot(
             eff_v = v_lbl if view_hint == "auto" else view_hint
             if eff_v == "side_right":
                 yaw = math.pi * 0.5
-                # Profile Haar box covers eyebrow-to-mouth/jaw (~138 mm) on the front half of the head;
-                # offset back toward the ear/ribcage midline (z=0) and down to the bust apex line (y=0).
-                ppm = float(np.clip(fh / 138.0, 0.25, 3.0))
+                # Profile Haar box spans forehead-to-chin/jaw (~155 mm) on the front half of the head;
+                # offset back toward the ear/ribcage midline (z=0) and down so N3 (v ~= -25mm) lands at ~+1.69*fh.
+                ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx - 0.65 * fw
-                thorax_y = face_bot + 2.04 * fh
+                thorax_y = face_bot + 1.85 * fh
             elif eff_v == "side_left":
                 yaw = -math.pi * 0.5
-                ppm = float(np.clip(fh / 138.0, 0.25, 3.0))
+                ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx + 0.65 * fw
-                thorax_y = face_bot + 2.04 * fh
+                thorax_y = face_bot + 1.85 * fh
             else:
                 yaw = 0.0
-                # Frontal Haar box covers eyebrows-to-chin (~155 mm); chin-to-bust-apex (N3 y=0) is ~260 mm.
-                ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
+                # Frontal Haar box spans mid-forehead-to-chin (~185 mm); setting thorax_y = face_bot + 1.42*fh
+                # places N3 bust apex (v ~= -25mm above origin_y) squarely at face_bot + 1.29*fh.
+                ppm = float(np.clip(fh / 185.0, 0.25, 3.0))
                 thorax_x = face_cx
-                thorax_y = face_bot + 1.68 * fh
+                thorax_y = face_bot + 1.42 * fh
             bbox = (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, face_bot + 2.2 * fh)
             obs_by_frame[int(idx)].append(
                 _PersonObs(
@@ -2276,20 +2292,36 @@ def _analyze_single_shot(
                                 )
                     anchor_obs.sort(key=lambda o: o.frame_idx)
 
-        # Reject single-frame head-cropped/outlier detector boxes (using both px_per_mm AND raw bbox height
-        # so scale jumps are still caught even when px_per_mm hits its 0.16 floor on low-res clips!)
+        # Reject single-frame head-cropped/outlier detector boxes while preserving smooth camera zooms
+        # (e.g. subject walking closer or gentle 1.3-1.5x zoom over an 8-second shot).
         med_bh_anc = float(
             np.median([max(1.0, o.bbox[3] - o.bbox[1]) for o in anchor_obs if o.method == det_method] or [1.0])
         )
-        clean_obs = [
-            o
-            for o in anchor_obs
-            if (0.85 * px_per_mm <= o.px_per_mm <= 1.18 * px_per_mm)
-            and (
-                o.method != det_method
-                or (0.82 * med_bh_anc <= max(1.0, o.bbox[3] - o.bbox[1]) <= 1.22 * med_bh_anc)
+        clean_obs: list[_PersonObs] = []
+        for idx_a, o in enumerate(anchor_obs):
+            bh_o = max(1.0, o.bbox[3] - o.bbox[1])
+            in_tight_med = (0.85 * px_per_mm <= o.px_per_mm <= 1.18 * px_per_mm) and (
+                o.method != det_method or (0.82 * med_bh_anc <= bh_o <= 1.22 * med_bh_anc)
             )
-        ]
+            if in_tight_med:
+                clean_obs.append(o)
+                continue
+            # Allow smooth zoom progression when consistent with an adjacent same-method anchor
+            in_zoom_med = (0.62 * px_per_mm <= o.px_per_mm <= 1.55 * px_per_mm) and (
+                o.method != det_method or (0.60 * med_bh_anc <= bh_o <= 1.60 * med_bh_anc)
+            )
+            if in_zoom_med and len(anchor_obs) >= 3:
+                neighs = [
+                    anchor_obs[j]
+                    for j in (idx_a - 1, idx_a + 1)
+                    if 0 <= j < len(anchor_obs) and anchor_obs[j].method == o.method
+                ]
+                if neighs and any(
+                    (0.78 <= (o.px_per_mm / max(nb.px_per_mm, 1e-4)) <= 1.28)
+                    and (0.76 <= (bh_o / max(1.0, nb.bbox[3] - nb.bbox[1])) <= 1.32)
+                    for nb in neighs
+                ):
+                    clean_obs.append(o)
         if len(clean_obs) < 2:
             clean_obs = anchor_obs
         k_idx = np.array([o.frame_idx for o in clean_obs], dtype=np.float64)
@@ -2506,15 +2538,33 @@ def analyze_video_track(
     chest_tilt_deg: float = -12.0,
     render_debug: bool = False,
     analyze_all_people: bool = False,
+    compact_output: bool = False,
 ) -> TrackAnalysisResult:
-    """Analyze a video batch into shot-segmented tracks, yaw/pose weights, camera-compensated drives, and occlusion masks."""
-    arr = np.asarray(images_rgb_f32, dtype=np.float32)
-    if arr.ndim == 3:
-        arr = arr[None, ...]
-    if arr.ndim != 4 or arr.shape[-1] < 3:
-        raise ValueError(f"Expected images shape (B, H, W, 3), got {arr.shape}.")
-    arr = np.clip(arr[..., :3], 0.0, 1.0)
-    b, h, w, _ = arr.shape
+    """Analyze a video batch into shot-segmented tracks, yaw/pose weights, camera-compensated drives, and occlusion masks.
+
+    Accepts either float32 [0, 1] RGB (ComfyUI default) or uint8 [0, 255] RGB (low-memory CLI path).
+    When `compact_output=True`, `occlusion_mask` and `debug_rgb` are stored as uint8 [0, 255] to reduce RAM ~4x.
+    """
+    raw = np.asarray(images_rgb_f32)
+    if raw.ndim == 3:
+        raw = raw[None, ...]
+    if raw.ndim != 4 or raw.shape[-1] < 3:
+        raise ValueError(f"Expected images shape (B, H, W, 3), got {raw.shape}.")
+    b, h, w = int(raw.shape[0]), int(raw.shape[1]), int(raw.shape[2])
+    is_u8_in = raw.dtype == np.uint8
+
+    def _first_frame_dbg() -> np.ndarray:
+        if b == 0:
+            return np.zeros((0, h, w, 3), dtype=np.uint8 if compact_output else np.float32)
+        f0 = raw[:1, ..., :3]
+        if compact_output:
+            if is_u8_in:
+                return np.ascontiguousarray(f0)
+            return np.clip(np.rint(f0.astype(np.float32) * 255.0), 0, 255).astype(np.uint8)
+        if is_u8_in:
+            return f0.astype(np.float32) * (1.0 / 255.0)
+        return np.clip(f0.astype(np.float32, copy=False), 0.0, 1.0)
+
     if b == 0 or h < 32 or w < 32:
         reason = "SKIPPED_EMPTY_VIDEO" if b == 0 else f"SKIPPED_FRAME_TOO_SMALL: minimum supported resolution is 32x32 (got {w}x{h})."
         return TrackAnalysisResult(
@@ -2523,11 +2573,11 @@ def analyze_video_track(
             width=w,
             fps=float(fps),
             shots=[],
-            occlusion_mask=np.zeros((b, h, w), dtype=np.float32),
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
             has_external_matte=False,
             has_eligible_subject=False,
             reason=reason,
-            debug_rgb=arr[:1] if b > 0 else np.zeros((0, h, w, 3), dtype=np.float32),
+            debug_rgb=_first_frame_dbg(),
         )
     if occlusion_mask is not None and np.asarray(occlusion_mask).size == 0:
         return TrackAnalysisResult(
@@ -2536,16 +2586,15 @@ def analyze_video_track(
             width=w,
             fps=float(fps),
             shots=[_make_ineligible_shot(0, b, "SKIPPED_EMPTY_OCCLUSION_MASK", "none", 0, target_track, False)],
-            occlusion_mask=np.zeros((b, h, w), dtype=np.float32),
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
             has_external_matte=False,
             has_eligible_subject=False,
             reason="SKIPPED_EMPTY_OCCLUSION_MASK",
-            debug_rgb=arr[:1],
+            debug_rgb=_first_frame_dbg(),
         )
 
     ext_occ = normalize_external_occlusion_mask(occlusion_mask, b, h, w)
     has_ext_matte = ext_occ is not None
-    full_occ = np.zeros((b, h, w), dtype=np.float32)
 
     pose_provided, pose_per_frame_flag, all_pose_obs, pose_err = _extract_pose_per_frame(
         pose_keypoints, pose_keypoints_json, b, w, h
@@ -2553,22 +2602,38 @@ def analyze_video_track(
     if pose_err is not None:
         # Fail closed explicitly on malformed pose_keypoints_json (do NOT silently fall back!)
         inel_shot = _make_ineligible_shot(0, b, pose_err, "openpose_keypoints", 0, target_track, has_ext_matte)
+        occ_fail = (
+            ext_occ
+            if ext_occ is not None
+            else np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+        )
         return TrackAnalysisResult(
             frames=b,
             height=h,
             width=w,
             fps=float(fps),
             shots=[inel_shot],
-            occlusion_mask=ext_occ if ext_occ is not None else full_occ,
+            occlusion_mask=occ_fail,
             has_external_matte=has_ext_matte,
             has_eligible_subject=False,
             reason=pose_err,
-            debug_rgb=arr[:1],
+            debug_rgb=_first_frame_dbg(),
         )
 
-    frames_u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+    # Convert float32 -> uint8 frame-by-frame to avoid multi-GB intermediate float32 copies!
+    if is_u8_in:
+        frames_u8 = np.ascontiguousarray(raw[..., :3]) if raw.shape[-1] > 3 else raw
+    else:
+        frames_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
+        for fi in range(b):
+            f_rgb = raw[fi, ..., :3]
+            frames_u8[fi] = np.clip(np.rint(np.clip(f_rgb, 0.0, 1.0) * 255.0), 0.0, 255.0).astype(np.uint8)
+
     shot_bounds = detect_shot_cuts(frames_u8)
     shots: list[ShotTrack] = []
+    full_occ: np.ndarray | None = None
+    if len(shot_bounds) > 1 or compact_output:
+        full_occ = np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
 
     for s_idx, (st, en) in enumerate(shot_bounds):
         if pose_provided:
@@ -2619,7 +2684,19 @@ def analyze_video_track(
             analyze_all_people=analyze_all_people,
         )
         shots.append(shot)
-        full_occ[st:en] = shot_occ
+        if full_occ is None:
+            # Single-shot float32 path: reuse shot_occ directly with zero 700MB duplicate copy!
+            full_occ = shot_occ
+        elif compact_output:
+            for lt in range(en - st):
+                full_occ[st + lt] = np.clip(np.rint(shot_occ[lt] * 255.0), 0.0, 255.0).astype(np.uint8)
+            del shot_occ
+        else:
+            full_occ[st:en] = shot_occ
+            del shot_occ
+
+    if full_occ is None:
+        full_occ = np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
 
     eligible_shots = [s for s in shots if s.eligible]
     has_eligible = len(eligible_shots) > 0
@@ -2631,13 +2708,16 @@ def analyze_video_track(
     debug_rgb: np.ndarray | None = None
     if render_debug:
         dbg_u8 = frames_u8.copy()
+        occ_is_u8 = full_occ.dtype == np.uint8
         for s_idx, shot in enumerate(shots):
             active_subs = shot.sub_tracks if shot.sub_tracks else ([shot] if shot.eligible else [])
             for local_t in range(shot.length):
                 f = shot.start + local_t
                 vis = dbg_u8[f]
-                if shot.eligible and float(full_occ[f].max()) > 0.1:
-                    occ_tint = (full_occ[f] > 0.35)[..., None]
+                occ_thr = 25 if occ_is_u8 else 0.1
+                occ_hi = 90 if occ_is_u8 else 0.35
+                if shot.eligible and float(full_occ[f].max()) > occ_thr:
+                    occ_tint = (full_occ[f] > occ_hi)[..., None]
                     vis[:] = np.where(
                         occ_tint,
                         np.clip(vis.astype(np.int32) * 0.65 + np.array([90, 25, 25]), 0, 255).astype(np.uint8),
@@ -2693,9 +2773,15 @@ def analyze_video_track(
                         2,
                         cv2.LINE_AA,
                     )
-        debug_rgb = dbg_u8.astype(np.float32) / 255.0
+        if compact_output:
+            debug_rgb = dbg_u8
+        else:
+            debug_rgb = np.empty((b, h, w, 3), dtype=np.float32)
+            for fi in range(b):
+                debug_rgb[fi] = dbg_u8[fi].astype(np.float32) * (1.0 / 255.0)
+            del dbg_u8
     else:
-        debug_rgb = arr[:1]
+        debug_rgb = _first_frame_dbg()
 
     return TrackAnalysisResult(
         frames=b,

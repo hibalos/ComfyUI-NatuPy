@@ -347,6 +347,15 @@ def test_cli_real_video_audio_passthrough_and_guide(tmp_path: Path, capsys: pyte
         assert "audio" in probe.stdout
 
 
+def _count_frames(p: Path) -> int:
+    cap = cv2.VideoCapture(str(p))
+    n = 0
+    while cap.read()[0]:
+        n += 1
+    cap.release()
+    return n
+
+
 def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ):
@@ -437,14 +446,6 @@ def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
         )
         assert mk.returncode == 0, mk.stderr.decode("utf-8", errors="replace")
 
-        def _count_frames(p: Path) -> int:
-            cap = cv2.VideoCapture(str(p))
-            n = 0
-            while cap.read()[0]:
-                n += 1
-            cap.release()
-            return n
-
         # Full 48-frame clip with 0.5 s audio -> MUST keep all 48 video frames!
         out_48 = tmp_path / "out_short_aud_48.mp4"
         rc_48 = cli.main(
@@ -531,3 +532,142 @@ def test_cli_r1_short_audio_no_truncation_aux_overwrite_and_nan_validation(
         dsil = json.loads(capsys.readouterr().out)
         assert _count_frames(out_silent) == 16
         assert dsil["outputs"]["video"]["audio_muxed"] is False
+
+
+def test_v023_n3_apex_telemetry_lowmem_compact_and_cli_hardening(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    """Verify v0.2.3 N3 apex REF telemetry, compact uint8 CLI path, MKV duration parsing, frame bounds, and extension checks."""
+    src = tmp_path / "src24.mp4"
+    _make_synthetic_video(src, frames=24)
+
+    # 1. Huge frame args and unsupported video output extension must exit 2 cleanly (never OverflowError or writing video to .txt!)
+    assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "9" * 400]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "out.mp4"), "--start-frame", "100000000"]) == 2
+    assert cli.main([str(src), "-o", str(tmp_path / "bad.txt"), "--confirm-adult", "--confirm-cg"]) == 2
+    assert cli.main([str(src), "--guide-out", str(tmp_path / "bad.log"), "--confirm-adult", "--confirm-cg"]) == 2
+
+    # 2. MKV HH:MM:SS.ffffff DURATION tag parser
+    assert abs((cli._parse_ffprobe_duration_sec("00:00:01.500000000") or 0.0) - 1.5) < 1e-6
+    assert abs((cli._parse_ffprobe_duration_sec("01:02:03.25") or 0.0) - 3723.25) < 1e-6
+    assert cli._parse_ffprobe_duration_sec("N/A") is None
+
+    # 3. End-to-end compact uint8 CLI warp + streaming guide must emit N3 apex & signed dY series with zero outside-mask diff
+    out_mp4 = tmp_path / "v023_out.mp4"
+    out_gde = tmp_path / "v023_guide.mp4"
+    rc = cli.main(
+        [
+            str(src),
+            "-o",
+            str(out_mp4),
+            "--guide-out",
+            str(out_gde),
+            "--roi-mode",
+            "manual",
+            "--view-angle",
+            "front",
+            "--volume",
+            "743.54",
+            "--condition",
+            "none",
+            "--warp-mode",
+            "additive",
+            "--confirm-adult",
+            "--confirm-cg",
+            "--print-json",
+        ]
+    )
+    assert rc == 0
+    d = json.loads(capsys.readouterr().out)
+    assert d["applied"] is True
+    assert d["outside_mask_max_diff"] == 0.0
+    assert len(d["telemetry"]["signed_dy_series_px"]) == 24
+    assert len(d["telemetry"]["apex_y_series_px"]) == 24
+    assert len(d["telemetry"]["apex_x_series_px"]) == 24
+    assert _count_frames(out_mp4) == 24
+    assert _count_frames(out_gde) == 24
+
+    # 4. Real MKV with 0.5 s audio + --start-frame 20 (past audio EOF) -> MUST report audio_muxed == False and keep all 28 frames!
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if ffmpeg_bin is not None:
+        raw_48 = tmp_path / "raw_48_mkv.mp4"
+        _make_synthetic_video(raw_48, frames=48, h=240, w=320, fps=24.0)
+        short_mkv = tmp_path / "short_audio_48f.mkv"
+        mk = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(raw_48),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=0.5",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                str(short_mkv),
+            ],
+            capture_output=True,
+            check=False,
+        )
+        assert mk.returncode == 0, mk.stderr.decode("utf-8", errors="replace")
+        out_mkv_28 = tmp_path / "out_mkv_28.mp4"
+        rc_mkv = cli.main(
+            [
+                str(short_mkv),
+                "-o",
+                str(out_mkv_28),
+                "--start-frame",
+                "20",
+                "--roi-mode",
+                "manual",
+                "--view-angle",
+                "side_right",
+                "--volume",
+                "400",
+                "--condition",
+                "none",
+                "--warp-mode",
+                "additive",
+                "--confirm-adult",
+                "--confirm-cg",
+                "--print-json",
+            ]
+        )
+        assert rc_mkv == 0
+        dmkv = json.loads(capsys.readouterr().out)
+        assert _count_frames(out_mkv_28) == 28
+        assert dmkv["outputs"]["video"]["audio_muxed"] is False
+
+
+def test_v023_haar_ear_ponytail_dedup_preserves_two_adults(monkeypatch: pytest.MonkeyPatch):
+    """Tiny ear/hair ghost beside a large primary face is suppressed while two similar-scale adults remain distinct."""
+    from natupy_comfy import tracker
+
+    # Synthetic grayscale clip (skips skin check) 720x1280 with 6 frames
+    frames_u8 = np.full((6, 1280, 720, 3), 120, dtype=np.uint8)
+
+    class _FakeCascade:
+        def __init__(self, xml_path: str):
+            self.is_frontal = "frontal" in xml_path
+
+        def detectMultiScale(self, gray, *args, **kwargs):
+            if not self.is_frontal:
+                return np.zeros((0, 4), dtype=np.int32)
+            return np.asarray(self._boxes, dtype=np.int32)
+
+    monkeypatch.setattr(tracker, "_find_haarcascade_dir", lambda: Path("/fake_haar"))
+    monkeypatch.setattr(tracker.cv2, "CascadeClassifier", _FakeCascade)
+
+    # Case A: Primary face (211x211) + ear/ponytail ghost (56x56) directly to the right -> MUST collapse to 1!
+    _FakeCascade._boxes = [[237, 332, 211, 211], [478, 389, 56, 56]]
+    obs_a, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_a and len(obs_a[0]) == 1
+    assert abs(obs_a[0][0].px_per_mm - (211.0 / 185.0)) < 1e-3
+
+    # Case B: Two real adults standing side by side (140x140 and 136x136, ~280px apart) -> MUST keep 2!
+    _FakeCascade._boxes = [[120, 300, 140, 140], [400, 305, 136, 136]]
+    obs_b, _ = tracker._detect_haar_shot(frames_u8, view_hint="auto")
+    assert obs_b and len(obs_b[0]) == 2

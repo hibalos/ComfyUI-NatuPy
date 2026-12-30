@@ -220,6 +220,43 @@ def _project_3d_to_canonical_mm(
     return (u_mm, v_mm)
 
 
+def _project_n3_apex_xy(
+    ox: float,
+    oy: float,
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    side_weights: dict[str, float],
+    yaw_rad: float,
+    tilt_rad: float,
+    px_per_mm: float,
+) -> tuple[float, float]:
+    """Project the simulated N3 bust apex (or L/R apex midpoint) from thorax origin (ox, oy) to pixel coordinates."""
+    w_L, w_R = side_weights["L"], side_weights["R"]
+    w_sum = max(w_L + w_R, 1e-6)
+    n3l, n3r = rest_L["N3"], rest_R["N3"]
+    ref_pt = (
+        (w_L * n3l[0] + w_R * n3r[0]) / w_sum,
+        (w_L * n3l[1] + w_R * n3r[1]) / w_sum,
+        (w_L * n3l[2] + w_R * n3r[2]) / w_sum,
+    )
+    u_ref, v_ref = _project_3d_to_canonical_mm(ref_pt, yaw_rad, tilt_rad)
+    return (ox + u_ref * px_per_mm, oy + v_ref * px_per_mm)
+
+
+def _signed_dy_from_roi(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
+    """Compute dominant signed vertical warp displacement (px) inside a post-clamp ROI."""
+    if dy_roi.size == 0:
+        return 0.0
+    mag = np.hypot(dx_roi, dy_roi)
+    active = mag > 0.25
+    vals = dy_roi[active] if active.any() else dy_roi.ravel()
+    if vals.size == 0:
+        return 0.0
+    pos = float(np.percentile(vals, 95))
+    neg = float(np.percentile(vals, 5))
+    return pos if abs(pos) >= abs(neg) else neg
+
+
 def _thorax_origin_from_anchor(
     anchor_x: float,
     anchor_y: float,
@@ -811,6 +848,8 @@ def _finalize_and_remap_roi(
     det_j_clamped: bool,
     profile_tear: bool,
     capture_field: bool = False,
+    compute_latent_mask: bool = True,
+    signed_dy_out: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
     """Enforce occlusion feather + strict 4-corner pixel det J >= 0.20 on a (single- or multi-person) ROI and remap once."""
     h, w = frame_f32.shape[:2]
@@ -927,9 +966,15 @@ def _finalize_and_remap_roi(
 
     comp_mask = np.zeros((h, w), dtype=np.float32)
     comp_mask[y0:y1, x0:x1] = chest_roi * np.clip(1.0 - occ_roi, 0.0, 1.0)
-    latent_mask = _build_generous_latent_mask_roi(latent_roi, x0, y0, x1, y1, h, w)
+    latent_mask = (
+        _build_generous_latent_mask_roi(latent_roi, x0, y0, x1, y1, h, w)
+        if compute_latent_mask
+        else np.zeros((0, 0), dtype=np.float32)
+    )
 
     eff_disp_px = float(np.max(np.hypot(dx_roi, dy_roi))) if dx_roi.size else 0.0
+    if signed_dy_out is not None:
+        signed_dy_out.append(_signed_dy_from_roi(dx_roi, dy_roi))
     captured = (dx_roi, dy_roi) if capture_field else None
     return (comp_mask, latent_mask, det_j_clamped, hole_frac, profile_tear, min_det_j_px, eff_disp_px, captured)
 
@@ -990,9 +1035,13 @@ def _passthrough_result(
     arr: np.ndarray,
     reason: str,
     telemetry: dict[str, Any] | None = None,
+    *,
+    compact_output: bool = False,
+    compute_latent_mask: bool = True,
 ) -> WarpResult:
     b, h, w = arr.shape[:3]
-    z = np.zeros((b, h, w), dtype=np.float32)
+    z = np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+    lm = np.zeros((b, h, w), dtype=np.float32) if compute_latent_mask else np.zeros((0, 0, 0), dtype=np.float32)
     tel = dict(telemetry) if telemetry else {}
     tel.update({"applied": False, "needs_stage2": False, "reason": reason})
     return WarpResult(
@@ -1003,7 +1052,7 @@ def _passthrough_result(
         reason=reason,
         telemetry=tel,
         sim=None,
-        latent_mask=z.copy(),
+        latent_mask=lm,
         needs_stage2=False,
     )
 
@@ -1077,7 +1126,12 @@ def _merge_explicit_occlusion_into_track(
 ) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray, bool]]]:
     ext = normalize_external_occlusion_mask(occlusion_mask, track.frames, track.height, track.width)
     assert ext is not None
-    merged = np.maximum(track.occlusion_mask, ext)
+    if track.occlusion_mask.dtype == np.uint8:
+        merged = np.empty_like(ext, dtype=np.float32)
+        for fi in range(track.frames):
+            merged[fi] = np.maximum(track.occlusion_mask[fi].astype(np.float32) * (1.0 / 255.0), ext[fi])
+    else:
+        merged = np.maximum(track.occlusion_mask, ext)
     per_shot_occ: list[tuple[np.ndarray, np.ndarray, bool]] = []
     for shot in track.shots:
         if shot.eligible:
@@ -1190,31 +1244,45 @@ def warp_video_self_refine(
     capture_pixel_fields: bool = False,
     multi_person_mode: str = "skip_if_multiple",
     per_track_volumes_json: str = "",
+    compact_output: bool = False,
+    compute_latent_mask: bool = True,
 ) -> WarpResult:
-    """Shot-aware v0.2 physics warp engine with dual-side NatuPy, 4-corner pixel det J >= 0.20, hybrid occlusion, and optional multi-person support."""
-    arr = np.asarray(images_rgb_f32, dtype=np.float32)
+    """Shot-aware v0.2 physics warp engine with dual-side NatuPy, 4-corner pixel det J >= 0.20, hybrid occlusion, and optional multi-person support.
+
+    When `compact_output=True` and input is uint8 [0, 255], avoids allocating full-video float32 copies by
+    warping one frame at a time in float32 and storing output/masks in uint8 (~4-6x lower peak RAM for CLI).
+    """
+    raw_in = np.asarray(images_rgb_f32)
+    use_u8_compact = bool(compact_output and raw_in.dtype == np.uint8)
+    arr = raw_in if use_u8_compact else np.asarray(raw_in, dtype=np.float32)
     if arr.ndim != 4 or arr.shape[-1] != 3:
         raise ValueError(f"Expected images shape (B, H, W, 3), got {arr.shape}.")
     b, h, w, _ = arr.shape
 
-    minor_hit = check_minor_guard(prompt or "")
-    if minor_hit is not None:
+    def _pass(reason: str, tel: dict[str, Any] | None = None) -> WarpResult:
         return _passthrough_result(
             arr,
+            reason,
+            tel,
+            compact_output=use_u8_compact,
+            compute_latent_mask=compute_latent_mask,
+        )
+
+    minor_hit = check_minor_guard(prompt or "")
+    if minor_hit is not None:
+        return _pass(
             f"BLOCKED_MINOR_OR_AMBIGUOUS_AGE: hard adult-only guard triggered ({minor_hit}).",
             {"minor_guard_hit": minor_hit},
         )
     if not enable_gate:
-        return _passthrough_result(arr, "SKIPPED_DISABLED_BY_UPSTREAM_GATE")
+        return _pass("SKIPPED_DISABLED_BY_UPSTREAM_GATE")
     if confirm_adult_character is not True:
-        return _passthrough_result(arr, "SKIPPED_ADULT_NOT_CONFIRMED: confirm_adult_character must be True.")
+        return _pass("SKIPPED_ADULT_NOT_CONFIRMED: confirm_adult_character must be True.")
     if confirm_generated_or_cg is not True:
-        return _passthrough_result(arr, "SKIPPED_GENERATED_OR_CG_NOT_CONFIRMED: confirm_generated_or_cg must be True.")
+        return _pass("SKIPPED_GENERATED_OR_CG_NOT_CONFIRMED: confirm_generated_or_cg must be True.")
 
     if multi_person_mode not in MULTI_PERSON_MODES:
-        return _passthrough_result(
-            arr, f"SKIPPED_INVALID_MULTI_PERSON_MODE: unknown multi_person_mode={multi_person_mode!r}."
-        )
+        return _pass(f"SKIPPED_INVALID_MULTI_PERSON_MODE: unknown multi_person_mode={multi_person_mode!r}.")
 
     # When motion_override is supplied, initialize base condition from motion_override.condition (matching still mode!)
     # so motion_override is NEVER silently downgraded by the warp node's default condition widget when no advisor is connected!
@@ -1223,28 +1291,24 @@ def warp_video_self_refine(
         base_condition, float(warp_strength), advice
     )
     if not adv_allow:
-        return _passthrough_result(
-            arr, f"SKIPPED_BY_ADVISOR: {adv_veto_reason}", {"advisor": advice.to_dict() if advice else None}
-        )
+        return _pass(f"SKIPPED_BY_ADVISOR: {adv_veto_reason}", {"advisor": advice.to_dict() if advice else None})
 
     per_track_map, pt_err = _parse_per_track_volumes_json(per_track_volumes_json, eff_condition, volume_mode=volume_mode)
     if pt_err or per_track_map is None:
-        return _passthrough_result(arr, pt_err)
+        return _pass(pt_err or "SKIPPED_INVALID_PER_TRACK_VOLUMES")
 
     if b < 3:
-        return _passthrough_result(
-            arr,
+        return _pass(
             f"SKIPPED_TOO_FEW_FRAMES: video self-refine requires >= 3 frames (got {b}).",
             {"frames": b},
         )
     if h < 32 or w < 32:
-        return _passthrough_result(
-            arr,
+        return _pass(
             f"SKIPPED_FRAME_TOO_SMALL: minimum supported resolution is 32x32 (got {w}x{h}).",
             {"width": w, "height": h},
         )
     if occlusion_mask is not None and np.asarray(occlusion_mask).size == 0:
-        return _passthrough_result(arr, "SKIPPED_EMPTY_OCCLUSION_MASK: occlusion_mask has zero elements.")
+        return _pass("SKIPPED_EMPTY_OCCLUSION_MASK: occlusion_mask has zero elements.")
 
     want_all_people = multi_person_mode == "all_confirmed_adults"
 
@@ -1270,6 +1334,7 @@ def warp_video_self_refine(
                 chest_tilt_deg=chest_tilt_deg,
                 render_debug=False,
                 analyze_all_people=True,
+                compact_output=use_u8_compact,
             )
             supplied_track = False
     elif supplied_track:
@@ -1291,7 +1356,7 @@ def warp_video_self_refine(
             chest_tilt_deg=chest_tilt_deg,
         )
         if tt_err is not None or track is None:
-            return _passthrough_result(arr, tt_err or "SKIPPED_INVALID_TARGET_TRACK")
+            return _pass(tt_err or "SKIPPED_INVALID_TARGET_TRACK")
     else:
         track = analyze_video_track(
             arr,
@@ -1309,10 +1374,11 @@ def warp_video_self_refine(
             chest_tilt_deg=chest_tilt_deg,
             render_debug=False,
             analyze_all_people=want_all_people,
+            compact_output=use_u8_compact,
         )
 
     if not track.has_eligible_subject:
-        return _passthrough_result(arr, track.reason, {"track": track.to_summary_dict()})
+        return _pass(track.reason, {"track": track.to_summary_dict()})
 
     if supplied_track and occlusion_mask is not None:
         eff_occ_full, per_shot_occ_override = _merge_explicit_occlusion_into_track(track, occlusion_mask)
@@ -1320,10 +1386,16 @@ def warp_video_self_refine(
         eff_occ_full = track.occlusion_mask
         per_shot_occ_override = [(s.occ_coverage, s.is_quasi_static_occ, s.has_external_matte) for s in track.shots]
 
-    out_f32: np.ndarray | None = None
-    comp_masks = np.zeros((b, h, w), dtype=np.float32)
-    latent_masks = np.zeros((b, h, w), dtype=np.float32)
+    occ_is_u8 = eff_occ_full.dtype == np.uint8
+    out_buf: np.ndarray | None = None
+    comp_masks = np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
+    latent_masks = np.zeros((b, h, w), dtype=np.float32) if compute_latent_mask else np.zeros((0, 0, 0), dtype=np.float32)
     dbg_u8: np.ndarray | None = None
+
+    signed_dy_series = np.zeros(b, dtype=np.float32)
+    apex_x_series = np.full(b, 0.50 * w, dtype=np.float32)
+    apex_y_series = np.full(b, 0.50 * h, dtype=np.float32)
+    apex_populated = np.zeros(b, dtype=bool)
 
     any_shot_applied = False
     any_det_j_clamped = False
@@ -1531,10 +1603,15 @@ def warp_video_self_refine(
 
         # Stage B: render active people (composing overlapping multi-person fields into ONE combined det J >= 0.20 remap!)
         if active_plans:
-            if out_f32 is None:
-                out_f32 = arr.copy()
+            if out_buf is None:
+                out_buf = arr.copy()
             if render_debug and dbg_u8 is None:
-                dbg_u8 = np.clip(np.round(arr * 255.0), 0, 255).astype(np.uint8)
+                if use_u8_compact:
+                    dbg_u8 = arr.copy()
+                else:
+                    dbg_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
+                    for fi_d in range(b):
+                        dbg_u8[fi_d] = np.clip(np.rint(arr[fi_d] * 255.0), 0.0, 255.0).astype(np.uint8)
             any_shot_applied = True
             shot_any_applied = True
             for pl in active_plans:
@@ -1543,10 +1620,12 @@ def warp_video_self_refine(
 
             for lt in range(n):
                 f = st + lt
+                frame_f32 = (arr[f].astype(np.float32) * (1.0 / 255.0)) if use_u8_compact else arr[f]
+                occ_f = (eff_occ_full[f].astype(np.float32) * (1.0 / 255.0)) if occ_is_u8 else eff_occ_full[f]
                 frame_parts: list[tuple[dict[str, Any], float, float, tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool]]] = []
                 frame_has_ext = False
 
-                for pl in active_plans:
+                for p_i, pl in enumerate(active_plans):
                     p_shot = pl["p_shot"]
                     sim = pl["sim"]
                     ppm = pl["ppm"]
@@ -1565,13 +1644,6 @@ def warp_video_self_refine(
                             tps_cache[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_rad)
                             pl["basis_rebuilds"] += 1
 
-                    peak_frame_px = max(
-                        (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
-                        default=0.0,
-                    )
-                    if bool(pl["hard_zero"][lt]) or float(pl["w_smooth"][lt]) < 1e-3 or peak_frame_px < 0.05:
-                        continue
-
                     ox, oy = _thorax_origin_from_anchor(
                         float(p_shot.anchor_x_px[lt]),
                         float(p_shot.anchor_y_px[lt]),
@@ -1583,15 +1655,28 @@ def warp_video_self_refine(
                         tilt_rad,
                         ppm,
                     )
+                    if p_i == 0 and not apex_populated[f]:
+                        apx, apy = _project_n3_apex_xy(ox, oy, sim.rest_L, sim.rest_R, sw_map, yaw_t, tilt_rad, ppm)
+                        apex_x_series[f] = float(apx)
+                        apex_y_series[f] = float(apy)
+                        apex_populated[f] = True
+
+                    peak_frame_px = max(
+                        (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
+                        default=0.0,
+                    )
+                    if bool(pl["hard_zero"][lt]) or float(pl["w_smooth"][lt]) < 1e-3 or peak_frame_px < 0.05:
+                        continue
+
                     built = _build_person_field_roi(
-                        arr[f],
+                        frame_f32,
                         tps_cache,
                         per_side_d,
                         sw_map,
                         ox,
                         oy,
                         ppm,
-                        eff_occ_full[f],
+                        occ_f,
                         has_external_matte=pl["p_has_ext"],
                         yaw_rad=yaw_t,
                     )
@@ -1627,9 +1712,11 @@ def warp_video_self_refine(
                         cl_u = cl_u or pcl
                         tear_u = tear_u or ptear
 
+                out_frame_target = frame_f32.copy() if use_u8_compact else out_buf[f]
+                sdy_box: list[float] = []
                 cm_f, lm_f, clamped_f, hfrac_f, tear_f, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
-                    arr[f],
-                    out_f32[f],
+                    frame_f32,
+                    out_frame_target,
                     x0,
                     y0,
                     x1,
@@ -1638,14 +1725,28 @@ def warp_video_self_refine(
                     dy_u,
                     cm_u,
                     lm_u,
-                    eff_occ_full[f],
+                    occ_f,
                     has_external_matte=frame_has_ext,
                     det_j_clamped=cl_u,
                     profile_tear=tear_u,
                     capture_field=capture_pixel_fields,
+                    compute_latent_mask=compute_latent_mask,
+                    signed_dy_out=sdy_box,
                 )
-                comp_masks[f] = np.maximum(comp_masks[f], cm_f)
-                latent_masks[f] = np.maximum(latent_masks[f], lm_f)
+                if sdy_box:
+                    signed_dy_series[f] = float(sdy_box[0])
+                if use_u8_compact:
+                    # Copy ONLY modified ROI pixels back to uint8 output so outside-mask pixels stay bit-exact!
+                    roi_u8 = np.clip(np.rint(out_frame_target[y0:y1, x0:x1] * 255.0), 0.0, 255.0).astype(np.uint8)
+                    roi_mask = cm_f[y0:y1, x0:x1] > 1e-6
+                    if roi_mask.any():
+                        out_buf[f, y0:y1, x0:x1] = np.where(roi_mask[..., None], roi_u8, arr[f, y0:y1, x0:x1])
+                    cm_u8 = np.clip(np.rint(cm_f * 255.0), 0.0, 255.0).astype(np.uint8)
+                    comp_masks[f] = np.maximum(comp_masks[f], cm_u8)
+                else:
+                    comp_masks[f] = np.maximum(comp_masks[f], cm_f)
+                if compute_latent_mask:
+                    latent_masks[f] = np.maximum(latent_masks[f], lm_f)
                 if captured_fields is not None and fld is not None:
                     captured_fields.append(fld)
 
@@ -1673,7 +1774,7 @@ def warp_video_self_refine(
                         pl["profile_tear"] = True
 
                 if render_debug and dbg_u8 is not None:
-                    vis = np.clip(np.round(out_f32[f] * 255.0), 0, 255).astype(np.uint8)
+                    vis = out_buf[f].copy() if use_u8_compact else np.clip(np.round(out_buf[f] * 255.0), 0, 255).astype(np.uint8)
                     for pl, ox, oy, _ in frame_parts:
                         p_shot = pl["p_shot"]
                         sim = pl["sim"]
@@ -1704,7 +1805,7 @@ def warp_video_self_refine(
                     pl_first = frame_parts[0][0]
                     cv2.putText(
                         vis,
-                        f"NatuPy v0.2.1 S{s_idx} f={f:03d} {pl_first['sim'].volume_ml:g}mL {pl_first['sim'].condition} ({pl_first['p_shot'].view_angle}) detJ>={min_j_f:.2f}",
+                        f"NatuPy S{s_idx} f={f:03d} {pl_first['sim'].volume_ml:g}mL {pl_first['sim'].condition} ({pl_first['p_shot'].view_angle}) detJ>={min_j_f:.2f}",
                         (10, 24),
                         cv2.FONT_HERSHEY_SIMPLEX,
                         0.48,
@@ -1778,22 +1879,31 @@ def warp_video_self_refine(
                 }
             )
 
-    if not any_shot_applied or out_f32 is None:
-        return _passthrough_result(
-            arr,
+    if not any_shot_applied or out_buf is None:
+        return _pass(
             "SKIPPED_STATIC_DEADBAND: motion below visibility/tracker noise floor; returning bit-identical input.",
             {"shots": shot_telemetry, "track": track.to_summary_dict()},
         )
 
     shot_bounds = [(s.start, s.end) for s in track.shots]
-    latent_masks = group_latent_mask_temporal(latent_masks, video_vae_stride, shot_bounds=shot_bounds)
+    if compute_latent_mask:
+        latent_masks = group_latent_mask_temporal(latent_masks, video_vae_stride, shot_bounds=shot_bounds)
 
     needs_stage2 = bool(any_det_j_clamped or (max_hole_frac > 0.04) or any_profile_tear)
 
     first_applied = next((st_d for st_d in shot_telemetry if st_d.get("applied")), shot_telemetry[0])
     first_elig_shot = next(s for s in track.shots if s.eligible)
 
-    dbg_f32 = (dbg_u8.astype(np.float32) / 255.0) if (render_debug and dbg_u8 is not None) else out_f32[:1]
+    if render_debug and dbg_u8 is not None:
+        if use_u8_compact:
+            dbg_out = dbg_u8
+        else:
+            dbg_out = np.empty((b, h, w, 3), dtype=np.float32)
+            for fi_d in range(b):
+                dbg_out[fi_d] = dbg_u8[fi_d].astype(np.float32) * (1.0 / 255.0)
+            del dbg_u8
+    else:
+        dbg_out = out_buf[:1]
 
     telemetry = {
         "applied": True,
@@ -1812,15 +1922,18 @@ def warp_video_self_refine(
         "max_hole_frac": round(max_hole_frac, 4),
         "profile_tear": any_profile_tear,
         "needs_stage2": needs_stage2,
+        "signed_dy_series_px": [round(float(v), 3) for v in signed_dy_series],
+        "apex_x_series_px": [round(float(v), 2) for v in apex_x_series] if apex_populated.any() else [],
+        "apex_y_series_px": [round(float(v), 2) for v in apex_y_series] if apex_populated.any() else [],
         "shots": shot_telemetry,
         "advisor": advice.to_dict() if advice is not None else None,
         "physics": primary_sim.metrics if primary_sim is not None else {},
     }
 
     return WarpResult(
-        images_rgb=out_f32,
+        images_rgb=out_buf,
         bust_mask=comp_masks,
-        debug_rgb=dbg_f32,
+        debug_rgb=dbg_out,
         applied=True,
         reason=(
             f"APPLIED (video_self_refine, {warp_mode}, {first_elig_shot.detection_method}, "
@@ -1941,12 +2054,17 @@ def warp_still_image_canvas(
             {"track": tr.to_summary_dict()},
         )
     shot = shot0
+    occ0 = (
+        tr.occlusion_mask[0].astype(np.float32) * (1.0 / 255.0)
+        if tr.occlusion_mask.dtype == np.uint8
+        else tr.occlusion_mask[0]
+    )
     if occlusion_mask is not None:
         ext_m = normalize_external_occlusion_mask(occlusion_mask, 1, h, w)
-        occ_ref = np.maximum(tr.occlusion_mask[0], ext_m[0]) if ext_m is not None else tr.occlusion_mask[0]
+        occ_ref = np.maximum(occ0, ext_m[0]) if ext_m is not None else occ0
         has_ext_occ = True
     else:
-        occ_ref = tr.occlusion_mask[0]
+        occ_ref = occ0
         has_ext_occ = tr.has_external_matte
 
     # Enforce frame-0 hard-zero exclusions (w_yaw, w_pose, w_visible, w_occ) in still-image mode!
@@ -2013,9 +2131,13 @@ def warp_still_image_canvas(
         ppm,
     )
 
+    apx0, apy0 = _project_n3_apex_xy(ox, oy, sim.rest_L, sim.rest_R, sw_map, yaw0, tilt_rad, ppm)
+
     th_max = float(np.max(sim.thorax_y_mm))
     ty_px = (th_max - sim.thorax_y_mm) * ppm * float(thorax_scale)
     tx_px = (sim.thorax_x_mm - float(np.mean(sim.thorax_x_mm))) * ppm * float(thorax_scale)
+    apex_x_still = [round(float(apx0 + tx_px[f]), 2) for f in range(sim.frames)]
+    apex_y_still = [round(float(apy0 + ty_px[f]), 2) for f in range(sim.frames)]
 
     n = sim.frames
     out_f32 = np.empty((n, h, w, 3), dtype=np.float32)
@@ -2097,6 +2219,8 @@ def warp_still_image_canvas(
         "det_j_clamped": any_clamped,
         "needs_stage2": True,
         "video_vae_stride": video_vae_stride,
+        "apex_x_series_px": apex_x_still,
+        "apex_y_series_px": apex_y_still,
         "note": "Single-image 2D warp moves foreground cutout as a rigid torso plus localized bust TPS deformation.",
         "physics": sim.metrics,
     }
