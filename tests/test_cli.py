@@ -873,3 +873,460 @@ def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
     )
     assert meta_trunc["encoder"] == "opencv_mp4v"
     assert _count_frames(out_trunc) == 6
+
+
+def _make_textured_bg_video(
+    n: int,
+    h: int,
+    w: int,
+    draw_torso_fn,
+    *,
+    bg_mode: str = "green_park",
+    dy_amp: float = 12.0,
+    fps: float = 24.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate (frames_u8, true_bg_mask_bool) for deterministic v0.2.4 background-lock tests."""
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    bg_masks = np.ones((n, h, w), dtype=bool)
+    yy, xx = np.mgrid[0:h, 0:w]
+    for f in range(n):
+        if bg_mode == "green_park":
+            base = np.zeros((h, w, 3), dtype=np.uint8)
+            base[..., 0] = np.clip(45 + 22 * np.sin(xx * 0.08 + yy * 0.03), 0, 255).astype(np.uint8)
+            base[..., 1] = np.clip(145 + 38 * np.cos(xx * 0.06 - yy * 0.05), 0, 255).astype(np.uint8)
+            base[..., 2] = np.clip(38 + 20 * np.sin(yy * 0.09), 0, 255).astype(np.uint8)
+            # High-contrast park bokeh stripes so any background warp shows large pixel diff
+            base[(xx // 16) % 2 == 0, 1] = np.clip(base[(xx // 16) % 2 == 0, 1].astype(np.int16) + 28, 0, 255).astype(np.uint8)
+        elif bg_mode == "mono":
+            val = np.clip(120 + 40 * ((xx // 12 + yy // 12) % 2), 0, 255).astype(np.uint8)
+            base = np.stack([val, val, val], axis=-1)
+        else:
+            # Matching-color textured wall (warm beige-gray)
+            base = np.zeros((h, w, 3), dtype=np.uint8)
+            base[..., 0] = np.clip(152 + 12 * ((xx // 18) % 2), 0, 255).astype(np.uint8)
+            base[..., 1] = np.clip(144 + 10 * ((yy // 18) % 2), 0, 255).astype(np.uint8)
+            base[..., 2] = np.clip(122 + 10 * ((xx // 18 + yy // 18) % 2), 0, 255).astype(np.uint8)
+
+        dy = float(dy_amp * math.sin(2.0 * math.pi * 2.0 * (f / fps)))
+        fg_mask = draw_torso_fn(base, dy)
+        frames[f] = base
+        bg_masks[f] = ~fg_mask
+    return (frames, bg_masks)
+
+
+def _make_haar_front_track(
+    frames_u8: np.ndarray,
+    anchor_x: float,
+    anchor_y: float,
+    *,
+    ppm: float = 0.80,
+    fps: float = 24.0,
+    detection_method: str = "opencv_haar",
+    dy_amp: float = 12.0,
+) -> "object":
+    from natupy_comfy.tracker import ShotTrack, TrackAnalysisResult
+
+    n, h, w = frames_u8.shape[:3]
+    ts = np.arange(n, dtype=np.float64) / fps
+    dy_px = dy_amp * np.sin(2.0 * math.pi * 2.0 * ts)
+    ay = (anchor_y + dy_px).astype(np.float32)
+    ax = np.full(n, anchor_x, dtype=np.float32)
+    drive_y_m = (-dy_px / max(ppm, 1e-4)) * 0.001
+    shot = ShotTrack(
+        start=0,
+        end=n,
+        eligible=True,
+        detection_method=detection_method,
+        reason="synthetic",
+        view_angle="front",
+        anchor_type="thorax_midline",
+        anchor_x_px=ax,
+        anchor_y_px=ay,
+        px_per_mm=ppm,
+        chest_tilt_deg=-8.0,
+        yaw_rad=np.zeros(n, dtype=np.float32),
+        w_track=np.ones(n, dtype=np.float32),
+        w_yaw=np.ones(n, dtype=np.float32),
+        w_visible=np.ones(n, dtype=np.float32),
+        w_pose=np.ones(n, dtype=np.float32),
+        drive_x_m=np.zeros(n, dtype=np.float64),
+        drive_y_m=drive_y_m.astype(np.float64),
+        drive_z_m=np.zeros(n, dtype=np.float64),
+        observed_rel_y_px=np.zeros(n, dtype=np.float32),
+        observed_conf=np.zeros(n, dtype=np.float32),
+        occ_coverage=np.zeros(n, dtype=np.float32),
+        is_quasi_static_occ=np.zeros(n, dtype=bool),
+        has_external_matte=False,
+        tracker_noise_px=0.2,
+        camera_comp_method="none",
+        thorax_roi_f0=(max(0, int(anchor_x - 80)), max(0, int(anchor_y - 80)), min(w, int(anchor_x + 80)), min(h, int(anchor_y + 80))),
+        person_count=1,
+        selected_track=0,
+    )
+    return TrackAnalysisResult(
+        frames=n,
+        height=h,
+        width=w,
+        fps=fps,
+        shots=[shot],
+        occlusion_mask=np.zeros((n, h, w), dtype=np.uint8),
+        has_external_matte=False,
+        has_eligible_subject=True,
+        reason="ELIGIBLE",
+    )
+
+
+def test_v024_bg_lock_recentering_skin_patterns_and_fallbacks():
+    """Verify v0.2.4 background lock, 3/4 recentering + x_scale symmetry, bikini/striped hole-fill, and safe fallbacks."""
+    from natupy_comfy import warp
+
+    n, h, w = 16, 384, 384
+    torso_cx_true = 212  # Shifted +28 px right of anchor_x=184 (simulates 3/4 Haar face_cx bias!)
+    anchor_x_biased = 184.0
+    anchor_y_base = 175.0
+    ppm = 0.90
+
+    # 1. Shifted pink torso on textured green park background (both compact uint8 & float32 paths)
+    def _draw_pink_torso(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (torso_cx_true - 96, cy - 105), (torso_cx_true + 96, cy + 145), 1, -1)
+        m = fg > 0
+        img[m] = (232, 162, 178)
+        # Add subtle horizontal stripes/seam texture inside torso so interior warp signal is strong
+        for sy in range(cy - 90, cy + 130, 14):
+            cv2.line(img, (torso_cx_true - 92, sy), (torso_cx_true + 92, sy), (195, 112, 134), 2)
+        return m
+
+    fr_pink, bg_pink = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
+    tr_pink = _make_haar_front_track(fr_pink, anchor_x_biased, anchor_y_base, ppm=ppm)
+
+    for compact in (True, False):
+        inp = fr_pink if compact else (fr_pink.astype(np.float32) / 255.0)
+        res = warp.warp_video_self_refine(
+            inp,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_pink,
+            warp_mode="additive",
+            compact_output=compact,
+        )
+        assert res.applied is True
+        assert res.telemetry["bg_lock_applied"] is True
+        assert res.telemetry["min_det_j"] >= 0.20
+        assert res.telemetry["median_torso_recenter_px"] > 12.0
+        assert res.telemetry["torso_x_scale"] < 1.0
+        diff_abs = np.max(np.abs(res.images_rgb.astype(np.float32) - inp.astype(np.float32)), axis=-1)
+        assert float(diff_abs[bg_pink].max()) == 0.0
+        assert float(diff_abs[res.bust_mask == 0].max()) == 0.0
+        # Verify symmetric L/R bounce around true torso center
+        peak_f = int(np.argmax(np.mean(diff_abs, axis=(1, 2))))
+        left_e = float(np.sum(diff_abs[peak_f, :, :torso_cx_true]))
+        right_e = float(np.sum(diff_abs[peak_f, :, torso_cx_true:]))
+        assert left_e > 0.0 and right_e > 0.0
+        ratio = left_e / right_e
+        assert 0.65 <= ratio <= 1.55, f"L/R energy ratio out of symmetric band: {ratio:.3f}"
+
+    # 2. Bikini / skin-exposure torso (skin sternum + contrasting blue cups + dots) -> zero interior holes & bgMax==0
+    def _draw_bikini_torso(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (192 - 92, cy - 100), (192 + 92, cy + 140), 1, -1)
+        m = fg > 0
+        img[m] = (228, 178, 148)  # YCrCb skin tone across sternum & upper chest
+        # Contrasting bright blue bikini cups + central green-tinted emblem hole stress
+        cv2.circle(img, (192 - 42, cy + 4), 34, (40, 105, 225), -1)
+        cv2.circle(img, (192 + 42, cy + 4), 34, (40, 105, 225), -1)
+        cv2.line(img, (192 - 90, cy + 4), (192 + 90, cy + 4), (40, 105, 225), 5)
+        for ox_d in (-42, 42):
+            for dy_d in (-14, 0, 14):
+                cv2.line(img, (192 + ox_d - 22, cy + 4 + dy_d), (192 + ox_d + 22, cy + 4 + dy_d), (235, 240, 255), 2)
+        return m
+
+    fr_bik, bg_bik = _make_textured_bg_video(n, h, w, _draw_bikini_torso, bg_mode="green_park")
+    tr_bik = _make_haar_front_track(fr_bik, 192.0, anchor_y_base, ppm=0.80)
+    est_bik = warp._estimate_torso_fg_roi(fr_bik[0], 192.0, anchor_y_base, 0.80, 0.0)
+    assert est_bik is not None
+    x0_b, y0_b, x1_b, y1_b, fg_s_b, _, _, _, _ = est_bik
+    fg_up_b = cv2.resize(fg_s_b, (x1_b - x0_b, y1_b - y0_b), interpolation=cv2.INTER_LINEAR)
+    # Zero holes inside breast cup interior
+    cup_l = fg_up_b[max(0, int(anchor_y_base - 18) - y0_b) : int(anchor_y_base + 22) - y0_b, max(0, 192 - 58 - x0_b) : 192 - 26 - x0_b]
+    cup_r = fg_up_b[max(0, int(anchor_y_base - 18) - y0_b) : int(anchor_y_base + 22) - y0_b, max(0, 192 + 26 - x0_b) : 192 + 58 - x0_b]
+    assert cup_l.size > 0 and float(cup_l.min()) > 0.99
+    assert cup_r.size > 0 and float(cup_r.min()) > 0.99
+    res_bik = warp.warp_video_self_refine(
+        fr_bik, fps=24.0, volume_ml=534.21, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_bik, warp_mode="additive", compact_output=True,
+    )
+    assert res_bik.applied is True and res_bik.telemetry["bg_lock_applied"] is True
+    assert float(np.max(np.abs(res_bik.images_rgb[bg_bik].astype(np.float32) - fr_bik[bg_bik].astype(np.float32)))) == 0.0
+
+    # 3. Two-tone / striped fabric torso with green center logo -> zero holes & bgMax==0
+    def _draw_striped_torso(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (192 - 90, cy - 100), (192 + 90, cy + 140), 1, -1)
+        m = fg > 0
+        for row_i, sy in enumerate(range(cy - 100, cy + 140, 14)):
+            col = (28, 42, 110) if (row_i % 2 == 0) else (242, 240, 238)
+            cv2.rectangle(img, (192 - 90, sy), (192 + 90, min(cy + 140, sy + 14)), col, -1)
+        # Green center patch matching background color inside torso (must be filled by RETR_EXTERNAL!)
+        cv2.circle(img, (192, cy + 10), 14, (50, 155, 42), -1)
+        return m
+
+    fr_str, bg_str = _make_textured_bg_video(n, h, w, _draw_striped_torso, bg_mode="green_park")
+    tr_str = _make_haar_front_track(fr_str, 192.0, anchor_y_base, ppm=0.80)
+    est_str = warp._estimate_torso_fg_roi(fr_str[0], 192.0, anchor_y_base, 0.80, 0.0)
+    assert est_str is not None
+    x0_s, y0_s, x1_s, y1_s, fg_s_s, _, _, _, _ = est_str
+    fg_up_s = cv2.resize(fg_s_s, (x1_s - x0_s, y1_s - y0_s), interpolation=cv2.INTER_LINEAR)
+    center_patch = fg_up_s[int(anchor_y_base) - y0_s : int(anchor_y_base + 20) - y0_s, 192 - 10 - x0_s : 192 + 10 - x0_s]
+    assert center_patch.size > 0 and float(center_patch.min()) > 0.99
+    res_str = warp.warp_video_self_refine(
+        fr_str, fps=24.0, volume_ml=534.21, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_str, warp_mode="additive", compact_output=True,
+    )
+    assert res_str.applied is True and res_str.telemetry["bg_lock_applied"] is True
+    assert float(res_str.telemetry["effective_disp_px"]) > 1.0
+    assert float(np.max(np.abs(res_str.images_rgb[bg_str].astype(np.float32) - fr_str[bg_str].astype(np.float32)))) == 0.0
+
+    # 4. Background-matching shirt -> safely falls back without erasing bounce!
+    def _draw_matching_shirt(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (192 - 90, cy - 100), (192 + 90, cy + 140), 1, -1)
+        m = fg > 0
+        img[m] = (154, 145, 124)  # Matches wall background color!
+        for sy in range(cy - 80, cy + 120, 16):
+            cv2.line(img, (192 - 80, sy), (192 + 80, sy), (140, 132, 112), 2)
+        return m
+
+    fr_mat, _ = _make_textured_bg_video(n, h, w, _draw_matching_shirt, bg_mode="match_wall")
+    tr_mat = _make_haar_front_track(fr_mat, 192.0, anchor_y_base, ppm=0.80)
+    assert warp._estimate_torso_fg_roi(fr_mat[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+    res_mat = warp.warp_video_self_refine(
+        fr_mat, fps=24.0, volume_ml=534.21, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_mat, warp_mode="additive", compact_output=True,
+    )
+    assert res_mat.applied is True and res_mat.telemetry["bg_lock_applied"] is False
+    assert float(res_mat.telemetry["effective_disp_px"]) > 1.0
+
+    # 5. Manual ROI mode & monochrome synthetic frames bypass GrabCut cleanly
+    tr_man = _make_haar_front_track(fr_pink, anchor_x_biased, anchor_y_base, ppm=ppm, detection_method="manual")
+    res_man = warp.warp_video_self_refine(
+        fr_pink, fps=24.0, volume_ml=534.21, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_man, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_man.applied is True and res_man.telemetry["bg_lock_applied"] is False
+    assert res_man.telemetry["torso_x_scale"] == 1.0
+    assert res_man.telemetry["median_torso_recenter_px"] == 0.0
+
+    fr_mono, _ = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="mono")
+    fr_mono_g = np.repeat(cv2.cvtColor(fr_mono[0], cv2.COLOR_RGB2GRAY)[None, ..., None], 3, axis=-1)
+    assert warp._estimate_torso_fg_roi(fr_mono_g[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+
+    # 6. Independent core_ring gate: thin pink chest strip (hw=19) connected to a wider lower torso block passes
+    # min_sep (~230), raw_frac (~0.23 >= 0.10), AND full-core (~0.71 >= 0.65), yet is rejected specifically by
+    # core_ring (~0.63 < 0.65); widening the strip to hw=22 passes core_ring (~0.78 >= 0.65) as a positive control!
+    def _make_strip_drawer(strip_hw: int):
+        def _draw(img: np.ndarray, dy: float) -> np.ndarray:
+            cy = int(round(anchor_y_base + dy))
+            fg = np.zeros(img.shape[:2], dtype=np.uint8)
+            cv2.rectangle(fg, (192 - strip_hw, cy - 60), (192 + strip_hw, cy + 70), 1, -1)
+            cv2.rectangle(fg, (192 - 95, cy + 62), (192 + 95, cy + 165), 1, -1)
+            m = fg > 0
+            img[m] = (232, 162, 178)
+            return m
+        return _draw
+
+    cv2.setRNGSeed(1)
+    fr_ring_rej, _ = _make_textured_bg_video(4, h, w, _make_strip_drawer(19), bg_mode="green_park")
+    assert warp._estimate_torso_fg_roi(fr_ring_rej[0], 192.0, anchor_y_base, 0.80, 0.0) is None
+    cv2.setRNGSeed(1)
+    fr_ring_ok, _ = _make_textured_bg_video(4, h, w, _make_strip_drawer(22), bg_mode="green_park")
+    assert warp._estimate_torso_fg_roi(fr_ring_ok[0], 192.0, anchor_y_base, 0.80, 0.0) is not None
+
+
+def test_v024_r1_review_regressions():
+    """R1 regression suite for Devin Fusion + Opus 5.6 findings (skin BG-gate, carry-forward, smooth ramp, compact quant)."""
+    from natupy_comfy import warp
+    from natupy_comfy.tracker import ShotTrack, TrackAnalysisResult
+
+    n, h, w = 16, 384, 384
+    torso_cx_true = 212
+    anchor_x_biased = 184.0
+    anchor_y_base = 175.0
+    ppm = 0.90
+
+    def _draw_pink_torso(img: np.ndarray, dy: float) -> np.ndarray:
+        cy = int(round(anchor_y_base + dy))
+        fg = np.zeros(img.shape[:2], dtype=np.uint8)
+        cv2.rectangle(fg, (torso_cx_true - 96, cy - 105), (torso_cx_true + 96, cy + 145), 1, -1)
+        m = fg > 0
+        img[m] = (232, 162, 178)
+        for sy in range(cy - 90, cy + 130, 14):
+            cv2.line(img, (torso_cx_true - 92, sy), (torso_cx_true + 92, sy), (195, 112, 134), 2)
+        return m
+
+    # 1. Devin P1-1: Pink torso on beige skin-toned match_wall with cv2.setRNGSeed(1) -> 0 bg px changed, recenter ~= +28 px!
+    cv2.setRNGSeed(1)
+    fr_wall, bg_wall = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="match_wall")
+    tr_wall = _make_haar_front_track(fr_wall, anchor_x_biased, anchor_y_base, ppm=ppm)
+    res_wall = warp.warp_video_self_refine(
+        fr_wall,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_wall,
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert res_wall.applied is True and res_wall.telemetry["bg_lock_applied"] is True
+    assert float(res_wall.telemetry["median_torso_recenter_px"]) > 20.0
+    assert float(res_wall.telemetry["effective_disp_px"]) > 6.0
+    d_wall = np.max(np.abs(res_wall.images_rgb.astype(np.float32) - fr_wall.astype(np.float32)), axis=-1)
+    assert int((d_wall[bg_wall] > 0).sum()) == 0, f"Beige wall leaked {int((d_wall[bg_wall] > 0).sum())} px (max={float(d_wall[bg_wall].max())})"
+
+    # 2. Devin P1-2 & Opus P1-2: Single mid-shot grayscale flash frame -> carry-forward lock, 0 bg px changed on frame 7!
+    fr_flash, bg_flash = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
+    g7 = cv2.cvtColor(fr_flash[7], cv2.COLOR_RGB2GRAY)
+    fr_flash[7] = np.stack([g7, g7, g7], axis=-1)
+    tr_flash = _make_haar_front_track(fr_flash, anchor_x_biased, anchor_y_base, ppm=ppm)
+    for compact in (True, False):
+        inp_f = fr_flash if compact else (fr_flash.astype(np.float32) / 255.0)
+        res_f = warp.warp_video_self_refine(
+            inp_f,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_flash,
+            warp_mode="additive",
+            compact_output=compact,
+        )
+        assert res_f.applied is True
+        assert res_f.telemetry["bg_lock_carried_frames"] >= 1
+        assert res_f.telemetry["bg_lock_coverage"] == 1.0
+        df = np.max(np.abs(res_f.images_rgb[7].astype(np.float32) - inp_f[7].astype(np.float32)), axis=-1)
+        assert float(df[bg_flash[7]].max()) == 0.0
+
+    # 3. Opus P1-1: Smooth distanceTransform ramp must NOT crush displacement (<0.5x) via det J global clamp!
+    fr_ok, bg_ok = _make_textured_bg_video(n, h, w, _draw_pink_torso, bg_mode="green_park")
+    tr_ok_lock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm)
+    tr_ok_nolock = _make_haar_front_track(fr_ok, torso_cx_true, anchor_y_base, ppm=ppm, detection_method="manual")
+    res_lock = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_ok_lock, warp_mode="additive", compact_output=True,
+    )
+    res_nolock = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_ok_nolock, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_lock.telemetry["min_det_j"] >= 0.20
+    ratio_eff = float(res_lock.telemetry["effective_disp_px"]) / max(float(res_nolock.telemetry["effective_disp_px"]), 1e-3)
+    assert ratio_eff >= 0.75, f"Smooth ramp crushed displacement too hard: ratio={ratio_eff:.3f}"
+    d_ok = np.max(np.abs(res_lock.images_rgb.astype(np.float32) - fr_ok.astype(np.float32)), axis=-1)
+    assert float(d_ok[bg_ok].max()) == 0.0
+
+    # 4. Devin P2-1: Compact uint8 mask quantization gate at yaw=69.5 deg, softness=1.8, damping=0.5, strength=1.5
+    ts = np.arange(n, dtype=np.float64) / 24.0
+    dy_px = 14.0 * np.sin(2.0 * math.pi * 2.0 * ts)
+    shot_q = ShotTrack(
+        start=0,
+        end=n,
+        eligible=True,
+        detection_method="manual",
+        reason="quant_stress",
+        view_angle="side_right",
+        anchor_type="thorax_midline",
+        anchor_x_px=np.full(n, 175.0, dtype=np.float32),
+        anchor_y_px=(175.0 + dy_px).astype(np.float32),
+        px_per_mm=0.80,
+        chest_tilt_deg=-10.0,
+        yaw_rad=np.full(n, math.radians(69.5), dtype=np.float32),
+        w_track=np.ones(n, dtype=np.float32),
+        w_yaw=np.ones(n, dtype=np.float32),
+        w_visible=np.ones(n, dtype=np.float32),
+        w_pose=np.ones(n, dtype=np.float32),
+        drive_x_m=np.zeros(n, dtype=np.float64),
+        drive_y_m=((-dy_px / 0.80) * 0.001).astype(np.float64),
+        drive_z_m=np.zeros(n, dtype=np.float64),
+        observed_rel_y_px=np.zeros(n, dtype=np.float32),
+        observed_conf=np.zeros(n, dtype=np.float32),
+        occ_coverage=np.zeros(n, dtype=np.float32),
+        is_quasi_static_occ=np.zeros(n, dtype=bool),
+        has_external_matte=False,
+        tracker_noise_px=0.2,
+        camera_comp_method="none",
+        thorax_roi_f0=(95, 95, 255, 255),
+        person_count=1,
+        selected_track=0,
+    )
+    tr_q = TrackAnalysisResult(
+        frames=n, height=h, width=w, fps=24.0, shots=[shot_q],
+        occlusion_mask=np.zeros((n, h, w), dtype=np.uint8),
+        has_external_matte=False, has_eligible_subject=True, reason="ELIGIBLE",
+    )
+    res_q = warp.warp_video_self_refine(
+        fr_ok, fps=24.0, volume_ml=743.54, condition="none",
+        softness=1.8, damping=0.5, warp_strength=1.5,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_q, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_q.applied is True
+    dq = np.max(np.abs(res_q.images_rgb.astype(np.float32) - fr_ok.astype(np.float32)), axis=-1)
+    assert int((dq[res_q.bust_mask == 0] > 0).sum()) == 0
+
+    # 5. R2 P1 (Devin + Opus): Leading grayscale frames (0..4) with +/-28 px recentering and narrower hw=80 torso
+    # MUST NOT double-apply mid_x_shift when carrying Stage A first_fg_state into Stage B!
+    for true_cx, biased_ax, hw_t in ((212, 184.0, 80), (172, 200.0, 80)):
+        def _draw_narrow(img: np.ndarray, dy: float, _cx: int = true_cx, _hw: int = hw_t) -> np.ndarray:
+            cy = int(round(anchor_y_base + dy))
+            fg = np.zeros(img.shape[:2], dtype=np.uint8)
+            cv2.rectangle(fg, (_cx - _hw, cy - 105), (_cx + _hw, cy + 145), 1, -1)
+            m = fg > 0
+            img[m] = (232, 162, 178)
+            for sy in range(cy - 90, cy + 130, 14):
+                cv2.line(img, (_cx - _hw + 4, sy), (_cx + _hw - 4, sy), (195, 112, 134), 2)
+            return m
+
+        cv2.setRNGSeed(1)
+        fr_lead, bg_lead = _make_textured_bg_video(n, h, w, _draw_narrow, bg_mode="green_park")
+        for g_fi in range(5):
+            gg = cv2.cvtColor(fr_lead[g_fi], cv2.COLOR_RGB2GRAY)
+            fr_lead[g_fi] = np.stack([gg, gg, gg], axis=-1)
+        tr_lead = _make_haar_front_track(fr_lead, biased_ax, anchor_y_base, ppm=ppm)
+        for compact in (True, False):
+            inp_l = fr_lead if compact else (fr_lead.astype(np.float32) / 255.0)
+            res_l = warp.warp_video_self_refine(
+                inp_l,
+                fps=24.0,
+                volume_ml=743.54,
+                condition="none",
+                confirm_adult_character=True,
+                confirm_generated_or_cg=True,
+                track=tr_lead,
+                warp_mode="additive",
+                compact_output=compact,
+            )
+            assert res_l.applied is True
+            assert res_l.telemetry["bg_lock_carried_frames"] >= 5
+            assert res_l.telemetry["bg_lock_coverage"] == 1.0
+            for g_fi in range(5):
+                dl = np.max(np.abs(res_l.images_rgb[g_fi].astype(np.float32) - inp_l[g_fi].astype(np.float32)), axis=-1)
+                assert int((dl[bg_lead[g_fi]] > 0).sum()) == 0, (
+                    f"Leading carry-forward leaked on cx={true_cx} compact={compact} f={g_fi}: "
+                    f"px={int((dl[bg_lead[g_fi]] > 0).sum())} max={float(dl[bg_lead[g_fi]].max())}"
+                )
