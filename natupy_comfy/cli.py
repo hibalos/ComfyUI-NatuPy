@@ -252,27 +252,45 @@ def _probe_audio_available(audio_source: Path, start_sec: float = 0.0) -> bool |
     return True
 
 
-def _probe_encoded_video_frames(video_path: Path) -> int | None:
-    """Return encoded video frame count via ffprobe (fast header or packet count), or None if unavailable."""
-    ffprobe_bin = shutil.which("ffprobe")
-    if ffprobe_bin is None or not video_path.is_file():
-        return None
+def _probe_encoded_video_frames(video_path: Path) -> int:
+    """Return encoded video frame count (0 if missing/empty/unreadable), using ffprobe then OpenCV grab() fallback."""
+    if not video_path.is_file():
+        return 0
+    try:
+        if video_path.stat().st_size <= 0:
+            return 0
+    except OSError:
+        return 0
+
     src_abs = str(video_path.resolve())
-    for args_probe in (
-        [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", src_abs],
-        [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", src_abs],
-    ):
-        try:
-            proc = subprocess.run(args_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0, check=False)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if proc.returncode == 0:
-            raw = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
-            if raw:
-                val = raw[0].strip().rstrip(",")
-                if val.isdigit():
-                    return int(val)
-    return None
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin is not None:
+        for args_probe in (
+            [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=nb_frames", "-of", "csv=p=0", src_abs],
+            [ffprobe_bin, "-v", "error", "-select_streams", "v:0", "-count_packets", "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", src_abs],
+        ):
+            try:
+                proc = subprocess.run(args_probe, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15.0, check=False)
+            except (OSError, subprocess.TimeoutExpired):
+                break
+            if proc.returncode == 0:
+                raw = proc.stdout.decode("utf-8", errors="replace").strip().splitlines()
+                if raw:
+                    val = raw[0].strip().rstrip(",")
+                    if val.isdigit():
+                        return int(val)
+
+    # Independent OpenCV verification when ffprobe is unavailable or cannot read stream frame count
+    cap = cv2.VideoCapture(src_abs)
+    if not cap.isOpened():
+        return 0
+    n_cv = 0
+    try:
+        while cap.grab():
+            n_cv += 1
+    finally:
+        cap.release()
+    return n_cv
 
 
 def _apply_umask_file_mode(path: Path) -> None:
@@ -452,7 +470,7 @@ def _write_video_stream_atomic(
                         return (-1, err_txt or f"incomplete write ({frames_written}/{b} frames)")
                     if rc_wait == 0:
                         enc_frames = _probe_encoded_video_frames(tmp_path)
-                        if enc_frames is not None and enc_frames != b:
+                        if enc_frames != b:
                             return (-1, f"encoded output frame count mismatch ({enc_frames}/{b})")
                     return (rc_wait, err_txt)
                 except subprocess.TimeoutExpired:

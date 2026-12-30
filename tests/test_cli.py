@@ -818,6 +818,50 @@ def test_v023_r2_watchdog_broken_pipe_latent_mem_uint8_matte_and_still_strength(
         assert meta_tiny["encoder"] == "opencv_mp4v"
         assert _count_frames(out_tiny) == 3
 
+        # Also verify when ffprobe is UNAVAILABLE -> OpenCV grab() fallback MUST STILL catch 1-frame truncation!
+        monkeypatch.setattr(
+            cli.shutil,
+            "which",
+            lambda name: str(trunc1_ff) if name == "ffmpeg" else (None if name == "ffprobe" else orig_which(name)),
+        )
+        out_tiny_noprobe = tmp_path / "tiny3_noprobe.mp4"
+        meta_np = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_tiny_noprobe, fps=24.0,
+        )
+        assert meta_np["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_tiny_noprobe) == 3
+
+        # Verify ffmpeg -frames:v 0 (invalid 0-frame output) -> MUST NOT promote invalid output!
+        trunc0_ff = tmp_path / "trunc0_ffmpeg.sh"
+        trunc0_ff.write_text(
+            f"#!/bin/sh\n"
+            f"for a in \"$@\"; do last=\"$a\"; done\n"
+            f"exec \"{real_ff}\" -y -f rawvideo -vcodec rawvideo -pix_fmt rgb24 -s 32x32 -r 24 -i - -frames:v 0 -c:v libx264 -pix_fmt yuv420p \"$last\"\n",
+            encoding="utf-8",
+        )
+        trunc0_ff.chmod(trunc0_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(trunc0_ff) if name == "ffmpeg" else orig_which(name))
+        out_zero = tmp_path / "tiny3_zero.mp4"
+        meta_z = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_zero, fps=24.0,
+        )
+        assert meta_z["encoder"] == "opencv_mp4v"
+        assert _count_frames(out_zero) == 3
+
+        # Verify stdin-draining wrapper exiting 0 with 0-byte output NEVER overwrites existing destination with empty file!
+        drain0_ff = tmp_path / "drain0_ffmpeg.sh"
+        drain0_ff.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n", encoding="utf-8")
+        drain0_ff.chmod(drain0_ff.stat().st_mode | stat.S_IXUSR)
+        monkeypatch.setattr(cli.shutil, "which", lambda name: str(drain0_ff) if name == "ffmpeg" else orig_which(name))
+        meta_d0 = cli._write_video_stream_atomic(
+            lambda: (tiny3[i] for i in range(3)),
+            num_frames=3, width=32, height=32, out_path=out_zero, fps=24.0,
+        )
+        assert meta_d0["encoder"] == "opencv_mp4v"
+        assert out_zero.stat().st_size > 0 and _count_frames(out_zero) == 3
+
     trunc_ff = tmp_path / "trunc_ffmpeg.sh"
     trunc_ff.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
     trunc_ff.chmod(trunc_ff.stat().st_mode | stat.S_IXUSR)
