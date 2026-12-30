@@ -1,0 +1,172 @@
+{
+  "last_node_id": 5,
+  "last_link_id": 7,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "NatuPyTrackAndAnalyze",
+      "pos": [40, 80],
+      "size": [380, 320],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": null}
+      ],
+      "outputs": [
+        {"name": "track", "type": "NATUPY_TRACK", "links": [1, 2], "slot_index": 0},
+        {"name": "occlusion_mask_out", "type": "MASK", "links": [], "slot_index": 1},
+        {"name": "track_debug", "type": "IMAGE", "links": [], "slot_index": 2},
+        {"name": "has_eligible_subject", "type": "BOOLEAN", "links": [], "slot_index": 3},
+        {"name": "track_json", "type": "STRING", "links": [], "slot_index": 4}
+      ],
+      "properties": {"Node name for S&R": "NatuPyTrackAndAnalyze"},
+      "widgets_values": [
+        24.0,
+        "",
+        -1,
+        "auto",
+        "auto",
+        true,
+        0.56,
+        0.74,
+        0.0,
+        -12.0,
+        false
+      ]
+    },
+    {
+      "id": 2,
+      "type": "NatuPySemanticAdvisor",
+      "pos": [40, 450],
+      "size": [380, 300],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": null},
+        {"name": "track", "type": "NATUPY_TRACK", "link": 1}
+      ],
+      "outputs": [
+        {"name": "advice", "type": "NATUPY_ADVICE", "links": [3], "slot_index": 0},
+        {"name": "advice_json", "type": "STRING", "links": [], "slot_index": 1}
+      ],
+      "properties": {"Node name for S&R": "NatuPySemanticAdvisor"},
+      "widgets_values": [
+        "http://127.0.0.1:8080",
+        "d1-2B",
+        "systemone",
+        "An adult woman jumping rope in a sunlit gym.",
+        true,
+        8.0,
+        "use_rules",
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "type": "NatuPyPhysicsWarpV2V",
+      "pos": [480, 80],
+      "size": [420, 680],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": null},
+        {"name": "track", "type": "NATUPY_TRACK", "link": 2},
+        {"name": "advice", "type": "NATUPY_ADVICE", "link": 3}
+      ],
+      "outputs": [
+        {"name": "images", "type": "IMAGE", "links": [4], "slot_index": 0},
+        {"name": "bust_mask", "type": "MASK", "links": [5], "slot_index": 1},
+        {"name": "debug_preview", "type": "IMAGE", "links": [], "slot_index": 2},
+        {"name": "applied", "type": "BOOLEAN", "links": [], "slot_index": 3},
+        {"name": "gate_reason", "type": "STRING", "links": [], "slot_index": 4},
+        {"name": "telemetry_json", "type": "STRING", "links": [], "slot_index": 5},
+        {"name": "latent_mask", "type": "MASK", "links": [], "slot_index": 6},
+        {"name": "needs_stage2", "type": "BOOLEAN", "links": [6], "slot_index": 7}
+      ],
+      "properties": {"Node name for S&R": "NatuPyPhysicsWarpV2V"},
+      "widgets_values": [
+        400.0,
+        "bra",
+        24.0,
+        false,
+        false,
+        true,
+        "",
+        "",
+        -1,
+        "auto",
+        "auto",
+        "residual",
+        "wan_4x",
+        1.0,
+        1.0,
+        "interpolate",
+        1.0,
+        "jump_rope",
+        72,
+        0.72,
+        0.56,
+        0.74,
+        0.0,
+        -12.0,
+        false
+      ]
+    },
+    {
+      "id": 4,
+      "type": "NatuPyCompositeStage2",
+      "pos": [960, 80],
+      "size": [340, 200],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "base_images", "type": "IMAGE", "link": 4},
+        {"name": "composite_mask", "type": "MASK", "link": 5},
+        {"name": "needs_stage2", "type": "BOOLEAN", "link": 6},
+        {"name": "stage2_images", "type": "IMAGE", "link": null}
+      ],
+      "outputs": [
+        {"name": "images", "type": "IMAGE", "links": [7], "slot_index": 0},
+        {"name": "used_stage2", "type": "BOOLEAN", "links": [], "slot_index": 1}
+      ],
+      "properties": {"Node name for S&R": "NatuPyCompositeStage2"},
+      "widgets_values": [false, true]
+    },
+    {
+      "id": 5,
+      "type": "PreviewImage",
+      "pos": [1350, 80],
+      "size": [380, 280],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 7}
+      ],
+      "properties": {"Node name for S&R": "PreviewImage"}
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 1, "NATUPY_TRACK"],
+    [2, 1, 0, 3, 1, "NATUPY_TRACK"],
+    [3, 2, 0, 3, 2, "NATUPY_ADVICE"],
+    [4, 3, 0, 4, 0, "IMAGE"],
+    [5, 3, 1, 4, 1, "MASK"],
+    [6, 3, 7, 4, 2, "BOOLEAN"],
+    [7, 4, 0, 5, 0, "IMAGE"]
+  ],
+  "groups": [
+    {
+      "title": "ComfyUI-NatuPy v0.2: Optional Monotonic Semantic Advisor (LiquidAI/d1-2B on CPU via llama-server -ngl 0 --no-mmproj-offload -b 8192 -ub 8192 --port 8080; enable confirm_* toggles after verifying adult AI/CG footage)",
+      "bounding": [20, 20, 1740, 770],
+      "color": "#503b6b"
+    }
+  ],
+  "config": {},
+  "extra": {},
+  "version": 0.4
+}

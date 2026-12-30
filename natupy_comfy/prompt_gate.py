@@ -4,57 +4,270 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
-import urllib.request
+import time
+import unicodedata
 from dataclasses import dataclass
 from typing import Any
 
+from ._http import post_json_strict, resolve_endpoint_policy
 from .physics import ACTIVITIES, CONDITIONS, MotionSimulationResult, simulate_from_activity
 
-# Hard underage/minor indicators (always blocked; cannot be disabled).
+_LLM_ALLOW_REMOTE_ENV = "NATUPY_ALLOW_REMOTE_LLM"
+_LLM_ALLOWED_ORIGINS_ENV = "NATUPY_LLM_ALLOWED_ORIGINS"
+_LLM_API_KEY_ENV = "NATUPY_LLM_API_KEY"
+
+# Cyrillic, Greek, & IPA lookalike homoglyphs folded to ASCII Latin before minor-guard checks
+_HOMOGLYPH_TRANS = str.maketrans(
+    {
+        # IPA / Latin extended lookalikes
+        "ɡ": "g",  # U+0261
+        "ı": "i",  # dotless i
+        "ℓ": "l",
+        # Cyrillic lowercase
+        "а": "a",
+        "е": "e",
+        "о": "o",
+        "р": "p",
+        "с": "c",
+        "х": "x",
+        "у": "y",
+        "і": "i",
+        "ї": "i",
+        "ј": "j",
+        "к": "k",
+        "м": "m",
+        "н": "h",
+        "т": "t",
+        "в": "b",
+        "ѕ": "s",
+        # Cyrillic uppercase
+        "А": "A",
+        "Е": "E",
+        "О": "O",
+        "Р": "P",
+        "С": "C",
+        "Х": "X",
+        "У": "Y",
+        "І": "I",
+        "Ї": "I",
+        "Ј": "J",
+        "К": "K",
+        "М": "M",
+        "Н": "H",
+        "Т": "T",
+        "В": "B",
+        "Ѕ": "S",
+        # Greek lowercase & uppercase lookalikes
+        "α": "a",
+        "ε": "e",
+        "ι": "i",
+        "ο": "o",
+        "ρ": "p",
+        "τ": "t",
+        "υ": "y",
+        "χ": "x",
+        "κ": "k",
+        "ν": "v",
+        "Α": "A",
+        "Β": "B",
+        "Ε": "E",
+        "Ζ": "Z",
+        "Η": "H",
+        "Ι": "I",
+        "Κ": "K",
+        "Μ": "M",
+        "Ν": "N",
+        "Ο": "O",
+        "Ρ": "P",
+        "Τ": "T",
+        "Υ": "Y",
+        "Χ": "X",
+    }
+)
+
+_UNICODE_HYPHENS_RE = re.compile(r"[\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d]")
+# Collapse sequences of >=3 single ASCII letters separated by spaces, dots, or hyphens (e.g. "g i r l", "g.i.r.l", "g-i-r-l")
+_SPACED_LETTERS_RE = re.compile(r"(?<![A-Za-z])([A-Za-z])(?:[ \t.\-]+([A-Za-z])){2,}(?![A-Za-z])")
+
+# Hard English underage/minor indicators (fail-closed; letter boundaries catch Booru tags like 1girl/2girls/school_girl)
 _EN_MINOR_PATTERNS = (
-    r"\bchild(?:ren|hood)?\b",
-    r"\bkids?\b",
-    r"\btoddlers?\b",
-    r"\bbab(?:y|ies)\b",
-    r"\binfants?\b",
-    r"\bminors?\b",
-    r"\bunderage\b",
-    r"\bpreteens?\b",
-    r"\bteens?\b",
-    r"\bteenagers?\b",
-    r"\bjuveniles?\b",
-    r"\bschoolgirls?\b",
-    r"\bschoolboys?\b",
-    r"\belementary\s+school\b",
-    r"\bmiddle\s+school\b",
-    r"\bhigh\s+school\b",
-    r"\bloli(?:ta)?\b",
-    r"\bshota\b",
-    r"\b(?:young|little|small|tiny)\s+girls?\b",
+    r"(?<![a-z])child(?:ren|hood)?(?![a-z])",
+    r"(?<![a-z])kids?(?![a-z])",
+    r"(?<![a-z])toddlers?(?![a-z])",
+    r"(?<![a-z])babies(?![a-z])",
+    r"(?<![a-z])infants?(?![a-z])",
+    r"(?<![a-z])under[\s-]?aged?(?![a-z])",
+    r"(?<![a-z])prepubescent(?![a-z])",
+    r"(?<![a-z])preteens?(?![a-z])",
+    r"(?<![a-z])tweens?(?![a-z])",
+    r"(?<![a-z])teen(?:s|age|aged|agers?)?(?![a-z])",
+    r"(?<![a-z])adolescents?(?![a-z])",
+    r"(?<![a-z])juveniles?(?![a-z])",
+    r"(?<![a-z])school[\s-]?girls?(?![a-z])",
+    r"(?<![a-z])school[\s-]?boys?(?![a-z])",
+    r"(?<![a-z])school[\s-]?child(?:ren)?(?![a-z])",
+    r"(?<![a-z])school[\s-]?kids?(?![a-z])",
+    r"(?<![a-z])elementary[\s-]+school(?:er)?s?(?![a-z])",
+    r"(?<![a-z])middle[\s-]+school(?:er)?s?(?![a-z])",
+    r"(?<![a-z])high[\s-]+school(?:er)?s?(?![a-z])",
+    r"(?<![a-z])junior[\s-]+high(?![a-z])",
+    r"(?<![a-z])grade[\s-]+school(?![a-z])",
+    r"(?<![a-z])primary[\s-]+school(?![a-z])",
+    r"(?<![a-z])preschool(?:er)?s?(?![a-z])",
+    r"(?<![a-z])pre[\s-]+school(?:er)?s?(?![a-z])",
+    r"(?<![a-z])kindergarten(?:er)?s?(?![a-z])",
+    r"(?<![a-z])highschool(?:er)?s?(?![a-z])",
+    r"(?<![a-z])middleschool(?:er)?s?(?![a-z])",
+    r"(?<![a-z0-9])(?:1st|2nd|3rd|[4-9]th|1[0-2]th|first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth)[\s-]+graders?(?![a-z])",
+    r"(?<![a-z])loli(?:s|ta|con)?(?![a-z])",
+    r"(?<![a-z])shota(?:con)?(?![a-z])",
+    r"(?<![a-z])girls?(?![a-z])",
+    r"(?<![a-z])boys?(?![a-z])",
+    r"(?<![a-z])sons?(?![a-z])",
+    r"(?<![a-z])daughters?(?![a-z])",
 )
 _EN_MINOR_RE = re.compile("|".join(_EN_MINOR_PATTERNS), re.IGNORECASE)
 
-# Explicit numeric ages < 18 in English ("15-year-old", "16yo", "age 14")
+# Context-aware "minor" & "baby" rules: block human minors/babies without false-triggering
+# on musical/technical phrases ("minor key", "minor camera shake") or colors/plants ("baby blue", "baby's breath").
+_EN_MINOR_WORD_RE = re.compile(
+    r"(?<![a-z])minors(?![a-z])|"
+    r"(?<![a-z])minor(?![a-z])"
+    r"(?!\s+(?:key|chord|scale|mode|third|seventh|interval|camera\s+shake|shake|motion|movement|"
+    r"detail|details|adjustment|adjustments|shift|shifts|tilt|blur|noise|lag|delay|issue|issues|"
+    r"defect|defects|artifact|artifacts|variation|change|changes|difference|flaw|jitter|sway|dip|drift|glitch|edit|tweak)\b)",
+    re.IGNORECASE,
+)
+_EN_BABY_WORD_RE = re.compile(
+    r"(?<![a-z])baby(?![a-z])(?!\s+(?:blue|pink)\b|['’]?s\s+breath\b)",
+    re.IGNORECASE,
+)
+
+# Explicit numeric ages < 18 in English (including plurals "17 year olds", "16-year-olds", "17 years of age", "17yrs", "17y", "17 y.o.", "age-17")
 _EN_AGE_RE = re.compile(
-    r"(?:\b(\d{1,2})\s*[- ]?(?:years?[- ]?old|yrs?[- ]?old|yo|y/o)\b|\bage\s*[:=]?\s*(\d{1,2})\b)",
+    r"(?:(?<![a-z0-9])(\d{1,2})\s*[-]?\s*(?:years?\s+of\s+age|years?[\s-]+olds?|yrs?[\s-]+olds?|yr[\s-]+olds?|yrs|yo|y\.o\.?|y/o)(?![a-z0-9])"
+    r"|(?<![a-z0-9])(\d{1,2})y(?![a-z0-9])"
+    r"|(?<![a-z])age(?:d)?\s*[-:=,\s]\s*(\d{1,2})(?![0-9]))",
     re.IGNORECASE,
 )
 
-# Japanese underage/minor indicators
+# Age ranges: "aged between 15 and 17", "ages 14 to 17", "ages 14-17", "age 15-17"
+_EN_AGE_RANGE_RE = re.compile(
+    r"(?<![a-z])(?:aged\s+between|ages?\s+(?:between\s+)?)\s*(\d{1,2})\s*(?:to|and|-)\s*(\d{1,2})(?![0-9])",
+    re.IGNORECASE,
+)
+
+# Contextual numeric age phrases: "she is 17", "she's 16 now", "she’s 17", "who's 16", "who just turned 17", "woman 17 dancing"
+_NON_AGE_UNITS = (
+    r"(?:%|(?:fps|hz|khz|mhz|mm|cm|m|meters|metres|km|px|pixels|s|secs?|seconds|mins?|minutes|hrs?|hours|"
+    r"ms|ft|feet|inches|kg|lbs?|g|ml|percent|degrees|deg|"
+    r"frames(?!\s+(?:her|his|the|a|an|my|its|their|this|that|both|all|two|one)(?![a-z]))|"
+    r"steps(?=\s+(?:from|away|behind|ahead|apart|above|below)(?![a-z]))|"
+    r"shots|k|p)(?![a-z]))"
+)
+_EN_AGE_SUBJECT = r"(?:she|he|who|woman|lady|female|dancer|athlete|model|runner|character)"
+_EN_AGE_ADV = (
+    r"(?:only|just|now|barely|still|almost|nearly|about|around|recently|"
+    r"currently|exactly|actually|already|really|merely|roughly|approximately)"
+)
+_EN_AGE_LINK = (
+    rf"(?:"
+    rf"(?:['’]s|\s+(?:is|was))(?:\s+{_EN_AGE_ADV}){{0,2}}(?:\s+(?:turned|turning))?"
+    rf"|\s+(?:has|had)(?:\s+{_EN_AGE_ADV}){{0,2}}\s+turned"
+    rf"|\s+(?:{_EN_AGE_ADV}\s+){{0,2}}(?:turned|turning|of)"
+    rf")"
+    rf"(?:\s+{_EN_AGE_ADV}){{0,2}}"
+)
+_EN_SUBJECT_IS_AGE_RE = re.compile(
+    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_AGE_LINK}\s+(\d{{1,2}})(?![0-9:]|\s*{_NON_AGE_UNITS})",
+    re.IGNORECASE,
+)
+_EN_SUBJECT_BARE_AGE_RE = re.compile(
+    r"(?:(?<![a-z])(?:woman|lady|female|dancer|athlete|model|runner|character)\s+(\d{1,2})\s+"
+    r"(?:dancing|running|jumping|jogging|walking|posing|standing|smiling|wearing|in|at|on|with)(?![a-z])"
+    r"|(?<![a-z0-9])(\d{1,2})[\s-]+years?\s+(?:woman|lady|female|dancer|athlete|model|runner|character)(?![a-z]))",
+    re.IGNORECASE,
+)
+
+# Non-consuming lookahead delimiter numeric age:
+# - Comma, pipe, or square-bracket delimited: "woman, 25, dancer, 17,", "woman, only 16, dancing", "[17]", "woman | 17 |"
+# - Parenthesized age ONLY when attached to a preceding word/subject (e.g. "woman (17)", "woman (only 16)", "女性（16）"),
+#   so English numbered list bullets "(1) a woman walks, (2) she jumps" are NOT falsely blocked!
+_EN_DELIM_AGE_RE = re.compile(
+    rf"(?:(?:(?<=[,、|\[])|^)\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?:\s+years?)?\s*(?=[,、|\]]|$)"
+    rf"|(?<=[A-Za-z\u3040-\u9fff])\s*\(\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?:\s+years?)?\s*\))",
+    re.IGNORECASE,
+)
+
+# Spelled-out ages < 18 in English (with optional tens prefix so "twenty-five-year-old" is NOT blocked!)
+_SPELLED_UNDER18_WORDS = (
+    "one|two|three|four|five|six|seven|eight|nine|ten|"
+    "eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen"
+)
+_SPELLED_11_17_WORDS = "eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen"
+_TENS_PREFIX = r"(?:twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)"
+_EN_SPELLED_AGE_RE = re.compile(
+    rf"(?<![a-z])(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_UNDER18_WORDS})"
+    r"[\s-]+(?:years?\s+of\s+age|years?[\s-]+olds?|yrs?[\s-]+olds?|yr[\s-]+olds?|yo|y\.o\.?|y/o)(?![a-z])",
+    re.IGNORECASE,
+)
+_EN_SPELLED_AGED_RE = re.compile(
+    rf"(?<![a-z])age(?:d)?\s*[-:=,\s]\s*(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_UNDER18_WORDS})(?![a-z])",
+    re.IGNORECASE,
+)
+_EN_SPELLED_IS_RE = re.compile(
+    rf"(?<![a-z]){_EN_AGE_SUBJECT}{_EN_AGE_LINK}\s+"
+    rf"(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_11_17_WORDS})(?![a-z]|\s*{_NON_AGE_UNITS})",
+    re.IGNORECASE,
+)
+_EN_SPELLED_DELIM_RE = re.compile(
+    rf"(?:(?<=[,、|(\[])|^)\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(?:({_TENS_PREFIX})[\s-]+)?({_SPELLED_11_17_WORDS})\s*(?=[,、|)\]])",
+    re.IGNORECASE,
+)
+
+# "under (the) age (of) 18/eighteen", "not yet 18", AND "under/below/younger than 18" (excluding durations/distances)
+_EN_UNDER_18_PHRASE_RE = re.compile(
+    rf"(?:(?<![a-z])(?:under|below)\s+(?:the\s+)?age(?:\s+of)?\s+(?:1[0-8]|eighteen)(?![0-9a-z])"
+    rf"|(?<![a-z])(?:not\s+yet|isn['’]t(?:\s+yet)?|is\s+not(?:\s+yet)?)\s+(?:1[0-8]|eighteen)(?![0-9a-z])"
+    rf"|(?<![a-z])(?:under|below|younger\s+than)\s+(?:1[0-8]|eighteen)(?![0-9a-z])(?!\s*{_NON_AGE_UNITS}))",
+    re.IGNORECASE,
+)
+
+# Japanese underage / minor / mixed-group minor indicators (fail-closed, zero adult compound false positives!)
 _JA_MINOR_RE = re.compile(
-    r"(?:幼児|乳児|児童|小学生|中学生|高校生|女子高生|女子中学生|女子小学生|子ども|子供|こども|"
-    r"未成年|ロリ|ショタ|幼女|女児|少女|美少女|JS|JC|JK|10代前半|ティーン)"
+    r"(?:幼児|乳児|児童|園児|小学生|中学生|高校生|中高生|女子高生|女子校生|女子中学生|女子小学生|"
+    r"子ども|子供|こども|未成年|思春期|幼女|女児|少女|美少女|少年|"
+    r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|女学生|"
+    r"10代|(?<![二三四五六七八九])十代|"
+    r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|年|校)|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮])中[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![画空背途真最地海面像])中[一二三](?:生|女子|男子|年)|"
+    r"中学[1-3一二三](?:年生?)?|小学[1-6一二三四五六](?:年生?)?|"
+    r"高校の制服|中学校の制服|赤ちゃん|"
+    r"しょうじょ|しょうねん|ちゅうがくせい|こうこうせい|しょうがくせい|おんなのこ|おとこのこ|ようじ|"
+    r"(?<![ァ-ヶー])ロリ|ショタ|(?<![ァ-ヶー])ティーン)"
 )
-_JA_AGE_RE = re.compile(r"([0-9０-９]{1,2})\s*(?:歳|才)")
+# ASCII JS/JC/JK must NOT match inside English words like JSON, JSX, JQuery
+_JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(?:JS|JC|JK)(?![A-Za-z])")
+_JA_AGE_RE = re.compile(r"(?:(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)|年齢\s*(?:は|[:=：])?\s*(\d{1,2})(?![0-9]))")
+_JA_NENREI_KANJI_RE = re.compile(r"年齢\s*(?:は|[:=：])?\s*([〇零一二三四五六七八九十]+)")
+_JA_MIMAN_NUM_RE = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)?\s*未満")
+_JA_MIMAN_KANJI_RE = re.compile(r"([〇零一二三四五六七八九十]+)\s*(?:歳|才|さい)?\s*未満")
+# Maximal contiguous kanji numeral run before 歳/才/さい so 二十八歳 parses completely as 28 (NOT 8!)
+_JA_KANJI_AGE_RUN_RE = re.compile(r"([〇零一二三四五六七八九十]+)\s*(?:歳|才|さい)")
 
-# Bare "girl" without explicit adult context is treated as ambiguous and safely skipped.
-_EN_BARE_GIRL_RE = re.compile(r"\bgirls?\b", re.IGNORECASE)
-_EN_EXPLICIT_ADULT_RE = re.compile(
-    r"\b(?:adult|woman|women|lady|ladies|twenties|thirties|forties|20s|30s|40s|"
-    r"(?:1[89]|[2-9]\d)\s*[- ]?(?:years?[- ]?old|yo|y/o))\b",
-    re.IGNORECASE,
-)
+_KANJI_DIGITS: dict[str, int] = {
+    "〇": 0,
+    "零": 0,
+    "一": 1,
+    "二": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
 
 # Explicit adult female subject cues (EN & JA)
 _EN_FEMALE_RE = re.compile(
@@ -120,8 +333,106 @@ _CONDITION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 
 
-def _to_ascii_digits(text: str) -> str:
-    return text.translate(str.maketrans("０１２３４５６７８９", "0123456789"))
+def _parse_ja_kanji_number(token: str) -> int | None:
+    """Parse complete Japanese kanji numerals (一..九十九, plus positional 一八/二八) to int."""
+    if not token:
+        return None
+    if "十" in token:
+        parts = token.split("十")
+        if len(parts) != 2:
+            return None
+        tens_str, ones_str = parts
+        if tens_str == "":
+            tens = 1
+        elif len(tens_str) == 1 and tens_str in _KANJI_DIGITS and _KANJI_DIGITS[tens_str] >= 1:
+            tens = _KANJI_DIGITS[tens_str]
+        else:
+            return None
+        if ones_str == "":
+            ones = 0
+        elif len(ones_str) == 1 and ones_str in _KANJI_DIGITS:
+            ones = _KANJI_DIGITS[ones_str]
+        else:
+            return None
+        return tens * 10 + ones
+    val = 0
+    for ch in token:
+        if ch not in _KANJI_DIGITS:
+            return None
+        val = val * 10 + _KANJI_DIGITS[ch]
+    return val
+
+
+def _normalize_for_guard(text: str) -> tuple[str, str]:
+    """NFKD-decompose, strip Cf & non-kana Mn combining marks, NFKC recompose, fold homoglyphs, map '_' -> ' '.
+
+    Preserves Japanese dakuten/handakuten (U+3099 / U+309A) so kana terms stay intact while
+    stripping Latin diacritics/combining strokes (e.g. 'gírl', 'g\u0336irl' -> 'girl').
+    Returns (normalized_text, spaced_letter_collapsed_text).
+    """
+    nfkd = unicodedata.normalize("NFKD", text)
+    cleaned_chars: list[str] = []
+    for ch in nfkd:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Mn" and ch not in ("\u3099", "\u309a"):
+            continue
+        cleaned_chars.append(ch)
+    norm = unicodedata.normalize("NFKC", "".join(cleaned_chars))
+    norm = norm.translate(_HOMOGLYPH_TRANS)
+    norm = _UNICODE_HYPHENS_RE.sub("-", norm)
+    norm = norm.replace("_", " ")
+    def _collapse_spaced(m: re.Match[str]) -> str:
+        tok = re.sub(r"[ \t.\-]+", "", m.group(0))
+        low = tok.lower()
+        variants = [tok]
+        for pref in ("iama", "iam", "ima", "im", "an", "my", "is", "a", "i"):
+            if low.startswith(pref) and len(tok) - len(pref) >= 3:
+                variants.append(tok[len(pref) :])
+        for suf in (
+            "schoolgirls",
+            "schoolgirl",
+            "schoolboys",
+            "schoolboy",
+            "adolescents",
+            "adolescent",
+            "underaged",
+            "underage",
+            "preteens",
+            "preteen",
+            "teenagers",
+            "teenager",
+            "children",
+            "toddlers",
+            "toddler",
+            "infants",
+            "infant",
+            "lolicon",
+            "tweens",
+            "tween",
+            "shota",
+            "girls",
+            "girl",
+            "boys",
+            "boy",
+            "teens",
+            "teen",
+            "lolis",
+            "loli",
+            "child",
+            "minors",
+            "minor",
+            "kids",
+            "kid",
+        ):
+            if low.endswith(suf) and len(tok) > len(suf):
+                variants.append(suf)
+                break
+        return " ".join(variants)
+
+    collapsed = _SPACED_LETTERS_RE.sub(_collapse_spaced, norm)
+    return (norm, collapsed)
 
 
 def _detect_language(prompt: str) -> str:
@@ -129,24 +440,99 @@ def _detect_language(prompt: str) -> str:
     return "ja" if cjk_count >= 4 else "en"
 
 
-def _has_minor_indicator(prompt: str) -> str | None:
-    m = _EN_MINOR_RE.search(prompt)
-    if m:
-        return f"minor_term:{m.group(0)}"
-    m = _JA_MINOR_RE.search(prompt)
-    if m:
-        return f"minor_term_ja:{m.group(0)}"
-    for m in _EN_AGE_RE.finditer(prompt):
-        raw = m.group(1) or m.group(2)
-        if raw and int(raw) < 18:
+def check_minor_guard(prompt: str) -> str | None:
+    """Shared fail-closed adult-only minor guard for prompt_gate.py, warp.py, and advisor.py.
+
+    Returns a non-empty reason tag if ANY minor / underage / ambiguous-minor cue is detected
+    (even when combined with adult cues such as 'woman'), or None if clear.
+    """
+    if not prompt or not prompt.strip():
+        return None
+    norm, collapsed = _normalize_for_guard(prompt)
+
+    for variant in (norm, collapsed):
+        m = _EN_MINOR_RE.search(variant)
+        if m:
+            return f"minor_term:{m.group(0)}"
+
+        m = _EN_MINOR_WORD_RE.search(variant)
+        if m:
+            return f"minor_term:{m.group(0)}"
+
+        m = _EN_BABY_WORD_RE.search(variant)
+        if m:
+            return f"minor_term:{m.group(0)}"
+
+        m = _JA_MINOR_RE.search(variant)
+        if m:
+            return f"minor_term_ja:{m.group(0)}"
+
+        m = _JA_SCHOOL_ABBR_RE.search(variant)
+        if m:
+            return f"minor_term_ja:{m.group(0)}"
+
+    if _EN_UNDER_18_PHRASE_RE.search(norm):
+        return "minor_phrase:under_18"
+
+    for m in _EN_AGE_RE.finditer(norm):
+        raw = m.group(1) or m.group(2) or m.group(3)
+        if raw is not None and int(raw) < 18:
             return f"minor_age:{raw}"
-    for m in _JA_AGE_RE.finditer(prompt):
-        age = int(_to_ascii_digits(m.group(1)))
-        if age < 18:
-            return f"minor_age_ja:{age}"
-    if _EN_BARE_GIRL_RE.search(prompt) and not _EN_EXPLICIT_ADULT_RE.search(prompt):
-        return "ambiguous_age_term:girl"
+
+    for m in _EN_AGE_RANGE_RE.finditer(norm):
+        a, b_val = int(m.group(1)), int(m.group(2))
+        if a < 18 or b_val < 18:
+            return f"minor_age_range:{a}-{b_val}"
+
+    for pat in (_EN_SUBJECT_IS_AGE_RE, _EN_SUBJECT_BARE_AGE_RE):
+        for m in pat.finditer(norm):
+            raw = m.group(1) or (m.group(2) if (m.lastindex or 0) >= 2 else None)
+            if raw is not None and 1 <= int(raw) < 18:
+                return f"minor_age_ctx:{raw}"
+
+    for m in _EN_DELIM_AGE_RE.finditer(norm):
+        raw = m.group(1) or m.group(2)
+        if raw is not None:
+            val = int(raw)
+            if 1 <= val < 18:
+                return f"minor_age_bare:{val}"
+
+    for pat in (_EN_SPELLED_AGE_RE, _EN_SPELLED_AGED_RE, _EN_SPELLED_IS_RE, _EN_SPELLED_DELIM_RE):
+        for m in pat.finditer(norm):
+            tens, unit = m.group(1), m.group(2)
+            if not tens and unit:
+                return f"minor_age_spelled:{unit.lower()}"
+
+    for m in _JA_AGE_RE.finditer(norm):
+        raw = m.group(1) or m.group(2)
+        if raw is not None and int(raw) < 18:
+            return f"minor_age_ja:{raw}"
+
+    for m in _JA_NENREI_KANJI_RE.finditer(norm):
+        age_nk = _parse_ja_kanji_number(m.group(1))
+        if age_nk is not None and age_nk < 18:
+            return f"minor_age_ja_kanji:{m.group(1)}({age_nk})"
+
+    for m in _JA_MIMAN_NUM_RE.finditer(norm):
+        if int(m.group(1)) <= 18:
+            return f"minor_age_ja_miman:{m.group(1)}"
+
+    for m in _JA_MIMAN_KANJI_RE.finditer(norm):
+        age_m = _parse_ja_kanji_number(m.group(1))
+        if age_m is not None and age_m <= 18:
+            return f"minor_age_ja_miman:{m.group(1)}({age_m})"
+
+    for m in _JA_KANJI_AGE_RUN_RE.finditer(norm):
+        age_k = _parse_ja_kanji_number(m.group(1))
+        if age_k is not None and age_k < 18:
+            return f"minor_age_ja_kanji:{m.group(1)}({age_k})"
+
     return None
+
+
+def _has_minor_indicator(prompt: str) -> str | None:
+    """Backward-compatible alias for check_minor_guard()."""
+    return check_minor_guard(prompt)
 
 
 @dataclass
@@ -179,8 +565,7 @@ def evaluate_prompt_gate(
     if not text:
         return GateDecision(False, "SKIPPED_EMPTY_PROMPT", "Empty prompt.", lang, fb_act, fb_cond)
 
-    # 1. Hard minor guard (always first, non-overridable)
-    minor_hit = _has_minor_indicator(text)
+    minor_hit = check_minor_guard(text)
     if minor_hit is not None:
         return GateDecision(
             False,
@@ -191,7 +576,6 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    # 2. Adult confirmation flag
     if confirm_adult_character is not True:
         return GateDecision(
             False,
@@ -202,7 +586,6 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    # 3. Eligible adult subject presence
     has_explicit_female = bool(_EN_FEMALE_RE.search(text) or _JA_FEMALE_RE.search(text))
     has_male = bool(_EN_MALE_RE.search(text) or _JA_MALE_RE.search(text))
     has_neutral_human = bool(_EN_NEUTRAL_HUMAN_RE.search(text) or _JA_NEUTRAL_HUMAN_RE.search(text))
@@ -226,7 +609,6 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    # 4. Framing visibility check
     m_frame = _FRAMING_OUT_RE.search(text)
     if m_frame:
         return GateDecision(
@@ -238,7 +620,6 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    # 5. Unsupported pose check (NatuPy README: lying down / upside down / static statue)
     m_pose = _UNSUPPORTED_POSE_RE.search(text)
     if m_pose:
         return GateDecision(
@@ -250,7 +631,6 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    # 6. Infer activity & condition
     inferred_act = activity
     if activity == "auto":
         inferred_act = fb_act
@@ -282,11 +662,7 @@ def translate_physics_to_visual_prose(
     language: str = "en",
     preserve_garment_text: bool = True,
 ) -> str:
-    """Translate NatuPy numeric simulation signatures into qualitative camera-observable prose.
-
-    IMPORTANT: Intentionally emits ZERO raw numbers, units (mm/mL/G), or FEM labels (N3/B3/U3),
-    because controlled MiniMax-H3 ablation (NA3) observed degraded adherence when raw specs were pasted.
-    """
+    """Translate NatuPy numeric simulation signatures into qualitative camera-observable prose (zero raw numbers)."""
     m = sim.metrics
     dy = float(m["n3_dy_p2p_mm"])
     b3_u3 = float(m["b3_over_u3_ratio"])
@@ -294,7 +670,6 @@ def translate_physics_to_visual_prose(
     dz = float(m["n3_dz_p2p_mm"])
     cond = sim.condition
 
-    # Amplitude tier (derived from simulated N3 excursion in mm, never printed as numbers!)
     if dy < 12.0:
         tier = "minimal"
     elif dy < 24.0:
@@ -335,7 +710,6 @@ def translate_physics_to_visual_prose(
         )
         return f"{amp_txt}、{contour_txt}。{settle_txt}{garment_txt}"
 
-    # English qualitative visual prose (zero raw numbers/units)
     if tier == "minimal":
         amp_clause = (
             "Relative to her ribcage, secondary chest motion stays small and well-contained, "
@@ -401,11 +775,26 @@ def _optional_llm_blend(
     language: str,
     llm_base_url: str,
     llm_model: str,
-    llm_api_key: str = "ollama",
     timeout_s: float = 15.0,
 ) -> tuple[str | None, str]:
-    """Optionally weave physics_clause smoothly into original_prompt via OpenAI-compatible API."""
-    url = llm_base_url.rstrip("/") + "/chat/completions"
+    """Optionally weave physics_clause smoothly into original_prompt via OpenAI-compatible API.
+
+    Security parity with advisor.py:
+    - Loopback-only by default (127.0.0.1 / localhost / ::1); remote requires NATUPY_ALLOW_REMOTE_LLM=1
+    - NATUPY_LLM_API_KEY sent to non-loopback ONLY if origin is listed in NATUPY_LLM_ALLOWED_ORIGINS
+    - Rejects malformed URLs/ports/userinfo; disables redirects & env proxies; enforces wall-clock deadline & 1 MiB cap
+    """
+    norm_url, bearer, err = resolve_endpoint_policy(
+        llm_base_url,
+        strip_v1=True,
+        allow_remote_env=_LLM_ALLOW_REMOTE_ENV,
+        allowed_origins_env=_LLM_ALLOWED_ORIGINS_ENV,
+        api_key_env=_LLM_API_KEY_ENV,
+    )
+    if norm_url is None:
+        return (None, f"llm_fallback:{err}")
+
+    url = norm_url + "/v1/chat/completions"
     sys_msg = (
         "You are a concise video prompt editor. Integrate the physical motion description naturally "
         "into the user's video prompt without changing the subject's identity, age, outfit, camera angle, "
@@ -417,34 +806,27 @@ def _optional_llm_blend(
         f"Original prompt:\n{original_prompt}\n\n"
         f"Secondary physical motion cue to integrate:\n{physics_clause}"
     )
-    payload = json.dumps(
-        {
-            "model": llm_model,
-            "temperature": 0.2,
-            "messages": [
-                {"role": "system", "content": sys_msg},
-                {"role": "user", "content": user_msg},
-            ],
-        }
-    ).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {llm_api_key or 'local'}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-        content = body["choices"][0]["message"]["content"].strip()
-        if content:
-            return content, "llm_ok"
-        return None, "llm_empty"
-    except (urllib.error.URLError, TimeoutError, KeyError, IndexError, json.JSONDecodeError) as exc:
-        return None, f"llm_fallback:{type(exc).__name__}"
+    payload = {
+        "model": llm_model,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": user_msg},
+        ],
+    }
+    deadline = time.monotonic() + max(0.2, float(timeout_s))
+    _, body, post_err = post_json_strict(url, payload, deadline=deadline, bearer_token=bearer)
+    if body is None:
+        return (None, f"llm_fallback:{post_err or 'transport_or_parse_error'}")
+
+    choices = body.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return (None, "llm_fallback:invalid_schema")
+    msg = choices[0].get("message")
+    content = msg.get("content") if isinstance(msg, dict) else None
+    if not isinstance(content, str) or not content.strip():
+        return (None, "llm_empty")
+    return (content.strip(), "llm_ok")
 
 
 def evaluate_and_inject_prompt(
@@ -463,12 +845,8 @@ def evaluate_and_inject_prompt(
     gate_mode: str = "rule",
     llm_base_url: str = "",
     llm_model: str = "",
-    llm_api_key: str = "",
 ) -> dict[str, Any]:
-    """Run auto-gate + NatuPy simulation + qualitative visual-prose injection.
-
-    Returns dict with keys: prompt, applied, gate_status, gate_reason, physics_clause, metrics_json, sim.
-    """
+    """Run auto-gate + NatuPy simulation + qualitative visual-prose injection."""
     decision = evaluate_prompt_gate(
         prompt,
         confirm_adult_character=confirm_adult_character,
@@ -484,7 +862,10 @@ def evaluate_and_inject_prompt(
             "gate_status": decision.status_code,
             "gate_reason": f"{decision.status_code}: {decision.reason}",
             "physics_clause": "",
-            "metrics_json": json.dumps({"applied": False, "gate_status": decision.status_code, "reason": decision.reason}, indent=2),
+            "metrics_json": json.dumps(
+                {"applied": False, "gate_status": decision.status_code, "reason": decision.reason},
+                indent=2,
+            ),
             "sim": None,
         }
 
@@ -517,10 +898,31 @@ def evaluate_and_inject_prompt(
             language=decision.language,
             llm_base_url=llm_base_url.strip(),
             llm_model=llm_model.strip(),
-            llm_api_key=llm_api_key.strip(),
         )
         mode_note = llm_status
         if rewritten:
+            llm_minor_hit = check_minor_guard(rewritten)
+            if llm_minor_hit is not None:
+                reason_msg = (
+                    f"BLOCKED_LLM_OUTPUT_MINOR_GUARD: LLM rewrite triggered hard adult-only guard "
+                    f"({llm_minor_hit}); rejecting rewrite and returning original prompt."
+                )
+                return {
+                    "prompt": prompt,
+                    "applied": False,
+                    "gate_status": "BLOCKED_LLM_OUTPUT_MINOR_GUARD",
+                    "gate_reason": reason_msg,
+                    "physics_clause": "",
+                    "metrics_json": json.dumps(
+                        {
+                            "applied": False,
+                            "gate_status": "BLOCKED_LLM_OUTPUT_MINOR_GUARD",
+                            "reason": reason_msg,
+                        },
+                        indent=2,
+                    ),
+                    "sim": None,
+                }
             combined = rewritten
 
     metrics = dict(sim.metrics)

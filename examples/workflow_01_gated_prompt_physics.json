@@ -1,6 +1,6 @@
 {
   "last_node_id": 4,
-  "last_link_id": 3,
+  "last_link_id": 2,
   "nodes": [
     {
       "id": 1,
@@ -23,7 +23,7 @@
         400.0,
         "auto",
         "auto",
-        true,
+        false,
         1.0,
         1.0,
         "interpolate",
@@ -31,7 +31,6 @@
         "walk",
         true,
         "rule",
-        "",
         "",
         ""
       ]
@@ -56,7 +55,7 @@
         "jump_rope",
         124,
         24.0,
-        true,
+        false,
         1.0,
         1.0,
         "L",
@@ -105,7 +104,7 @@
   ],
   "groups": [
     {
-      "title": "ComfyUI-NatuPy: Auto-Gated Prompt Physics + Motion Preview (Wire Node 1 'prompt' into your T2V text encoder)",
+      "title": "ComfyUI-NatuPy v0.2: Auto-Gated Prompt Physics + Dual-Side Motion Preview (Enable confirm_adult_character after verifying adult character subject)",
       "bounding": [40, 60, 1340, 880],
       "color": "#2a486b"
     }

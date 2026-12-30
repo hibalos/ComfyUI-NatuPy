@@ -2,40 +2,42 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など全般）へ組み込むカスタムノードパックです。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.0`・全 7 ノード）です。
 
-> **対象範囲と注意事項**
-> - **成人キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。全ノードで `confirm_adult_character=True` の明示確認が必要であり、プロンプト自動ゲートには未成年・年齢曖昧語を強制素通りさせるガードを内蔵しています。
-> - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品の性能根拠には使用できません。NatuPy 本体の仕様上、`sports` 条件は激しい走行で揺れが小さく出すぎる傾向があり、FEM 比較済みは `softness=1.0, damping=1.0` のみです。
-
----
-
-## 主な特徴（自動判定＋元プロンプトを壊さない mL 物理再現）
-
-1. **人物・画角・年齢の自動判定（`NatuPyPromptGateAndInject`）**：
-   - 日英プロンプトをゼロ VRAM・1 ms 未満で解析し、**未成年関連語／風景・動物・物体のみ／目元・手元・背面のみ／仰向け・逆立ち** などの対象外プロンプトは **一切改変せず素通り（`applied=False`）** します。
-   - 対象となる成人人物プロンプトでは、指定 `mL`（`100.0〜984.55 mL`）で NatuPy を実計算し、**生数値・数式（`mm / mL / G / FEM`）を一切書かずに** カメラ描写・布地のしわ・慣性遅れの映像言語へ自動翻訳して結合します（生数値を貼ると動画モデルの追従が崩れる検証結果に基づく設計）。
-   - `applied (BOOLEAN)` 出力を `NatuPyPhysicsWarpV2V.enable_gate` に繋ぐことで、V2V ワープ側も連動して自動スキップできます。
-2. **元プロンプトを壊さずに `mL` 差を再現する 2 段階セルフ・リファイン V2V（`NatuPyPhysicsWarpV2V`）**：
-   - **動画入力時（`B >= 3` フレーム）**：Stage 1 でユーザーのプロンプト通りに生成した動画を受け取り、その動画自身の胸郭移動をサブピクセル追跡 → 60Hz 以上へアップサンプルして NatuPy へ入力 → **可動 12 点＋固定アンカー 19 点の局所 2D 薄板スプライン（TPS）ワープ** を胸部マスク内だけに適用します。
-   - 出力される `images` とソフトな **`bust_mask`** をそのまま Stage 2 低デノイズ V2V（`denoise 0.35〜0.65`）へ **元のプロンプトのまま** 渡すことで、キャラクター・服装・背景・手足・音声（Stage 1 音声保持）を壊さずに指定 `mL` の物理応答だけを載せられます。
-   - **静止画入力時（`B == 1` フレーム）**：1 枚の参照画像から GrabCut＋胸郭移動＋NatuPy TPS ワープによる `N` フレームのキャンバス動画を生成します。
-   - **4 段階の自動領域検出**：① OpenPose / DWPose の `POSE_KEYPOINT` JSON → ② OpenCV Haar 正面/横顔カスケード → ③ 依存ゼロの肌領域＋体幹コントラスト推定 → ④ 手動正規化座標（`roi_mode="manual"`）に対応し、横向き（右/左）と正面の両方をサポートします。
+> **対象範囲と安全ガイドライン**
+> - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須であり、実在人物の無断加工ではなく AI 生成・CG・アニメキャラクター用途に限定されます。
+> - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` の LLM 出力再検査を含む）と `NatuPyPhysicsWarpV2V` の双方で共通ガード `check_minor_guard` を実行し、18 歳未満の数字／英語スペル年齢・ハイフン付き学校表現・成人語併記時の混合未成年語を強制ブロックします。
+> - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品性能の根拠には使用できません。
 
 ---
 
-## 同梱ノード一覧（カテゴリ：`NatuPy/Physics`）
+## v0.2 アーキテクチャ（デフォルト純 2.5D ワープ ＋ 損傷時のみ遅延 Stage-2 修復）
 
-- **`NatuPy: Physics Simulator (mL)`**（`NatuPySimulate`）：`100.0〜984.55 mL` の任意値を NatuPy 公式 9 バケットへ補間（`interpolate` / `nearest` / `strict`）して 120 Hz で計算。
-- **`NatuPy: Auto-Gated Prompt Physics (Text)`**（`NatuPyPromptGateAndInject`）：日英自動判定ゲート＋生数値ゼロの映像言語翻訳（任意でローカル LLM 整形にも対応）。
-- **`NatuPy: Physics Warp V2V (Self-Refine / Canvas)`**（`NatuPyPhysicsWarpV2V`）：動画セルフ・リファイン追跡ワープ＆静止画キャンバス生成＋`bust_mask`・デバッグ可視化出力。
-- **`NatuPy: Motion Waveform Preview`**（`NatuPyMotionPreview`）：`matplotlib` 不要の 3 段波形プレビュー（胸郭 `Y`・`N3/U3/B3 dY`・前方 `dZ`）を `PreviewImage` 向けに描画。
-
-![NatuPy 波形プレビュー例（450 mL 補間・none・縄跳び）](docs/motion_preview_example.png)
+1. **ショット分割・両側シミュレーション・高速正規化 TPS ワープ**：
+   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、複数人物時のフェイルクローズド判定（`target_track < 0` で自動スキップ）、横向きでも崩れない垂直基準の `px_per_mm`、連続 `yaw(t)`、腕上げガード、カメラ補償 3D 胸郭ドライブ、SNR ゲート付き既存揺れ観測、遮蔽マスク（外部 `MASK` または内蔵前腕カプセル＋DIS 外れ値）を出力します。
+   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、横向き速度を `R(yaw)^T` で前後 `drive[2]` へ正しく回転（カメラ側乳房のみ描画、正面・斜めは両側独立投影）。事前計算した正規化 TPS 基底＋変位場テーパリング（アルファ二重輪郭なし）＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム（`warp_mode="residual"`）＋静止デッドバンド（ビット同一素通り）を適用します。
+2. **損傷駆動の遅延（Lazy）Stage-2 合成（`NatuPyCompositeStage2`）**：
+   - `needs_stage2` は固定ピクセル閾値ではなく、**実際のワープ損傷**（`det J` クランプ発生・遮蔽解除ホール面積 `> 4%`・横顔シルエット破綻・静止画キャンバス `B == 1`）時のみ `True` になります。
+   - `NatuPyCompositeStage2` は ComfyUI の `check_lazy_status` により `needs_stage2=False` 時は Stage-2 V2V 枝を実行せずスキップします。実行時はマスク外縁リングの低周波色合わせ後に `1x` 等倍合成し、背景・遮蔽物を一切汚しません。（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください。）
+3. **任意のゼロ VRAM セマンティックアドバイザー（`NatuPySemanticAdvisor`）**：
+   - 標準ライブラリ `urllib.request` のみで動作（依存追加ゼロ・重み同梱ゼロ・リダイレクト/プロキシ無効・1 MiB 応答上限・既定は `127.0.0.1` ループバック限定、トークン等はサーバー側環境変数 `NATUPY_ADVISOR_API_KEY` / `NATUPY_ALLOW_REMOTE_ADVISOR=1` 経由）。
+   - **単調拒否（`final = min(rules, advice)`）** のみ許可：鎧／厚手コート・非生物・低閾値安全拒否を衣服判定より先に独立評価して保持し、衣服可動域の縮小（`sports` / `bra` / `bikini` のみ、`none` は決して推定しない）、接触遮蔽時の慎重フェード切替のみ行い、未起動時はルール結果へ無劣化フォールバックします。
 
 ---
 
-## インストール
+## 同梱 7 ノード（カテゴリ：`NatuPy/Physics`）
+
+- **`NatuPySimulate`**：両側（`L`＋`R`）対応の NatuPy `mL` 物理シミュレーター（`100.0〜984.55 mL`）。
+- **`NatuPyPromptGateAndInject`**：日英自動判定ゲート（共通未成年ガード＋LLM 出力再検査）＋生数値ゼロの映像言語翻訳。
+- **`NatuPyTrackAndAnalyze`**：ショット分割・複数人物保護・カメラ補償・連続 `yaw`・既存揺れ観測・遮蔽マスク解析。
+- **`NatuPySemanticAdvisor`**：任意の外付け軽量 VLM/LLM アドバイザー（`d1-2B` `/v1/systemone`・OpenAI 互換 `/v1/chat/completions`・`auto`）。
+- **`NatuPyPhysicsWarpV2V`**：両側正規化 TPS ワープ、`det J >= 0.2` ガード、ハイブリッド遮蔽リマップ、`bust_mask`＋`latent_mask`・`needs_stage2` 出力。
+- **`NatuPyCompositeStage2`**：ComfyUI Lazy 対応の `1x` Stage-2 色合わせ合成ノード。
+- **`NatuPyMotionPreview`**：Pure-OpenCV 3 段波形プレビュー描画ノード。
+
+---
+
+## インストールと任意の CPU `d1-2B` 連携
 
 ```bash
 cd ComfyUI/custom_nodes
@@ -44,17 +46,14 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-*(Windows Portable 版 ComfyUI では `..\..\..\python_embeded\python.exe -m pip install -r requirements.txt` を実行してください。)*
-
-再起動後、ノードメニューの **`NatuPy/Physics`** から利用できます。作例ワークフローは `examples/` 配下の 2 本を ComfyUI へドラッグ＆ドロップしてください。
-
----
-
-## MiniMax-H3 / `tela` Canvas V2V 併用時の音声ヒント
-
-MiniMax-H3 の `--canvas` 途中デノイズ（`denoise 0.58〜0.72`）で無音キャンバスから同時に音声生成（`--audio generate`）を行うと持続うなり音が出る場合があります。
-- **2 段階セルフ・リファイン**：Stage 1 動画のクリーン音声を保持して Stage 2 映像へ再多重化してください。
-- **静止画キャンバス**：Pass 1 を `--audio none` で生成し、Pass 2 で `tela --dub`（映像無劣化コピー＋音声再生成）を実行すると解消します。
+任意で `NatuPySemanticAdvisor` に **`LiquidAI/d1-2B`** を CPU のみ（動画生成用 GPU VRAM 消費ゼロ）で接続する場合：
+```bash
+llama-server -m d1-2B.gguf --mmproj d1-2B-mmproj.gguf \
+  -ngl 0 --no-mmproj-offload -b 8192 -ub 8192 --host 127.0.0.1 --port 8080
+```
+- サーバー側環境変数（ワークフロー JSON へ秘匿鍵を保存しません）：`NATUPY_ADVISOR_API_KEY`・`NATUPY_LLM_API_KEY`・`NATUPY_ALLOW_REMOTE_ADVISOR=1`・`NATUPY_ALLOW_REMOTE_LLM=1`・`NATUPY_ADVISOR_ALLOWED_ORIGINS`・`NATUPY_LLM_ALLOWED_ORIGINS`（非ループバックへ認証ヘッダを送る場合は明示的なオリジン許可リストが必要）。
+- **外部モデルライセンス注記**：`LiquidAI/d1-2B` 等の重みは本リポジトリには同梱・自動ダウンロードされません。別途ご利用の際は **LFM Open License v1.0** の条件をご確認ください。
+- 作例ワークフローは `examples/` 配下に 3 本（プロンプト連携・標準 Track→Warp→Lazy Stage-2・`d1-2B` アドバイザー連携）同梱しています。
 
 ---
 

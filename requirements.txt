@@ -1,4 +1,4 @@
 numpy>=1.24.0
 scipy>=1.11.0
-opencv-python>=4.8.0
-NatuPy @ git+https://github.com/mino-minomushi/NatuPy.git
+opencv-python>=4.8.0,<5.0.0
+NatuPy @ git+https://github.com/mino-minomushi/NatuPy.git@dfc65a6

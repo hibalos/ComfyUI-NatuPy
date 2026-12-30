@@ -1,12 +1,22 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.2.0 (7 nodes)."""
 
 from __future__ import annotations
 
+import json
+import os
 from typing import Any
 
 import numpy as np
 
 try:
+    from .natupy_comfy.advisor import (
+        AdvisorResult,
+        apply_monotonic_advice,
+        neutral_advice,
+        query_semantic_advisor,
+        select_advisor_frame_indices,
+    )
+    from .natupy_comfy.composite import composite_stage2_frames
     from .natupy_comfy.physics import (
         ACTIVITIES,
         CONDITIONS,
@@ -16,9 +26,23 @@ try:
         render_motion_plot,
         simulate_from_activity,
     )
-    from .natupy_comfy.prompt_gate import evaluate_and_inject_prompt
-    from .natupy_comfy.warp import warp_still_image_canvas, warp_video_self_refine
+    from .natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
+    from .natupy_comfy.tracker import TrackAnalysisResult, analyze_video_track
+    from .natupy_comfy.warp import (
+        VAE_STRIDES,
+        WARP_MODES,
+        warp_still_image_canvas,
+        warp_video_self_refine,
+    )
 except ImportError:  # pragma: no cover - direct top-level import
+    from natupy_comfy.advisor import (
+        AdvisorResult,
+        apply_monotonic_advice,
+        neutral_advice,
+        query_semantic_advisor,
+        select_advisor_frame_indices,
+    )
+    from natupy_comfy.composite import composite_stage2_frames
     from natupy_comfy.physics import (
         ACTIVITIES,
         CONDITIONS,
@@ -28,13 +52,22 @@ except ImportError:  # pragma: no cover - direct top-level import
         render_motion_plot,
         simulate_from_activity,
     )
-    from natupy_comfy.prompt_gate import evaluate_and_inject_prompt
-    from natupy_comfy.warp import warp_still_image_canvas, warp_video_self_refine
+    from natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
+    from natupy_comfy.tracker import TrackAnalysisResult, analyze_video_track
+    from natupy_comfy.warp import (
+        VAE_STRIDES,
+        WARP_MODES,
+        warp_still_image_canvas,
+        warp_video_self_refine,
+    )
 
 try:
     import torch  # type: ignore
 except ImportError:
     torch = None  # Allows CPU-only unit tests without torch
+
+# Sentinel distinguishing an UNCONNECTED optional lazy input from a LINKED pending input (None)
+_UNCONNECTED = object()
 
 
 def _images_to_numpy(images: Any) -> np.ndarray:
@@ -49,6 +82,34 @@ def _images_to_numpy(images: Any) -> np.ndarray:
     return np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32, copy=False)
 
 
+def _slice_single_frame_to_numpy(images: Any, frame_idx: int) -> np.ndarray:
+    """Extract only one frame to CPU float32 numpy without copying the whole video tensor."""
+    if torch is not None and isinstance(images, torch.Tensor):
+        f = images[frame_idx] if images.ndim == 4 else images
+        arr = f.detach().to("cpu", dtype=torch.float32).numpy()
+    else:
+        arr = np.asarray(images[frame_idx] if np.ndim(images) == 4 else images, dtype=np.float32)
+    return np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32, copy=False)
+
+
+def _batch_frame_count(images: Any) -> int:
+    shape = getattr(images, "shape", None)
+    if shape is not None:
+        return int(shape[0]) if len(shape) == 4 else 1
+    arr = np.asarray(images)
+    return int(arr.shape[0]) if arr.ndim == 4 else 1
+
+
+def _mask_to_numpy(mask: Any) -> np.ndarray | None:
+    if mask is None:
+        return None
+    if torch is not None and isinstance(mask, torch.Tensor):
+        arr = mask.detach().to("cpu", dtype=torch.float32).numpy()
+    else:
+        arr = np.asarray(mask, dtype=np.float32)
+    return np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False)
+
+
 def _numpy_to_images(arr: np.ndarray) -> Any:
     out = np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32)
     return torch.from_numpy(out) if torch is not None else out
@@ -60,119 +121,36 @@ def _numpy_to_mask(arr: np.ndarray) -> Any:
 
 
 class NatuPySimulate:
-    """Run NatuPy adult FEM-fitted secondary chest physics simulation for a target volume in mL."""
+    """Run dual-side NatuPy adult FEM-fitted secondary chest physics simulation for a target volume in mL."""
 
     CATEGORY = "NatuPy/Physics"
     DESCRIPTION = (
-        "Simulates adult secondary chest surface displacement (19 points) using NatuPy "
+        "Simulates adult secondary chest surface displacement (19 points, both L & R sides) using NatuPy "
         "for any volume between 100.0 and 984.55 mL."
     )
     RETURN_TYPES = ("NATUPY_MOTION", "STRING", "STRING")
     RETURN_NAMES = ("motion", "metrics_json", "summary")
-    OUTPUT_TOOLTIPS = (
-        "Simulated NatuPy motion payload for NatuPyMotionPreview or NatuPyPhysicsWarpV2V.",
-        "JSON metrics including N3 dY/dZ, B3/U3 ratio, effective G, and FEM bucket status.",
-        "Human-readable summary of the simulated physics response.",
-    )
     FUNCTION = "simulate"
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
         return {
             "required": {
-                "volume_ml": (
-                    "FLOAT",
-                    {
-                        "default": 400.0,
-                        "min": MIN_VOLUME_ML,
-                        "max": MAX_VOLUME_ML,
-                        "step": 5.0,
-                        "tooltip": "Single-side breast volume in mL (100.0 to 984.55 mL).",
-                    },
-                ),
-                "condition": (
-                    list(CONDITIONS),
-                    {
-                        "default": "bra",
-                        "tooltip": "Support condition: bra, none, sports, or bikini.",
-                    },
-                ),
-                "activity": (
-                    list(ACTIVITIES),
-                    {
-                        "default": "jump_rope",
-                        "tooltip": "Synthetic thorax motion driver.",
-                    },
-                ),
-                "frames": (
-                    "INT",
-                    {"default": 124, "min": 8, "max": 600, "step": 1},
-                ),
-                "fps": (
-                    "FLOAT",
-                    {"default": 24.0, "min": 8.0, "max": 120.0, "step": 0.5},
-                ),
-                "confirm_adult_character": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": "Required: confirm subject is an adult character (NatuPy is for adult bodies only).",
-                    },
-                ),
+                "volume_ml": ("FLOAT", {"default": 400.0, "min": MIN_VOLUME_ML, "max": MAX_VOLUME_ML, "step": 5.0}),
+                "condition": (list(CONDITIONS), {"default": "bra"}),
+                "activity": (list(ACTIVITIES), {"default": "jump_rope"}),
+                "frames": ("INT", {"default": 124, "min": 8, "max": 600, "step": 1}),
+                "fps": ("FLOAT", {"default": 24.0, "min": 8.0, "max": 120.0, "step": 0.5}),
+                "confirm_adult_character": ("BOOLEAN", {"default": False}),
             },
             "optional": {
-                "softness": (
-                    "FLOAT",
-                    {
-                        "default": 1.0,
-                        "min": 1.0,
-                        "max": 2.0,
-                        "step": 0.05,
-                        "tooltip": "1.0 is FEM-standard; >1.0 amplifies sway for visual tuning.",
-                    },
-                ),
-                "damping": (
-                    "FLOAT",
-                    {
-                        "default": 1.0,
-                        "min": 0.25,
-                        "max": 1.0,
-                        "step": 0.05,
-                        "tooltip": "1.0 is FEM-standard; smaller values prolong rebound settle.",
-                    },
-                ),
+                "softness": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 2.0, "step": 0.05}),
+                "damping": ("FLOAT", {"default": 1.0, "min": 0.25, "max": 1.0, "step": 0.05}),
                 "side": (["L", "R"], {"default": "L"}),
-                "volume_mode": (
-                    ["interpolate", "nearest", "strict"],
-                    {
-                        "default": "interpolate",
-                        "tooltip": "How to map arbitrary mL values to NatuPy's 9 official FEM buckets.",
-                    },
-                ),
-                "sim_fps": (
-                    "INT",
-                    {
-                        "default": 120,
-                        "min": 60,
-                        "max": 240,
-                        "step": 12,
-                        "tooltip": "Internal physics integration rate (>=60 Hz recommended by NatuPy).",
-                    },
-                ),
-                "frequency_hz": (
-                    "FLOAT",
-                    {
-                        "default": 0.0,
-                        "min": 0.0,
-                        "max": 5.0,
-                        "step": 0.1,
-                        "tooltip": "0.0 uses activity default cadence (e.g., 2.0 Hz for jump_rope).",
-                    },
-                ),
-                "amplitude_scale": (
-                    "FLOAT",
-                    {"default": 1.0, "min": 0.1, "max": 2.0, "step": 0.05},
-                ),
+                "volume_mode": (["interpolate", "nearest", "strict"], {"default": "interpolate"}),
+                "sim_fps": ("INT", {"default": 120, "min": 60, "max": 240, "step": 12}),
+                "frequency_hz": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 5.0, "step": 0.1}),
+                "amplitude_scale": ("FLOAT", {"default": 1.0, "min": 0.1, "max": 2.0, "step": 0.05}),
             },
         }
 
@@ -217,17 +195,10 @@ class NatuPyPromptGateAndInject:
     DESCRIPTION = (
         "Automatically detects whether a prompt depicts an eligible adult human upper body in motion, "
         "runs NatuPy for the target mL, and injects qualitative visual-language motion cues without "
-        "raw numbers or equations. Safely passes non-human, out-of-frame, or underage prompts through unchanged."
+        "raw numbers or equations. Optional rule_plus_llm reads bearer token solely from NATUPY_LLM_API_KEY env var."
     )
     RETURN_TYPES = ("STRING", "BOOLEAN", "STRING", "STRING", "STRING")
     RETURN_NAMES = ("prompt", "applied", "gate_reason", "physics_clause", "metrics_json")
-    OUTPUT_TOOLTIPS = (
-        "Enhanced prompt (or verbatim original prompt if the automatic gate skipped).",
-        "True when NatuPy physics was applied; wire into NatuPyPhysicsWarpV2V.enable_gate.",
-        "Human-readable explanation of why the gate applied or skipped.",
-        "Standalone generated visual motion clause (empty if skipped).",
-        "Structured JSON telemetry for the simulation and gate decision.",
-    )
     FUNCTION = "process_prompt"
 
     @classmethod
@@ -235,31 +206,10 @@ class NatuPyPromptGateAndInject:
         return {
             "required": {
                 "prompt": ("STRING", {"multiline": True, "default": ""}),
-                "volume_ml": (
-                    "FLOAT",
-                    {"default": 400.0, "min": MIN_VOLUME_ML, "max": MAX_VOLUME_ML, "step": 5.0},
-                ),
-                "condition": (
-                    ["auto", *CONDITIONS],
-                    {
-                        "default": "auto",
-                        "tooltip": "'auto' infers support from prompt garments, falling back to fallback_condition.",
-                    },
-                ),
-                "activity": (
-                    ["auto", *ACTIVITIES],
-                    {
-                        "default": "auto",
-                        "tooltip": "'auto' infers activity from prompt motion verbs.",
-                    },
-                ),
-                "confirm_adult_character": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": "Required: confirm subject is an adult character; False safely passes prompt through.",
-                    },
-                ),
+                "volume_ml": ("FLOAT", {"default": 400.0, "min": MIN_VOLUME_ML, "max": MAX_VOLUME_ML, "step": 5.0}),
+                "condition": (["auto", *CONDITIONS], {"default": "auto"}),
+                "activity": (["auto", *ACTIVITIES], {"default": "auto"}),
+                "confirm_adult_character": ("BOOLEAN", {"default": False}),
             },
             "optional": {
                 "softness": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 2.0, "step": 0.05}),
@@ -267,23 +217,10 @@ class NatuPyPromptGateAndInject:
                 "volume_mode": (["interpolate", "nearest", "strict"], {"default": "interpolate"}),
                 "fallback_condition": (list(CONDITIONS), {"default": "bra"}),
                 "fallback_activity": (list(ACTIVITIES), {"default": "walk"}),
-                "preserve_garment_text": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "Keep user's original clothing description untouched (recommended).",
-                    },
-                ),
-                "gate_mode": (
-                    ["rule", "rule_plus_llm"],
-                    {
-                        "default": "rule",
-                        "tooltip": "'rule' uses zero-VRAM deterministic EN/JA gating; 'rule_plus_llm' optionally polishes prose via OpenAI-compatible API.",
-                    },
-                ),
-                "llm_base_url": ("STRING", {"default": "", "tooltip": "Optional e.g. http://127.0.0.1:11434/v1"}),
-                "llm_model": ("STRING", {"default": "", "tooltip": "Optional model name for rule_plus_llm."}),
-                "llm_api_key": ("STRING", {"default": ""}),
+                "preserve_garment_text": ("BOOLEAN", {"default": True}),
+                "gate_mode": (["rule", "rule_plus_llm"], {"default": "rule"}),
+                "llm_base_url": ("STRING", {"default": ""}),
+                "llm_model": ("STRING", {"default": ""}),
             },
         }
 
@@ -303,7 +240,6 @@ class NatuPyPromptGateAndInject:
         gate_mode: str = "rule",
         llm_base_url: str = "",
         llm_model: str = "",
-        llm_api_key: str = "",
     ) -> tuple[str, bool, str, str, str]:
         res = evaluate_and_inject_prompt(
             prompt=prompt,
@@ -320,7 +256,6 @@ class NatuPyPromptGateAndInject:
             gate_mode=gate_mode,
             llm_base_url=llm_base_url,
             llm_model=llm_model,
-            llm_api_key=llm_api_key,
         )
         return (
             res["prompt"],
@@ -331,25 +266,222 @@ class NatuPyPromptGateAndInject:
         )
 
 
-class NatuPyPhysicsWarpV2V:
-    """Prompt-preserving localized 2D TPS physics warp for video self-refinement (B>1) or still canvas (B=1)."""
+class NatuPyTrackAndAnalyze:
+    """Shot-aware multi-person thorax tracker, camera compensator, yaw/pose analyzer, and occlusion estimator."""
 
     CATEGORY = "NatuPy/Physics"
     DESCRIPTION = (
-        "Reproduces target mL NatuPy secondary motion in pixel space. For video batches (B>=3), automatically "
-        "tracks the video's own thorax motion and warps ONLY the localized chest region + outputs a feathered "
-        "bust_mask so Stage-2 low-denoise V2V preserves the user's original prompt, character, outfit, and audio. "
-        "For single images (B=1), builds an N-frame physics-warped canvas video."
+        "Segments shots, tracks upper-sternum placement and camera-compensated 3D thorax drive, "
+        "estimates continuous yaw, framing visibility, SNR-gated observed chest motion, and occlusion masks."
     )
-    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "BOOLEAN", "STRING", "STRING")
-    RETURN_NAMES = ("images", "bust_mask", "debug_preview", "applied", "gate_reason", "telemetry_json")
-    OUTPUT_TOOLTIPS = (
-        "Warped video frames ready for low-denoise V2V / Canvas refinement (or untouched input if skipped).",
-        "Soft feathered mask covering only the localized chest warp zone (for differential diffusion / masked V2V).",
-        "Optional diagnostic overlay showing thorax ROI and NatuPy control points.",
-        "True if physics warp was applied; False if passed through untouched.",
-        "Explanation of auto-detection, mode, and skip/apply decision.",
-        "JSON telemetry with tracked thorax amplitude, px_per_mm, and NatuPy physical response.",
+    RETURN_TYPES = ("NATUPY_TRACK", "MASK", "IMAGE", "BOOLEAN", "STRING")
+    RETURN_NAMES = ("track", "occlusion_mask_out", "track_debug", "has_eligible_subject", "track_json")
+    FUNCTION = "analyze"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "fps": ("FLOAT", {"default": 24.0, "min": 8.0, "max": 120.0, "step": 0.5}),
+            },
+            "optional": {
+                "pose_keypoints": ("POSE_KEYPOINT",),
+                "pose_keypoints_json": ("STRING", {"default": "", "multiline": False}),
+                "occlusion_mask": ("MASK",),
+                "target_track": ("INT", {"default": -1, "min": -1, "max": 32, "step": 1}),
+                "roi_mode": (["auto", "manual"], {"default": "auto"}),
+                "view_angle": (["auto", "side_right", "side_left", "front"], {"default": "auto"}),
+                "camera_stabilize": ("BOOLEAN", {"default": True}),
+                "manual_chest_x": ("FLOAT", {"default": 0.56, "min": 0.05, "max": 0.95, "step": 0.01}),
+                "manual_chest_y": ("FLOAT", {"default": 0.74, "min": 0.05, "max": 0.95, "step": 0.01}),
+                "manual_px_per_mm": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
+                "chest_tilt_deg": ("FLOAT", {"default": -12.0, "min": -35.0, "max": 35.0, "step": 1.0}),
+                "render_debug": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def analyze(
+        self,
+        images: Any,
+        fps: float,
+        pose_keypoints: Any = None,
+        pose_keypoints_json: str = "",
+        occlusion_mask: Any = None,
+        target_track: int = -1,
+        roi_mode: str = "auto",
+        view_angle: str = "auto",
+        camera_stabilize: bool = True,
+        manual_chest_x: float = 0.56,
+        manual_chest_y: float = 0.74,
+        manual_px_per_mm: float = 0.0,
+        chest_tilt_deg: float = -12.0,
+        render_debug: bool = False,
+    ) -> tuple[TrackAnalysisResult, Any, Any, bool, str]:
+        arr = _images_to_numpy(images)
+        occ = _mask_to_numpy(occlusion_mask)
+        res = analyze_video_track(
+            arr,
+            fps=fps,
+            pose_keypoints=pose_keypoints,
+            pose_keypoints_json=pose_keypoints_json,
+            occlusion_mask=occ,
+            target_track=target_track,
+            roi_mode=roi_mode,
+            view_angle=view_angle,
+            camera_stabilize=camera_stabilize,
+            manual_chest_x=manual_chest_x,
+            manual_chest_y=manual_chest_y,
+            manual_px_per_mm=manual_px_per_mm,
+            chest_tilt_deg=chest_tilt_deg,
+            render_debug=render_debug,
+        )
+        dbg = res.debug_rgb if res.debug_rgb is not None else arr[:1]
+        return (
+            res,
+            _numpy_to_mask(res.occlusion_mask),
+            _numpy_to_images(dbg),
+            bool(res.has_eligible_subject),
+            res.to_json(),
+        )
+
+
+class NatuPySemanticAdvisor:
+    """Optional external ultra-lightweight VLM/LLM advisor (d1-2B /v1/systemone or /v1/chat/completions) with monotonic veto."""
+
+    CATEGORY = "NatuPy/Physics"
+    DESCRIPTION = (
+        "Optional zero-VRAM semantic advisor querying a local llama-server (e.g. LiquidAI/d1-2B on CPU via "
+        "/v1/systemone) or OpenAI-compatible VLM. Loopback-only by default (server env NATUPY_ALLOW_REMOTE_ADVISOR=1 "
+        "to allow remote URLs; optional bearer token via server env NATUPY_ADVISOR_API_KEY). Strictly monotonic veto."
+    )
+    RETURN_TYPES = ("NATUPY_ADVICE", "STRING")
+    RETURN_NAMES = ("advice", "advice_json")
+    FUNCTION = "advise"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "images": ("IMAGE",),
+                "base_url": ("STRING", {"default": "http://127.0.0.1:8080"}),
+                "model": ("STRING", {"default": "d1-2B"}),
+                "backend": (["auto", "systemone", "chat_json"], {"default": "auto"}),
+            },
+            "optional": {
+                "track": ("NATUPY_TRACK",),
+                "prompt": ("STRING", {"default": "", "multiline": True}),
+                "enabled": ("BOOLEAN", {"default": False}),
+                "timeout_s": ("FLOAT", {"default": 8.0, "min": 0.5, "max": 60.0, "step": 0.5}),
+                "on_unavailable": (["use_rules", "skip"], {"default": "use_rules"}),
+                "refresh_token": (
+                    "INT",
+                    {
+                        "default": 0,
+                        "min": 0,
+                        "max": 2147483647,
+                        "step": 1,
+                        "tooltip": "Increment to force ComfyUI cache re-evaluation without network side-effects during hashing.",
+                    },
+                ),
+            },
+        }
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        images: Any = None,
+        base_url: str = "http://127.0.0.1:8080",
+        model: str = "d1-2B",
+        backend: str = "auto",
+        track: Any = None,
+        prompt: str = "",
+        enabled: bool = False,
+        timeout_s: float = 8.0,
+        on_unavailable: str = "use_rules",
+        refresh_token: int = 0,
+    ) -> Any:
+        # Pure deterministic cache fingerprint — ZERO network sockets opened during graph hashing!
+        if not enabled:
+            return "disabled"
+        allow_remote = os.environ.get("NATUPY_ALLOW_REMOTE_ADVISOR", "").strip() == "1"
+        return (base_url, model, backend, on_unavailable, prompt, int(refresh_token), allow_remote)
+
+    def advise(
+        self,
+        images: Any,
+        base_url: str,
+        model: str,
+        backend: str,
+        track: TrackAnalysisResult | None = None,
+        prompt: str = "",
+        enabled: bool = False,
+        timeout_s: float = 8.0,
+        on_unavailable: str = "use_rules",
+        refresh_token: int = 0,
+    ) -> tuple[AdvisorResult, str]:
+        # Short-circuit BEFORE converting full video tensor to numpy!
+        if not enabled:
+            res = neutral_advice("DISABLED")
+            return (res, res.to_json())
+
+        minor_hit = check_minor_guard(prompt or "")
+        if minor_hit is not None:
+            res = AdvisorResult(
+                available=False,
+                status="SKIPPED_UPSTREAM_MINOR_GUARD",
+                allow=False,
+                veto_reason=f"BLOCKED_MINOR_OR_AMBIGUOUS_AGE ({minor_hit})",
+                strength_cap=0.0,
+                cautious_occlusion=True,
+            )
+            return (res, res.to_json())
+
+        if track is not None and not track.has_eligible_subject:
+            res = neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK")
+            return (res, res.to_json())
+
+        # Slice ONLY the <= 5 selected frames before CPU/numpy conversion to minimize peak RAM!
+        n_frames = _batch_frame_count(images)
+        crop_ids, mid_id = select_advisor_frame_indices(n_frames, track)
+        needed = set(crop_ids) | {mid_id}
+        sampled_frames = {idx: _slice_single_frame_to_numpy(images, idx) for idx in needed}
+
+        res = query_semantic_advisor(
+            sampled_frames,
+            base_url=base_url,
+            model=model,
+            backend=backend,
+            track=track,
+            prompt=prompt,
+            enabled=True,
+            timeout_s=timeout_s,
+            on_unavailable=on_unavailable,
+            sampled_frame_spec=(crop_ids, mid_id),
+        )
+        return (res, res.to_json())
+
+
+class NatuPyPhysicsWarpV2V:
+    """Prompt-preserving localized canonical-TPS physics warp with pixel-level Jacobian guard, hybrid occlusion, and dual masks."""
+
+    CATEGORY = "NatuPy/Physics"
+    DESCRIPTION = (
+        "Reproduces target mL NatuPy secondary motion in pixel space using dual-side L+R simulation, "
+        "precomputed canonical TPS with displacement-field tapering, true pixel-level det J >= 0.2 guard, "
+        "residual demodulation, hybrid occlusion remap, and dual composite/latent masks. "
+        "Requires both confirm_adult_character=True and confirm_generated_or_cg=True."
+    )
+    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "BOOLEAN", "STRING", "STRING", "MASK", "BOOLEAN")
+    RETURN_NAMES = (
+        "images",
+        "bust_mask",
+        "debug_preview",
+        "applied",
+        "gate_reason",
+        "telemetry_json",
+        "latent_mask",
+        "needs_stage2",
     )
     FUNCTION = "warp"
 
@@ -358,81 +490,36 @@ class NatuPyPhysicsWarpV2V:
         return {
             "required": {
                 "images": ("IMAGE",),
-                "volume_ml": (
-                    "FLOAT",
-                    {"default": 400.0, "min": MIN_VOLUME_ML, "max": MAX_VOLUME_ML, "step": 5.0},
-                ),
+                "volume_ml": ("FLOAT", {"default": 400.0, "min": MIN_VOLUME_ML, "max": MAX_VOLUME_ML, "step": 5.0}),
                 "condition": (list(CONDITIONS), {"default": "bra"}),
                 "fps": ("FLOAT", {"default": 24.0, "min": 8.0, "max": 120.0, "step": 0.5}),
-                "confirm_adult_character": (
-                    "BOOLEAN",
-                    {
-                        "default": False,
-                        "tooltip": "Required: confirm subject is an adult character; False safely passes frames through.",
-                    },
-                ),
+                "confirm_adult_character": ("BOOLEAN", {"default": False}),
+                "confirm_generated_or_cg": ("BOOLEAN", {"default": False}),
             },
             "optional": {
-                "enable_gate": (
-                    "BOOLEAN",
-                    {
-                        "default": True,
-                        "tooltip": "Wire from NatuPyPromptGateAndInject.applied to automatically skip non-human prompts.",
-                    },
-                ),
-                "motion_override": (
-                    "NATUPY_MOTION",
-                    {
-                        "tooltip": "Optional precomputed NATUPY_MOTION (used for still-image canvas mode or custom driver).",
-                    },
-                ),
-                "pose_keypoints_json": (
-                    "STRING",
-                    {
-                        "default": "",
-                        "multiline": False,
-                        "tooltip": "Optional OpenPose/DWPose POSE_KEYPOINT JSON for exact skeleton alignment.",
-                    },
-                ),
+                "enable_gate": ("BOOLEAN", {"default": True}),
+                "track": ("NATUPY_TRACK",),
+                "advice": ("NATUPY_ADVICE",),
+                "prompt": ("STRING", {"default": "", "multiline": False}),
+                "motion_override": ("NATUPY_MOTION",),
+                "pose_keypoints": ("POSE_KEYPOINT",),
+                "pose_keypoints_json": ("STRING", {"default": "", "multiline": False}),
+                "occlusion_mask": ("MASK",),
+                "target_track": ("INT", {"default": -1, "min": -1, "max": 32, "step": 1}),
                 "roi_mode": (["auto", "manual"], {"default": "auto"}),
                 "view_angle": (["auto", "side_right", "side_left", "front"], {"default": "auto"}),
+                "warp_mode": (list(WARP_MODES), {"default": "residual"}),
+                "video_vae_stride": (list(VAE_STRIDES), {"default": "pixel_1x"}),
                 "softness": ("FLOAT", {"default": 1.0, "min": 1.0, "max": 2.0, "step": 0.05}),
                 "damping": ("FLOAT", {"default": 1.0, "min": 0.25, "max": 1.0, "step": 0.05}),
                 "volume_mode": (["interpolate", "nearest", "strict"], {"default": "interpolate"}),
                 "warp_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.5, "step": 0.05}),
-                "still_activity": (
-                    list(ACTIVITIES),
-                    {
-                        "default": "jump_rope",
-                        "tooltip": "Activity used only when input is a single still image (B=1) without motion_override.",
-                    },
-                ),
-                "still_frames": (
-                    "INT",
-                    {
-                        "default": 72,
-                        "min": 8,
-                        "max": 300,
-                        "step": 1,
-                        "tooltip": "Output frame count when input is a single still image (B=1) without motion_override.",
-                    },
-                ),
-                "thorax_scale": (
-                    "FLOAT",
-                    {
-                        "default": 0.72,
-                        "min": 0.1,
-                        "max": 1.2,
-                        "step": 0.02,
-                        "tooltip": "Still-image mode only: vertical thorax shift attenuation to prevent frame clipping.",
-                    },
-                ),
+                "still_activity": (list(ACTIVITIES), {"default": "jump_rope"}),
+                "still_frames": ("INT", {"default": 72, "min": 8, "max": 300, "step": 1}),
+                "thorax_scale": ("FLOAT", {"default": 0.72, "min": 0.1, "max": 1.2, "step": 0.02}),
                 "manual_chest_x": ("FLOAT", {"default": 0.56, "min": 0.05, "max": 0.95, "step": 0.01}),
                 "manual_chest_y": ("FLOAT", {"default": 0.74, "min": 0.05, "max": 0.95, "step": 0.01}),
-                "manual_px_per_mm": (
-                    "FLOAT",
-                    {"default": 0.0, "min": 0.0, "max": 3.0, "step": 0.05, "tooltip": "0.0 = auto-estimate."},
-                ),
+                "manual_px_per_mm": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
                 "chest_tilt_deg": ("FLOAT", {"default": -12.0, "min": -35.0, "max": 35.0, "step": 1.0}),
                 "render_debug": ("BOOLEAN", {"default": False}),
             },
@@ -445,11 +532,20 @@ class NatuPyPhysicsWarpV2V:
         condition: str,
         fps: float,
         confirm_adult_character: bool,
+        confirm_generated_or_cg: bool = False,
         enable_gate: bool = True,
+        track: TrackAnalysisResult | None = None,
+        advice: AdvisorResult | None = None,
+        prompt: str = "",
         motion_override: MotionSimulationResult | None = None,
+        pose_keypoints: Any = None,
         pose_keypoints_json: str = "",
+        occlusion_mask: Any = None,
+        target_track: int = -1,
         roi_mode: str = "auto",
         view_angle: str = "auto",
+        warp_mode: str = "residual",
+        video_vae_stride: str = "pixel_1x",
         softness: float = 1.0,
         damping: float = 1.0,
         volume_mode: str = "interpolate",
@@ -462,19 +558,58 @@ class NatuPyPhysicsWarpV2V:
         manual_px_per_mm: float = 0.0,
         chest_tilt_deg: float = -12.0,
         render_debug: bool = False,
-    ) -> tuple[Any, Any, Any, bool, str, str]:
+    ) -> tuple[Any, Any, Any, bool, str, str, Any, bool]:
+        # Fast passthrough BEFORE touching video tensor on disabled/unconfirmed/minor-blocked paths!
+        minor_hit = check_minor_guard(prompt or "")
+        base_cond = motion_override.condition if motion_override is not None else condition
+        adv_allow, adv_veto, eff_cond, _, _ = apply_monotonic_advice(base_cond, float(warp_strength), advice)
+        if (
+            minor_hit is not None
+            or not enable_gate
+            or confirm_adult_character is not True
+            or confirm_generated_or_cg is not True
+            or not adv_allow
+        ):
+            shape = getattr(images, "shape", None)
+            if shape is not None and len(shape) == 4:
+                b_s, h_s, w_s = int(shape[0]), int(shape[1]), int(shape[2])
+            else:
+                tmp = _images_to_numpy(images)
+                b_s, h_s, w_s = tmp.shape[:3]
+            if minor_hit is not None:
+                reason = f"BLOCKED_MINOR_OR_AMBIGUOUS_AGE ({minor_hit})"
+            elif not enable_gate:
+                reason = "SKIPPED_DISABLED_BY_UPSTREAM_GATE"
+            elif confirm_adult_character is not True:
+                reason = "SKIPPED_ADULT_NOT_CONFIRMED"
+            elif confirm_generated_or_cg is not True:
+                reason = "SKIPPED_GENERATED_OR_CG_NOT_CONFIRMED"
+            else:
+                reason = f"SKIPPED_BY_ADVISOR: {adv_veto}"
+            z = np.zeros((b_s, h_s, w_s), dtype=np.float32)
+            tel_json = json.dumps({"applied": False, "needs_stage2": False, "reason": reason}, ensure_ascii=False)
+            return (
+                images,  # Original input tensor returned untouched!
+                _numpy_to_mask(z),
+                images[:1] if b_s > 1 else images,
+                False,
+                reason,
+                tel_json,
+                _numpy_to_mask(z),
+                False,
+            )
+
         arr = _images_to_numpy(images)
+        occ = _mask_to_numpy(occlusion_mask)
         b = arr.shape[0]
 
         if b == 1:
-            if not enable_gate or confirm_adult_character is not True:
-                sim = None
-            elif motion_override is not None:
-                sim = motion_override
-            else:
-                sim = simulate_from_activity(
+            sim = (
+                motion_override
+                if motion_override is not None
+                else simulate_from_activity(
                     volume_ml=volume_ml,
-                    condition=condition,
+                    condition=eff_cond,
                     activity=still_activity,
                     frames=still_frames,
                     fps=fps,
@@ -484,26 +619,24 @@ class NatuPyPhysicsWarpV2V:
                     volume_mode=volume_mode,
                     sim_fps=max(120, int(round(fps * 4))),
                 )
-            if sim is None:
-                h, w = arr.shape[1:3]
-                reason = "SKIPPED_DISABLED_BY_UPSTREAM_GATE" if not enable_gate else "SKIPPED_ADULT_NOT_CONFIRMED"
-                return (
-                    _numpy_to_images(arr),
-                    _numpy_to_mask(np.zeros((1, h, w), dtype=np.float32)),
-                    _numpy_to_images(arr),
-                    False,
-                    reason,
-                    f'{{"applied": false, "reason": "{reason}"}}',
-                )
+            )
             res = warp_still_image_canvas(
                 ref_image_rgb_f32=arr,
                 sim=sim,
                 confirm_adult_character=confirm_adult_character,
+                confirm_generated_or_cg=confirm_generated_or_cg,
                 enable_gate=enable_gate,
+                prompt=prompt,
+                track=track,
+                advice=advice,
+                occlusion_mask=occ,
+                target_track=target_track,
                 warp_strength=warp_strength,
                 thorax_scale=thorax_scale,
+                video_vae_stride=video_vae_stride,
                 roi_mode=roi_mode,
                 view_angle=view_angle,
+                pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
                 manual_chest_x=manual_chest_x,
                 manual_chest_y=manual_chest_y,
@@ -518,14 +651,23 @@ class NatuPyPhysicsWarpV2V:
                 volume_ml=volume_ml,
                 condition=condition,
                 confirm_adult_character=confirm_adult_character,
+                confirm_generated_or_cg=confirm_generated_or_cg,
                 enable_gate=enable_gate,
+                prompt=prompt,
+                track=track,
+                advice=advice,
                 softness=softness,
                 damping=damping,
                 volume_mode=volume_mode,
                 warp_strength=warp_strength,
+                warp_mode=warp_mode,
+                video_vae_stride=video_vae_stride,
                 roi_mode=roi_mode,
                 view_angle=view_angle,
+                pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
+                occlusion_mask=occ,
+                target_track=target_track,
                 manual_chest_x=manual_chest_x,
                 manual_chest_y=manual_chest_y,
                 manual_px_per_mm=manual_px_per_mm,
@@ -534,14 +676,89 @@ class NatuPyPhysicsWarpV2V:
                 render_debug=render_debug,
             )
 
+        if not res.applied:
+            return (
+                images,  # Original input tensor returned untouched on static deadband / skipped shots!
+                _numpy_to_mask(res.bust_mask),
+                images[:1] if b > 1 else images,
+                False,
+                res.reason,
+                res.to_telemetry_json(),
+                _numpy_to_mask(res.latent_mask),
+                False,
+            )
+
         return (
             _numpy_to_images(res.images_rgb),
             _numpy_to_mask(res.bust_mask),
             _numpy_to_images(res.debug_rgb),
-            bool(res.applied),
+            True,
             res.reason,
             res.to_telemetry_json(),
+            _numpy_to_mask(res.latent_mask),
+            bool(res.needs_stage2),
         )
+
+
+class NatuPyCompositeStage2:
+    """Lazy 1x Stage-2 compositor with boundary-ring color matching (handles disconnected lazy input safely)."""
+
+    CATEGORY = "NatuPy/Physics"
+    DESCRIPTION = (
+        "Lazily pulls Stage-2 V2V repaired frames ONLY when needs_stage2=True AND stage2_images is connected, "
+        "applies ROI-local low-frequency boundary-ring color matching, and composites at 1x native resolution "
+        "through composite_mask (preserving background, occluders, and tail frames untouched)."
+    )
+    RETURN_TYPES = ("IMAGE", "BOOLEAN")
+    RETURN_NAMES = ("images", "used_stage2")
+    FUNCTION = "composite"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "base_images": ("IMAGE",),
+                "composite_mask": ("MASK",),
+                "needs_stage2": ("BOOLEAN", {"default": False}),
+            },
+            "optional": {
+                "stage2_images": ("IMAGE", {"lazy": True}),
+                "color_match": ("BOOLEAN", {"default": True}),
+            },
+        }
+
+    def check_lazy_status(
+        self,
+        base_images: Any,
+        composite_mask: Any,
+        needs_stage2: bool,
+        stage2_images: Any = _UNCONNECTED,
+        color_match: bool = True,
+    ) -> list[str]:
+        # Disconnected optional lazy input arrives as _UNCONNECTED -> NEVER request it (avoids ComfyUI NodeInputError)!
+        if not needs_stage2 or stage2_images is _UNCONNECTED:
+            return []
+        if stage2_images is None:
+            return ["stage2_images"]
+        return []
+
+    def composite(
+        self,
+        base_images: Any,
+        composite_mask: Any,
+        needs_stage2: bool,
+        stage2_images: Any = _UNCONNECTED,
+        color_match: bool = True,
+    ) -> tuple[Any, bool]:
+        if not needs_stage2 or stage2_images is _UNCONNECTED or stage2_images is None:
+            return (base_images, False)
+        base = _images_to_numpy(base_images)
+        s2 = _images_to_numpy(stage2_images)
+        mask = _mask_to_numpy(composite_mask)
+        if mask is None:
+            return (base_images, False)
+        out = composite_stage2_frames(base, s2, mask, color_match=bool(color_match))
+        return (_numpy_to_images(out), True)
 
 
 class NatuPyMotionPreview:
@@ -579,13 +796,19 @@ class NatuPyMotionPreview:
 NODE_CLASS_MAPPINGS = {
     "NatuPySimulate": NatuPySimulate,
     "NatuPyPromptGateAndInject": NatuPyPromptGateAndInject,
+    "NatuPyTrackAndAnalyze": NatuPyTrackAndAnalyze,
+    "NatuPySemanticAdvisor": NatuPySemanticAdvisor,
     "NatuPyPhysicsWarpV2V": NatuPyPhysicsWarpV2V,
+    "NatuPyCompositeStage2": NatuPyCompositeStage2,
     "NatuPyMotionPreview": NatuPyMotionPreview,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "NatuPySimulate": "NatuPy: Physics Simulator (mL)",
     "NatuPyPromptGateAndInject": "NatuPy: Auto-Gated Prompt Physics (Text)",
+    "NatuPyTrackAndAnalyze": "NatuPy: Track & Analyze (Shots / Yaw / Occlusion)",
+    "NatuPySemanticAdvisor": "NatuPy: Semantic Advisor (Optional d1-2B / VLM)",
     "NatuPyPhysicsWarpV2V": "NatuPy: Physics Warp V2V (Self-Refine / Canvas)",
+    "NatuPyCompositeStage2": "NatuPy: Composite Stage-2 (Lazy 1x Color Match)",
     "NatuPyMotionPreview": "NatuPy: Motion Waveform Preview",
 }

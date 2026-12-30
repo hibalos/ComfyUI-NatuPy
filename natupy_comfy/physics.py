@@ -1,4 +1,4 @@
-"""NatuPy simulation engine wrapper, mL interpolation, activity drivers, and OpenCV waveform plot."""
+"""NatuPy dual-side simulation engine wrapper, mL interpolation, world->thorax yaw rotation, soft-knee limiter, and OpenCV plot."""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import cv2
 import numpy as np
 from scipy.interpolate import CubicSpline
 from scipy.signal import savgol_filter
+
+GRAVITY: float = 9.80665
 
 OFFICIAL_VOLUMES_ML: tuple[float, ...] = (
     100.0,
@@ -79,7 +81,7 @@ def _import_natupy():
                 pass
         raise ImportError(
             "NatuPy is not installed. Install it via:\n"
-            "  pip install git+https://github.com/mino-minomushi/NatuPy.git"
+            "  pip install git+https://github.com/mino-minomushi/NatuPy.git@dfc65a6"
         ) from None
 
 
@@ -115,7 +117,6 @@ def resolve_volume_weights(
     if volume_mode != "interpolate":
         raise ValueError(f"Unknown volume_mode={volume_mode!r}; expected 'interpolate', 'nearest', or 'strict'.")
 
-    # Find bracketing buckets
     for lo, hi in zip(OFFICIAL_VOLUMES_ML[:-1], OFFICIAL_VOLUMES_ML[1:]):
         if lo <= v <= hi:
             t = (v - lo) / (hi - lo)
@@ -131,6 +132,52 @@ def _yaw_matrix(theta_rad: float) -> tuple[tuple[float, float, float], ...]:
         (0.0, 1.0, 0.0),
         (-s, 0.0, c),
     )
+
+
+def soft_knee_limit_drive_vec(
+    fx: float,
+    fy: float,
+    fz: float,
+    max_accel_g: float = 3.2,
+    knee_ratio: float = 0.8,
+) -> tuple[float, float, float]:
+    """C2-smooth soft-knee isotropic limiter on specific-force vector drive[0:3].
+
+    Linear (exact identity) up to `knee_ratio * max_a` (2.56G for max_a=3.2G),
+    smoothly saturating via tanh knee above toward `max_a = max_accel_g * GRAVITY`.
+    Never attenuates normal 1-2.5G motion and never globally crushes an entire clip
+    because of a single outlier spike.
+    """
+    max_a = max(0.5, float(max_accel_g)) * GRAVITY
+    knee = max(0.1, min(0.98, float(knee_ratio))) * max_a
+    headroom = max_a - knee
+    r = math.sqrt(fx * fx + fy * fy + fz * fz)
+    if r <= knee or headroom <= 1e-9:
+        return (fx, fy, fz)
+    r_lim = knee + headroom * math.tanh((r - knee) / headroom)
+    scale = r_lim / r
+    return (fx * scale, fy * scale, fz * scale)
+
+
+def rotate_world_drive_to_thorax(
+    fx_w: float,
+    fy_w: float,
+    fz_w: float,
+    yaw_rad: float,
+) -> tuple[float, float, float]:
+    """Rotate world-frame specific force (X=screen right, Y=up, Z=toward camera) into 3D thorax frame via R(yaw)^T.
+
+    Thorax frame matches NatuPy: x=body left, y=up, z=body forward.
+    At yaw=0 (front): thorax frame == world frame.
+    At yaw=+pi/2 (side_right, facing screen right): +X_world maps to +z_thorax (fore-aft).
+    At yaw=-pi/2 (side_left, facing screen left): -X_world maps to +z_thorax (fore-aft).
+    """
+    c = math.cos(yaw_rad)
+    s = math.sin(yaw_rad)
+    fx_b = fx_w * c - fz_w * s
+    fy_b = fy_w
+    fz_b = fx_w * s + fz_w * c
+    return (fx_b, fy_b, fz_b)
 
 
 def build_activity_trajectory(
@@ -173,7 +220,6 @@ def build_activity_trajectory(
             # Verified 2 Hz jump-rope profile: ~69.1 mm p2p, 0.36G..2.47G at scale=1.0
             y = 0.032 * scale * (-math.cos(phi) - 0.28 * math.cos(2.0 * phi) - 0.08 * math.cos(3.0 * phi))
         elif activity == "run":
-            # Stride cycle: vertical impact at 2x stride (freq Hz), lateral + arm swing at freq/2
             y = 0.024 * scale * (-math.cos(phi) - 0.22 * math.cos(2.0 * phi))
             x = 0.007 * scale * math.sin(0.5 * phi)
             rot = _yaw_matrix(math.radians(4.5 * scale) * math.sin(0.5 * phi))
@@ -209,7 +255,11 @@ def build_activity_trajectory(
 
 @dataclass
 class MotionSimulationResult:
-    """Container passed between NatuPy ComfyUI nodes (NATUPY_MOTION type)."""
+    """Dual-side container passed between NatuPy ComfyUI nodes (NATUPY_MOTION type).
+
+    Always simulates BOTH side='L' and side='R' independently; `.rest` and `.displacements`
+    remain backward-compatible aliases pointing to the requested primary `side`.
+    """
 
     volume_ml: float
     condition: str
@@ -228,6 +278,25 @@ class MotionSimulationResult:
     thorax_y_mm: np.ndarray
     displacements: list[dict[str, tuple[float, float, float]]]
     metrics: dict[str, Any] = field(default_factory=dict)
+    rest_L: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    rest_R: dict[str, tuple[float, float, float]] = field(default_factory=dict)
+    displacements_L: list[dict[str, tuple[float, float, float]]] = field(default_factory=list)
+    displacements_R: list[dict[str, tuple[float, float, float]]] = field(default_factory=list)
+    thorax_z_mm: np.ndarray | None = None
+    frequency_hz: float = 0.0
+    amplitude_scale: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not self.rest_L and self.side == "L":
+            self.rest_L = self.rest
+        if not self.rest_R and self.side == "R":
+            self.rest_R = self.rest
+        if not self.displacements_L and self.side == "L":
+            self.displacements_L = self.displacements
+        if not self.displacements_R and self.side == "R":
+            self.displacements_R = self.displacements
+        if self.thorax_z_mm is None:
+            self.thorax_z_mm = np.zeros(self.frames, dtype=np.float64)
 
     def to_metrics_json(self) -> str:
         return json.dumps(self.metrics, indent=2, ensure_ascii=False)
@@ -235,10 +304,14 @@ class MotionSimulationResult:
     def summary_text(self) -> str:
         m = self.metrics
         bucket_note = "exact FEM bucket" if self.exact_fem_bucket else f"interpolated {self.bucket_weights}"
-        tune_note = "FEM-standard (1.0/1.0)" if self.fem_standard_tuning else f"visual-tuning (s={self.softness:.2f}, d={self.damping:.2f})"
+        tune_note = (
+            "FEM-standard (1.0/1.0)"
+            if self.fem_standard_tuning
+            else f"visual-tuning (s={self.softness:.2f}, d={self.damping:.2f})"
+        )
         lines = [
             f"NatuPy {self.volume_ml:g} mL | cond={self.condition} | activity={self.activity} | {self.frames}f @ {self.fps:g}fps (sim {self.sim_fps}Hz)",
-            f"Model: {bucket_note} | {tune_note}",
+            f"Model: {bucket_note} | {tune_note} | dual L+R",
             f"Thorax p2p: {m['thorax_y_p2p_mm']:.1f} mm ({m['effective_g_min']:.2f}G..{m['effective_g_max']:.2f}G)",
             f"N3 dY p2p: {m['n3_dy_p2p_mm']:.1f} mm (down {m['n3_dy_down_mm']:.1f} / up {m['n3_dy_up_mm']:.1f}, ratio {m['n3_down_up_ratio']:.2f}x) | dZ p2p: {m['n3_dz_p2p_mm']:.1f} mm",
             f"B3/U3 ratio: {m['b3_over_u3_ratio']:.2f}x (B3={m['b3_dy_p2p_mm']:.1f} mm, U3={m['u3_dy_p2p_mm']:.1f} mm) | lag: {m['phase_lag_ms']:+.1f} ms",
@@ -246,6 +319,10 @@ class MotionSimulationResult:
         if self.condition == "sports":
             lines.append("Note: NatuPy README notes 'sports' tends to under-predict sway during vigorous running.")
         return "\n".join(lines)
+
+
+# Backward/clarity alias
+DualSwayResult = MotionSimulationResult
 
 
 def _compute_metrics(
@@ -262,6 +339,7 @@ def _compute_metrics(
     displacements: list[dict[str, tuple[float, float, float]]],
     drives_sampled: list[list[float]],
 ) -> dict[str, Any]:
+    n3_dx = np.array([d["N3"][0] * 1000.0 for d in displacements], dtype=np.float64)
     n3_dy = np.array([d["N3"][1] * 1000.0 for d in displacements], dtype=np.float64)
     n3_dz = np.array([d["N3"][2] * 1000.0 for d in displacements], dtype=np.float64)
     u3_dy = np.array([d["U3"][1] * 1000.0 for d in displacements], dtype=np.float64)
@@ -276,7 +354,10 @@ def _compute_metrics(
     b3_p2p = float(np.ptp(b3_dy))
     b3_u3_ratio = round(b3_p2p / max(u3_p2p, 1e-6), 3) if u3_p2p > 1e-4 else 1.0
 
-    eff_g = np.array([abs(dr[1]) / 9.80665 for dr in drives_sampled], dtype=np.float64)
+    eff_g = np.array(
+        [math.sqrt(dr[0] * dr[0] + dr[1] * dr[1] + dr[2] * dr[2]) / GRAVITY for dr in drives_sampled],
+        dtype=np.float64,
+    )
 
     # Estimate phase lag of N3 downward displacement behind thorax downward displacement
     th_down = -(thorax_y_mm - np.mean(thorax_y_mm))
@@ -302,7 +383,6 @@ def _compute_metrics(
             if r > best_r:
                 best_r = r
                 best_l = lag
-        # Parabolic sub-frame refinement when neighbors exist
         sub_l = float(best_l)
         if (best_l - 1) in corrs and (best_l + 1) in corrs:
             r_m, r_0, r_p = corrs[best_l - 1], corrs[best_l], corrs[best_l + 1]
@@ -323,12 +403,14 @@ def _compute_metrics(
         "frames": len(displacements),
         "softness": round(float(softness), 3),
         "damping": round(float(damping), 3),
+        "dual_side": True,
         "exact_fem_bucket": bool(exact_fem_bucket),
         "bucket_weights": [[round(b, 2), round(w, 4)] for b, w in bucket_weights],
         "fem_standard_tuning": bool(abs(softness - 1.0) < 1e-6 and abs(damping - 1.0) < 1e-6),
         "thorax_y_p2p_mm": round(float(np.ptp(thorax_y_mm)), 2),
         "effective_g_min": round(float(np.min(eff_g)), 3),
         "effective_g_max": round(float(np.max(eff_g)), 3),
+        "n3_dx_p2p_mm": round(float(np.ptp(n3_dx)), 2),
         "n3_dy_p2p_mm": round(n3_p2p, 2),
         "n3_dy_down_mm": round(n3_down, 2),
         "n3_dy_up_mm": round(n3_up, 2),
@@ -344,6 +426,135 @@ def _compute_metrics(
             "not for medical judgment or garment performance claims."
         ),
     }
+
+
+def _step_dual_from_drives(
+    drives: list[list[float]],
+    positions: list[tuple[float, float, float]],
+    arms: list[float],
+    sample_indices: list[int],
+    volume_ml: float,
+    condition: str,
+    *,
+    confirm_adult_character: bool,
+    side: str = "L",
+    softness: float = 1.0,
+    damping: float = 1.0,
+    volume_mode: str = "interpolate",
+    fps: float = 24.0,
+    sim_fps: float = 120.0,
+    activity: str = "custom",
+) -> MotionSimulationResult:
+    """Step BOTH side='L' and side='R' NatuPy SwayModels from precomputed 9-element thorax drives."""
+    natupy = _import_natupy()
+    if confirm_adult_character is not True:
+        raise natupy.NotAdultError(
+            "confirm_adult_character must be True (NatuPy is for adult bodies only)."
+        )
+    if condition not in CONDITIONS:
+        raise ValueError(f"condition must be one of {CONDITIONS} (got {condition!r}).")
+    if side not in ("L", "R"):
+        raise ValueError(f"side must be 'L' or 'R' (got {side!r}).")
+    softness = float(softness)
+    damping = float(damping)
+    if not (1.0 <= softness <= 2.0):
+        raise ValueError(f"softness must be within 1.0..2.0 (got {softness!r}).")
+    if not (0.25 <= damping <= 1.0):
+        raise ValueError(f"damping must be within 0.25..1.0 (got {damping!r}).")
+
+    bucket_weights, is_exact = resolve_volume_weights(volume_ml, volume_mode=volume_mode)
+    # Preserve exact float dt for fractional FPS clips (e.g., 23.976 / 29.97 fps)
+    dt = 1.0 / float(sim_fps)
+    sim_fps_int = int(round(float(sim_fps)))
+    points = natupy.POINTS
+
+    def _run_one_side(side_name: str):
+        models = [
+            (
+                natupy.SwayModel(
+                    b_ml,
+                    condition,
+                    adult=True,
+                    side=side_name,
+                    softness=softness,
+                    damping=damping,
+                ),
+                weight,
+            )
+            for b_ml, weight in bucket_weights
+        ]
+        rest_blended: dict[str, tuple[float, float, float]] = {}
+        for pt in points:
+            rx = sum(w * m.rest[pt][0] for m, w in models)
+            ry = sum(w * m.rest[pt][1] for m, w in models)
+            rz = sum(w * m.rest[pt][2] for m, w in models)
+            rest_blended[pt] = (rx, ry, rz)
+
+        per_model_sim = [
+            [m.step(dt, d, arm=a) for d, a in zip(drives, arms)]
+            for m, _ in models
+        ]
+        disps: list[dict[str, tuple[float, float, float]]] = []
+        for s_idx in sample_indices:
+            blended_frame: dict[str, tuple[float, float, float]] = {}
+            for pt in points:
+                dx = sum(w * sim_list[s_idx][pt][0] for sim_list, (_, w) in zip(per_model_sim, models))
+                dy = sum(w * sim_list[s_idx][pt][1] for sim_list, (_, w) in zip(per_model_sim, models))
+                dz = sum(w * sim_list[s_idx][pt][2] for sim_list, (_, w) in zip(per_model_sim, models))
+                blended_frame[pt] = (dx, dy, dz)
+            disps.append(blended_frame)
+        return rest_blended, disps
+
+    rest_L, disps_L = _run_one_side("L")
+    rest_R, disps_R = _run_one_side("R")
+
+    rest_primary = rest_L if side == "L" else rest_R
+    disps_primary = disps_L if side == "L" else disps_R
+
+    thorax_x_mm = np.array([positions[s_idx][0] * 1000.0 for s_idx in sample_indices], dtype=np.float64)
+    thorax_y_mm = np.array([positions[s_idx][1] * 1000.0 for s_idx in sample_indices], dtype=np.float64)
+    thorax_z_mm = np.array([positions[s_idx][2] * 1000.0 for s_idx in sample_indices], dtype=np.float64)
+    drives_sampled = [drives[s_idx] for s_idx in sample_indices]
+
+    metrics = _compute_metrics(
+        volume_ml=volume_ml,
+        condition=condition,
+        softness=softness,
+        damping=damping,
+        fps=fps,
+        sim_fps=sim_fps_int,
+        activity=activity,
+        exact_fem_bucket=is_exact,
+        bucket_weights=bucket_weights,
+        thorax_y_mm=thorax_y_mm,
+        displacements=disps_primary,
+        drives_sampled=drives_sampled,
+    )
+
+    return MotionSimulationResult(
+        volume_ml=float(volume_ml),
+        condition=condition,
+        side=side,
+        softness=softness,
+        damping=damping,
+        fps=float(fps),
+        sim_fps=sim_fps_int,
+        frames=len(sample_indices),
+        activity=activity,
+        exact_fem_bucket=is_exact,
+        bucket_weights=bucket_weights,
+        fem_standard_tuning=bool(abs(softness - 1.0) < 1e-6 and abs(damping - 1.0) < 1e-6),
+        rest=rest_primary,
+        thorax_x_mm=thorax_x_mm,
+        thorax_y_mm=thorax_y_mm,
+        displacements=disps_primary,
+        metrics=metrics,
+        rest_L=rest_L,
+        rest_R=rest_R,
+        displacements_L=disps_L,
+        displacements_R=disps_R,
+        thorax_z_mm=thorax_z_mm,
+    )
 
 
 def _run_natupy_drives(
@@ -364,103 +575,22 @@ def _run_natupy_drives(
     activity: str = "custom",
 ) -> MotionSimulationResult:
     natupy = _import_natupy()
-    if confirm_adult_character is not True:
-        raise natupy.NotAdultError(
-            "confirm_adult_character must be True (NatuPy is for adult bodies only)."
-        )
-    if condition not in CONDITIONS:
-        raise ValueError(f"condition must be one of {CONDITIONS} (got {condition!r}).")
-    softness = float(softness)
-    damping = float(damping)
-    if not (1.0 <= softness <= 2.0):
-        raise ValueError(f"softness must be within 1.0..2.0 (got {softness!r}).")
-    if not (0.25 <= damping <= 1.0):
-        raise ValueError(f"damping must be within 0.25..1.0 (got {damping!r}).")
-
-    bucket_weights, is_exact = resolve_volume_weights(volume_ml, volume_mode=volume_mode)
     drives = natupy.drive_from_poses(positions, rotations, fps=sim_fps, loop=False)
-
-    dt = 1.0 / float(sim_fps)
-    models = [
-        (
-            natupy.SwayModel(
-                b_ml,
-                condition,
-                adult=True,
-                side=side,
-                softness=softness,
-                damping=damping,
-            ),
-            weight,
-        )
-        for b_ml, weight in bucket_weights
-    ]
-
-    # Blend rest points across buckets
-    points = natupy.POINTS
-    rest_blended: dict[str, tuple[float, float, float]] = {}
-    for pt in points:
-        rx = sum(w * m.rest[pt][0] for m, w in models)
-        ry = sum(w * m.rest[pt][1] for m, w in models)
-        rz = sum(w * m.rest[pt][2] for m, w in models)
-        rest_blended[pt] = (rx, ry, rz)
-
-    # Step all bucket models together
-    per_model_sim = [
-        [m.step(dt, d, arm=a) for d, a in zip(drives, arms)]
-        for m, _ in models
-    ]
-
-    displacements: list[dict[str, tuple[float, float, float]]] = []
-    thorax_x_mm = np.zeros(len(sample_indices), dtype=np.float64)
-    thorax_y_mm = np.zeros(len(sample_indices), dtype=np.float64)
-    drives_sampled: list[list[float]] = []
-
-    for out_i, s_idx in enumerate(sample_indices):
-        thorax_x_mm[out_i] = positions[s_idx][0] * 1000.0
-        thorax_y_mm[out_i] = positions[s_idx][1] * 1000.0
-        drives_sampled.append(drives[s_idx])
-        blended_frame: dict[str, tuple[float, float, float]] = {}
-        for pt in points:
-            dx = sum(w * sim_list[s_idx][pt][0] for sim_list, (_, w) in zip(per_model_sim, models))
-            dy = sum(w * sim_list[s_idx][pt][1] for sim_list, (_, w) in zip(per_model_sim, models))
-            dz = sum(w * sim_list[s_idx][pt][2] for sim_list, (_, w) in zip(per_model_sim, models))
-            blended_frame[pt] = (dx, dy, dz)
-        displacements.append(blended_frame)
-
-    metrics = _compute_metrics(
+    return _step_dual_from_drives(
+        drives=drives,
+        positions=positions,
+        arms=arms,
+        sample_indices=sample_indices,
         volume_ml=volume_ml,
         condition=condition,
-        softness=softness,
-        damping=damping,
-        fps=fps,
-        sim_fps=sim_fps,
-        activity=activity,
-        exact_fem_bucket=is_exact,
-        bucket_weights=bucket_weights,
-        thorax_y_mm=thorax_y_mm,
-        displacements=displacements,
-        drives_sampled=drives_sampled,
-    )
-
-    return MotionSimulationResult(
-        volume_ml=float(volume_ml),
-        condition=condition,
+        confirm_adult_character=confirm_adult_character,
         side=side,
         softness=softness,
         damping=damping,
-        fps=float(fps),
-        sim_fps=int(sim_fps),
-        frames=len(sample_indices),
+        volume_mode=volume_mode,
+        fps=fps,
+        sim_fps=sim_fps,
         activity=activity,
-        exact_fem_bucket=is_exact,
-        bucket_weights=bucket_weights,
-        fem_standard_tuning=bool(abs(softness - 1.0) < 1e-6 and abs(damping - 1.0) < 1e-6),
-        rest=rest_blended,
-        thorax_x_mm=thorax_x_mm,
-        thorax_y_mm=thorax_y_mm,
-        displacements=displacements,
-        metrics=metrics,
     )
 
 
@@ -480,7 +610,7 @@ def simulate_from_activity(
     frequency_hz: float = 0.0,
     amplitude_scale: float = 1.0,
 ) -> MotionSimulationResult:
-    """Run NatuPy physics on a synthetic periodic activity trajectory."""
+    """Run dual-side NatuPy physics on a synthetic periodic activity trajectory."""
     positions, rotations, arms, sample_indices = build_activity_trajectory(
         activity=activity,
         frames=frames,
@@ -490,7 +620,7 @@ def simulate_from_activity(
         frequency_hz=frequency_hz,
         amplitude_scale=amplitude_scale,
     )
-    return _run_natupy_drives(
+    res = _run_natupy_drives(
         positions=positions,
         rotations=rotations,
         arms=arms,
@@ -505,6 +635,144 @@ def simulate_from_activity(
         fps=fps,
         sim_fps=max(60, int(sim_fps)),
         activity=activity,
+    )
+    res.frequency_hz = float(frequency_hz)
+    res.amplitude_scale = float(amplitude_scale)
+    return res
+
+
+def _c1_preroll_pad(arr: np.ndarray, pad_frames: int) -> np.ndarray:
+    """C1-smooth warmup pre-roll from rest into frame 0 (odd reflection + cosine ramp)."""
+    n = len(arr)
+    ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, pad_frames)))
+    ref_n = min(n - 1, pad_frames)
+    if ref_n >= 2:
+        r_raw = 2.0 * arr[0] - arr[ref_n:0:-1]
+        if len(r_raw) < pad_frames:
+            extra = pad_frames - len(r_raw)
+            r_raw = np.concatenate([np.full(extra, r_raw[0]), r_raw])
+        return np.concatenate([arr[0] + ramp * (r_raw - arr[0]), arr])
+    return np.concatenate([np.full(pad_frames, arr[0]), arr])
+
+
+def simulate_dual_from_thorax_drives(
+    thorax_x_m: np.ndarray,
+    thorax_y_m: np.ndarray,
+    fps: float,
+    volume_ml: float,
+    condition: str = "bra",
+    *,
+    thorax_z_m: np.ndarray | None = None,
+    yaw_rad: np.ndarray | float = 0.0,
+    confirm_adult_character: bool = False,
+    side: str = "L",
+    softness: float = 1.0,
+    damping: float = 1.0,
+    volume_mode: str = "interpolate",
+    sim_fps: int = 120,
+    smooth_window: int = 7,
+    max_accel_g: float = 3.2,
+    preroll_s: float = 1.0,
+) -> MotionSimulationResult:
+    """Simulate BOTH side='L' and side='R' from a per-shot 3D world thorax trajectory (tx, ty, tz) + yaw(t).
+
+    - World frame: +X = screen right, +Y = screen up, +Z = toward camera (metres).
+    - Keeps omega_y = alpha_y = 0 (identity rotation in drive_from_poses), then rotates
+      drive[0:3] from world into the 3D thorax frame via R(yaw)^T so horizontal motion in
+      side profile (yaw ≈ +-90 deg) projects into fore-aft drive[2], NOT lateral drive[0].
+    - Applies C2 soft-knee acceleration limiter on drive[0:3] (exact linear up to 0.8 * max_a,
+      smoothly approaching max_a = 3.2G above; zero global clip crush).
+    - Prepends a C1 odd-reflection + cosine-ramp 1.0s pre-roll per shot and preserves exact float dt
+      for fractional FPS clips (e.g. 23.976 / 29.97).
+    """
+    natupy = _import_natupy()
+    tx = np.asarray(thorax_x_m, dtype=np.float64).ravel().copy()
+    ty = np.asarray(thorax_y_m, dtype=np.float64).ravel().copy()
+    n = len(ty)
+    if n < 3 or len(tx) != n:
+        raise ValueError(f"Thorax track needs >= 3 matching frames (got {len(tx)}, {len(ty)}).")
+    if thorax_z_m is None:
+        tz = np.zeros(n, dtype=np.float64)
+    else:
+        tz = np.asarray(thorax_z_m, dtype=np.float64).ravel().copy()
+        if len(tz) != n:
+            raise ValueError(f"thorax_z_m length mismatch (expected {n}, got {len(tz)}).")
+
+    if np.ndim(yaw_rad) == 0:
+        yaw_arr = np.full(n, float(yaw_rad), dtype=np.float64)
+    else:
+        yaw_arr = np.asarray(yaw_rad, dtype=np.float64).ravel().copy()
+        if len(yaw_arr) != n:
+            raise ValueError(f"yaw_rad length mismatch (expected {n}, got {len(yaw_arr)}).")
+
+    sim_fps = max(60, int(sim_fps))
+
+    # Smooth tracked positions before second-derivative acceleration (cubic Savitzky-Golay preserves 2nd-derivative curvature)
+    win = int(smooth_window)
+    if win >= 5 and n >= win:
+        if win % 2 == 0:
+            win += 1
+        win = min(win, n if n % 2 == 1 else n - 1)
+        if win >= 5:
+            poly = min(3, win - 2)
+            tx = savgol_filter(tx, window_length=win, polyorder=poly)
+            ty = savgol_filter(ty, window_length=win, polyorder=poly)
+            tz = savgol_filter(tz, window_length=win, polyorder=poly)
+
+    # C1 odd-reflection + cosine-ramp pre-roll per shot (default 1.0s)
+    pad_frames = max(6, int(round(max(0.25, float(preroll_s)) * fps)))
+    tx_pad = _c1_preroll_pad(tx, pad_frames)
+    ty_pad = _c1_preroll_pad(ty, pad_frames)
+    tz_pad = _c1_preroll_pad(tz, pad_frames)
+    yaw_pad = np.concatenate([np.full(pad_frames, yaw_arr[0], dtype=np.float64), yaw_arr])
+
+    t_in = np.arange(len(ty_pad), dtype=np.float64) / float(fps)
+    total_s = t_in[-1]
+    n_sim = max(int(math.ceil(total_s * sim_fps)) + 1, 16)
+    t_sim = np.linspace(0.0, total_s, n_sim)
+
+    sx = CubicSpline(t_in, tx_pad, bc_type="natural")(t_sim)
+    sy = CubicSpline(t_in, ty_pad, bc_type="natural")(t_sim)
+    sz = CubicSpline(t_in, tz_pad, bc_type="natural")(t_sim)
+    syaw = np.interp(t_sim, t_in, yaw_pad)
+
+    eye3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
+    positions = [(float(sx[i]), float(sy[i]), float(sz[i])) for i in range(n_sim)]
+    rotations = [eye3] * n_sim  # v0.2 keeps omega_y = alpha_y = 0
+    arms = [0.0] * n_sim
+
+    # Exact dt corresponding to linspace(0, total_s, n_sim)
+    eff_sim_fps = (n_sim - 1) / max(total_s, 1e-6)
+    drives_world = natupy.drive_from_poses(positions, rotations, fps=eff_sim_fps, loop=False)
+
+    # Rotate drive[0:3] into 3D thorax frame via R(yaw)^T and apply soft-knee limiter
+    drives_body: list[list[float]] = []
+    for i, dw in enumerate(drives_world):
+        fx_b, fy_b, fz_b = rotate_world_drive_to_thorax(dw[0], dw[1], dw[2], float(syaw[i]))
+        fx_l, fy_l, fz_l = soft_knee_limit_drive_vec(fx_b, fy_b, fz_b, max_accel_g=max_accel_g, knee_ratio=0.8)
+        drives_body.append([fx_l, fy_l, fz_l, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    t_start = pad_frames / float(fps)
+    sample_indices = [
+        min(n_sim - 1, int(round((t_start + f / float(fps)) * (n_sim - 1) / max(total_s, 1e-6))))
+        for f in range(n)
+    ]
+
+    return _step_dual_from_drives(
+        drives=drives_body,
+        positions=positions,
+        arms=arms,
+        sample_indices=sample_indices,
+        volume_ml=volume_ml,
+        condition=condition,
+        confirm_adult_character=confirm_adult_character,
+        side=side,
+        softness=softness,
+        damping=damping,
+        volume_mode=volume_mode,
+        fps=fps,
+        sim_fps=eff_sim_fps,
+        activity="tracked_video",
     )
 
 
@@ -522,95 +790,25 @@ def simulate_from_thorax_track(
     volume_mode: str = "interpolate",
     sim_fps: int = 120,
     smooth_window: int = 7,
-    max_accel_g: float = 2.8,
+    max_accel_g: float = 3.2,
+    yaw_rad: np.ndarray | float = 0.0,
 ) -> MotionSimulationResult:
-    """Run NatuPy physics driven directly by a tracked video thorax trajectory (metres, y up)."""
-    tx = np.asarray(thorax_x_m, dtype=np.float64).ravel()
-    ty = np.asarray(thorax_y_m, dtype=np.float64).ravel()
-    n = len(ty)
-    if n < 3 or len(tx) != n:
-        raise ValueError(f"Thorax track needs >= 3 matching frames (got {len(tx)}, {len(ty)}).")
-
-    sim_fps = max(60, int(sim_fps))
-    # Smooth tracked positions before second-derivative acceleration (per NatuPy README)
-    win = int(smooth_window)
-    if win >= 5 and n >= win:
-        if win % 2 == 0:
-            win += 1
-        win = min(win, n if n % 2 == 1 else n - 1)
-        if win >= 5:
-            tx = savgol_filter(tx, window_length=win, polyorder=2)
-            ty = savgol_filter(ty, window_length=win, polyorder=2)
-
-    # C1/C2-smooth warmup ramp from rest into frame 0 (avoids velocity-cusp acceleration spikes at f=0)
-    pad_frames = max(6, int(round(1.0 * fps)))
-    ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, pad_frames)))
-    # Odd reflection smoothly tapered from stationary origin so position AND slope match at f=0
-    ref_n = min(n - 1, pad_frames)
-    if ref_n >= 2:
-        rx_raw = 2.0 * tx[0] - tx[ref_n:0:-1]
-        ry_raw = 2.0 * ty[0] - ty[ref_n:0:-1]
-        if len(rx_raw) < pad_frames:
-            extra = pad_frames - len(rx_raw)
-            rx_raw = np.concatenate([np.full(extra, rx_raw[0]), rx_raw])
-            ry_raw = np.concatenate([np.full(extra, ry_raw[0]), ry_raw])
-        tx_pad = np.concatenate([tx[0] + ramp * (rx_raw - tx[0]), tx])
-        ty_pad = np.concatenate([ty[0] + ramp * (ry_raw - ty[0]), ty])
-    else:
-        tx_pad = np.concatenate([np.full(pad_frames, tx[0]), tx])
-        ty_pad = np.concatenate([np.full(pad_frames, ty[0]), ty])
-
-    t_in = np.arange(len(ty_pad), dtype=np.float64) / float(fps)
-
-    # Upsample to >=60 Hz using cubic spline
-    total_s = t_in[-1]
-    n_sim = max(int(math.ceil(total_s * sim_fps)) + 1, 16)
-    t_sim = np.linspace(0.0, total_s, n_sim)
-    cs_x = CubicSpline(t_in, tx_pad, bc_type="natural")
-    cs_y = CubicSpline(t_in, ty_pad, bc_type="natural")
-    sx = cs_x(t_sim)
-    sy = cs_y(t_sim)
-
-    # Guard against tracking noise spikes exceeding NatuPy's validated physical impact envelope
-    dt = total_s / max(n_sim - 1, 1)
-    max_a = max(0.5, float(max_accel_g)) * 9.80665
-    if n_sim >= 5 and dt > 0:
-        ay = np.gradient(np.gradient(sy, dt), dt)
-        peak_a = float(np.max(np.abs(ay)))
-        if peak_a > max_a:
-            scale_down = max_a / peak_a
-            sy = float(np.mean(sy)) + (sy - float(np.mean(sy))) * scale_down
-        ax = np.gradient(np.gradient(sx, dt), dt)
-        peak_ax = float(np.max(np.abs(ax)))
-        if peak_ax > max_a:
-            sx = float(np.mean(sx)) + (sx - float(np.mean(sx))) * (max_a / peak_ax)
-
-    eye3 = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0))
-    positions = [(float(sx[i]), float(sy[i]), 0.0) for i in range(n_sim)]
-    rotations = [eye3] * n_sim
-    arms = [0.0] * n_sim
-
-    t_start = pad_frames / float(fps)
-    sample_indices = [
-        min(n_sim - 1, int(round((t_start + f / float(fps)) * (n_sim - 1) / max(total_s, 1e-6))))
-        for f in range(n)
-    ]
-
-    return _run_natupy_drives(
-        positions=positions,
-        rotations=rotations,
-        arms=arms,
-        sample_indices=sample_indices,
+    """Backward-compatible wrapper around simulate_dual_from_thorax_drives()."""
+    return simulate_dual_from_thorax_drives(
+        thorax_x_m=thorax_x_m,
+        thorax_y_m=thorax_y_m,
+        fps=fps,
         volume_ml=volume_ml,
         condition=condition,
+        yaw_rad=yaw_rad,
         confirm_adult_character=confirm_adult_character,
         side=side,
         softness=softness,
         damping=damping,
         volume_mode=volume_mode,
-        fps=fps,
         sim_fps=sim_fps,
-        activity="tracked_video",
+        smooth_window=smooth_window,
+        max_accel_g=max_accel_g,
     )
 
 
@@ -619,7 +817,6 @@ def render_motion_plot(sim: MotionSimulationResult, width: int = 960, height: in
     img = np.full((height, width, 3), (20, 22, 28), dtype=np.uint8)
     m = sim.metrics
 
-    # Header
     bucket_tag = "FEM bucket" if sim.exact_fem_bucket else "interp"
     tune_tag = "std 1.0/1.0" if sim.fem_standard_tuning else f"s={sim.softness:.2f} d={sim.damping:.2f}"
     title = f"NatuPy Motion: {sim.volume_ml:g} mL ({bucket_tag}) | {sim.condition} | {sim.activity} | {tune_tag}"
@@ -669,16 +866,13 @@ def render_motion_plot(sim: MotionSimulationResult, width: int = 960, height: in
         span = max(vmax - vmin, 2.0)
         lo, hi = vmin - 0.12 * span, vmax + 0.22 * span
 
-        # Zero line
         if lo <= 0.0 <= hi:
             zy = int(round(py1 - 8 - (0.0 - lo) / (hi - lo) * (panel_h - 32)))
             cv2.line(img, (px0 + 1, zy), (px1 - 1, zy), (75, 82, 98), 1)
 
-        # Y axis min/max labels
         cv2.putText(img, f"{hi:+.0f}", (10, py0 + 28), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (150, 160, 178), 1, cv2.LINE_AA)
         cv2.putText(img, f"{lo:+.0f}", (10, py1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (150, 160, 178), 1, cv2.LINE_AA)
 
-        # Legend
         lx = px1 - 10
         for _, col_rgb, lbl in reversed(series_list):
             (tw, _), _ = cv2.getTextSize(lbl, cv2.FONT_HERSHEY_SIMPLEX, 0.40, 1)
@@ -686,7 +880,6 @@ def render_motion_plot(sim: MotionSimulationResult, width: int = 960, height: in
             cv2.line(img, (lx, py0 + 14), (lx + 14, py0 + 14), col_rgb, 2, cv2.LINE_AA)
             cv2.putText(img, lbl, (lx + 18, py0 + 18), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (220, 226, 236), 1, cv2.LINE_AA)
 
-        # Plot curves (note: img is RGB so pass RGB directly!)
         for arr, col_rgb, _ in series_list:
             pts = []
             for k in range(n):
