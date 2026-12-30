@@ -489,13 +489,13 @@ def test_gate8_multi_person_fail_closed_all_tiers(monkeypatch):
 
         def detectMultiScale(self, gray, *args, **kwargs):
             if self.is_front:
-                return np.array([[90, 50, 52, 52], [310, 50, 52, 52]], dtype=np.int32)
+                return np.array([[120, 55, 52, 52], [310, 50, 52, 52]], dtype=np.int32)
             return np.empty((0, 4), dtype=np.int32)
 
     import natupy_comfy.tracker as tracker_mod
 
     monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: pathlib.Path("/tmp"))
-    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeCascade)
+    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeCascade, raising=False)
     tr_haar = analyze_video_track(frames, fps=24.0, view_angle="side_right", target_track=-1)
     assert tr_haar.has_eligible_subject is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_haar.reason
@@ -627,11 +627,12 @@ def test_gate10_composite_stage2_3state_lazy_color_match_and_tail_safety():
     # Color match eliminates 3D VAE shift while keeping background bit-identical
     stage2_shifted = np.clip(base * np.array([1.08, 0.94, 1.05], dtype=np.float32) + np.array([0.07, -0.05, 0.04], dtype=np.float32), 0.0, 1.0)
     out_matched, used_s2 = node.composite(base, mask, needs_stage2=True, stage2_images=stage2_shifted, color_match=True)
+    out_matched_np = out_matched.detach().cpu().numpy() if hasattr(out_matched, "detach") else np.asarray(out_matched, dtype=np.float32)
     out_unmatched = composite_stage2_frames(base, stage2_shifted, mask, color_match=False)
     assert used_s2 is True
-    assert np.array_equal(out_matched[mask == 0.0], base[mask == 0.0])
+    assert np.array_equal(out_matched_np[mask == 0.0], base[mask == 0.0])
     fg = mask > 0.9
-    assert float(np.mean(np.abs(out_matched[fg] - base[fg]))) < float(np.mean(np.abs(out_unmatched[fg] - base[fg]))) * 0.25
+    assert float(np.mean(np.abs(out_matched_np[fg] - base[fg]))) < float(np.mean(np.abs(out_unmatched[fg] - base[fg]))) * 0.25
 
     # Shorter Stage-2 tail safety: frames b_s2..b-1 MUST remain exact original base tail (NOT frozen last frame!)
     short_s2 = np.zeros((4, h, w, 3), dtype=np.float32)  # distinct dark Stage-2 for frames 0..3 only
@@ -1097,7 +1098,8 @@ def test_gate13_real_video_end_to_end_smoke():
 
     assert applied is True
     assert final_img.shape == batch.shape
-    assert np.all(np.isfinite(final_img))
+    final_np = final_img.detach().cpu().numpy() if hasattr(final_img, "detach") else np.asarray(final_img, dtype=np.float32)
+    assert np.all(np.isfinite(final_np))
     tel = json.loads(tel_json)
     assert tel["min_det_j"] >= 0.20
     assert (t3 - t0) < 15.0, f"Too slow: track={t1-t0:.2f}s warp={t2-t1:.2f}s comp={t3-t2:.2f}s"
@@ -1362,7 +1364,7 @@ def test_r3_item6_partial_second_person_malformed_pose_and_240f_haar_stability(m
             return np.empty((0, 4), dtype=np.int32)
 
     monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: pathlib.Path("/tmp"))
-    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeHaarSingleFace)
+    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeHaarSingleFace, raising=False)
     tr_240 = analyze_video_track(long_frames, fps=24.0, roi_mode="auto", camera_stabilize=False)
     assert tr_240.has_eligible_subject is True
     assert tr_240.shots[0].detection_method == "opencv_haar"
@@ -1830,7 +1832,8 @@ def test_v021_hog_multiframe_drift_outlier_rejection_and_backview_turn(monkeypat
             return np.array([[175, 42, 130, 260]], dtype=np.int32), np.array([1.4], dtype=np.float64)
 
     monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: None)
-    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOG)
+    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOG, raising=False)
+    monkeypatch.setattr(cv2, "HOGDescriptor_getDefaultPeopleDetector", lambda: None, raising=False)
 
     tr = analyze_video_track(frames, fps=24.0, roi_mode="auto", camera_stabilize=False)
     assert tr.has_eligible_subject is True
@@ -1864,7 +1867,7 @@ def test_v021_hog_multiframe_drift_outlier_rejection_and_backview_turn(monkeypat
             cv2.circle(c2, (cx, 74), 20, (215, 170, 145), -1)
         frames_2p[t] = c2.astype(np.float32) / 255.0
 
-    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOGTwo)
+    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOGTwo, raising=False)
     tr_2p_def = analyze_video_track(frames_2p, fps=24.0, roi_mode="auto", camera_stabilize=False)
     assert tr_2p_def.has_eligible_subject is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_2p_def.reason
@@ -1911,3 +1914,115 @@ def test_v021_high_volume_effective_displacement_no_collapse():
     assert eff_by_vol[400.0] > eff_by_vol[200.0]
     assert eff_by_vol[743.54] > eff_by_vol[400.0]
     assert eff_by_vol[984.55] >= eff_by_vol[400.0] * 1.15
+
+
+def test_v021_audit_p0_p1_regressions(monkeypatch):
+    """Regression suite for pre-publish audit findings: P0-2, P1-1, P1-2, P1-4, and edge-frame safety."""
+    import importlib.util
+    import sys as _sys
+    import types as _types
+
+    # 1. P0-2: skip_if_multiple MUST fail closed when given an all-people track (both video & still paths!)
+    b, h, w = 18, 360, 560
+    frames = np.zeros((b, h, w, 3), dtype=np.float32)
+    poses = []
+    for f in range(b):
+        canvas = np.full((h, w, 3), (185, 178, 165), dtype=np.uint8)
+        dy = int(round(24.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
+        _draw_side_avatar(canvas, 230.0, 130.0 + dy, facing="right")
+        _draw_side_avatar(canvas, 330.0, 130.0 + dy, facing="right")
+        frames[f] = canvas.astype(np.float32) / 255.0
+        p0 = {0: (255, 88 + dy, 0.9), 1: (230, 130 + dy, 0.9), 2: (226, 135 + dy, 0.85), 5: (234, 135 + dy, 0.85), 8: (228, 295 + dy, 0.85), 11: (232, 295 + dy, 0.85)}
+        p1 = {0: (355, 88 + dy, 0.9), 1: (330, 130 + dy, 0.9), 2: (326, 135 + dy, 0.85), 5: (334, 135 + dy, 0.85), 8: (328, 295 + dy, 0.85), 11: (332, 295 + dy, 0.85)}
+        poses.append(_pose_dict_18(w, h, [p0, p1]))
+
+    tr_all = analyze_video_track(frames, fps=24.0, pose_keypoints=poses, analyze_all_people=True)
+    assert tr_all.has_eligible_subject is True and tr_all.shots[0].selected_track == -1
+
+    r_vid_skip = warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_all,
+        multi_person_mode="skip_if_multiple",
+    )
+    assert r_vid_skip.applied is False and "MULTI_PERSON" in r_vid_skip.reason
+    assert np.array_equal(r_vid_skip.images_rgb, frames)
+
+    sim_s = simulate_from_activity(400.0, "none", "jump_rope", frames=8, fps=24.0, confirm_adult_character=True)
+    r_still_skip = warp_still_image_canvas(
+        frames[:1], sim_s, confirm_adult_character=True, confirm_generated_or_cg=True, track=tr_all
+    )
+    assert r_still_skip.applied is False and "MULTI_PERSON" in r_still_skip.reason
+
+    # 2. P1-2: Overlapping people (100 px gap at 984.55 mL none) MUST satisfy combined 4-corner pixel det J >= 0.20!
+    r_ov = warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=984.55,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        pose_keypoints=poses,
+        warp_mode="additive",
+        multi_person_mode="all_confirmed_adults",
+        capture_pixel_fields=True,
+    )
+    assert r_ov.applied is True
+    assert r_ov.pixel_warp_fields is not None and len(r_ov.pixel_warp_fields) > 0
+    indep_min = min(compute_pixel_det_j_min(dx, dy) for dx, dy in r_ov.pixel_warp_fields)
+    assert indep_min >= 0.20, f"Overlapping multi-person combined det J fell below 0.20: {indep_min}"
+    assert abs(indep_min - r_ov.telemetry["min_det_j"]) < 0.005
+
+    # 3. P1-4: Malformed per_track_volumes_json (huge int overflow, non-ASCII digits, long key, strict mismatch) fails closed
+    for bad_j, vmode in (
+        ('{"0": ' + ("9" * 400) + "}", "interpolate"),
+        ('{"²": 5}', "interpolate"),
+        ('{"①": 5}', "interpolate"),
+        ('{"' + ("1" * 5000) + '": 400}', "interpolate"),
+        ('{"0": 350}', "strict"),
+    ):
+        r_bad = warp_video_self_refine(
+            frames[:6],
+            fps=24.0,
+            volume_ml=400.0,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            volume_mode=vmode,
+            per_track_volumes_json=bad_j,
+        )
+        assert r_bad.applied is False and "SKIPPED_INVALID_PER_TRACK_VOLUMES" in r_bad.reason
+
+    # 4. P1-1: Missing cv2 inside ComfyUI package import MUST raise ImportError (never fall back to core nodes!)
+    fake_core = _types.ModuleType("nodes")
+    fake_core.NODE_CLASS_MAPPINGS = {"KSampler": object}
+    fake_core.NODE_DISPLAY_NAME_MAPPINGS = {"KSampler": "KSampler"}
+    monkeypatch.setitem(_sys.modules, "nodes", fake_core)
+    monkeypatch.setitem(_sys.modules, "cv2", None)
+    pkg_name = "_natupy_pkg_import_check"
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    spec = importlib.util.spec_from_file_location(
+        pkg_name, str(repo_root / "__init__.py"), submodule_search_locations=[str(repo_root)]
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(_sys.modules, pkg_name, mod)
+    with pytest.raises(ImportError):
+        spec.loader.exec_module(mod)
+
+    # 5. Edge-case 0-frame & 16x16 tiny frame safety (no IndexError, no DIS segfault!)
+    tr_zero = analyze_video_track(np.zeros((0, 64, 64, 3), dtype=np.float32))
+    assert tr_zero.has_eligible_subject is False
+    tr_tiny = analyze_video_track(np.full((6, 16, 16, 3), 0.5, dtype=np.float32), roi_mode="manual")
+    assert tr_tiny.has_eligible_subject is False and "TOO_SMALL" in tr_tiny.reason
+    r_tiny = warp_video_self_refine(
+        np.full((6, 16, 16, 3), 0.5, dtype=np.float32),
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        roi_mode="manual",
+    )
+    assert r_tiny.applied is False and "TOO_SMALL" in r_tiny.reason

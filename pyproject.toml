@@ -16,11 +16,11 @@ dependencies = [
 dev = ["pytest>=8.0.0"]
 
 [project.urls]
-Repository = "https://github.com/OWNER/ComfyUI-NatuPy"
+Repository = "https://github.com/hibalos/ComfyUI-NatuPy"
 Upstream-NatuPy = "https://github.com/mino-minomushi/NatuPy"
 
 [tool.comfy]
-PublisherId = "CHANGE_ME_PUBLISHER_ID"
+PublisherId = "hibalos"
 DisplayName = "ComfyUI-NatuPy"
 Icon = ""
 

@@ -11,7 +11,7 @@ ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-m
 
 ---
 
-## Architecture (`v0.2.0` — 7 Modular Nodes)
+## Architecture (`v0.2.1` — 7 Modular Nodes)
 
 1. **Default Pure-2.5D Canonical-TPS Warp (Zero Extra Diffusion Pass)**:
    - `NatuPyTrackAndAnalyze` segments shot cuts (zero cross-cut bleed), handles multi-person fail-closed tracklet matching, estimates yaw-invariant vertical `px_per_mm`, continuous `yaw(t)`, raised-arm guards, camera-compensated 3D thorax drives, SNR-gated observed bust motion, and occlusion masks (external `MASK` or built-in yaw-ordered capsules + DIS outlier blobs).
@@ -43,24 +43,25 @@ ComfyUI custom nodes (`v0.2.1`) integrating **[NatuPy](https://github.com/mino-m
 
 ## Verified Real-Video Benchmark & Edge-Case Matrix (`v0.2.1`)
 
-All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-generated videos (zero external pose JSONs required, CPU-only OpenCV/SciPy tracking + warp, strict `det J >= 0.20` 4-corner Jacobian invariant and `0.0000` outside-mask pixel leakage):
+All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-generated videos using the documented `pip install -r requirements.txt` stack (`opencv-python 4.x`, zero external pose JSONs required, CPU-only tracking + warp, strict 4-corner pixel `det J >= 0.20`, and `0.0000` outside-mask pixel leakage). When Haar cascades or HOG are unavailable (e.g., Debian system OpenCV or OpenCV 5.0), the tracker automatically falls back to HOG and/or foreground-separated skin tracking.
 
 ### 1. Continuous Volume Sweep (`0.0 → 984.55 mL`, Side Jump Rope)
-- **`0 mL` (`additive`)**: bit-identical passthrough (`0.0 px` added); **`0 mL` (`residual`, default)**: actively counter-dampens existing Stage-1 bounce toward zero.
-- **`100 → 984.55 mL` (`none`)**: strictly monotonic effective pixel amplitude (`3.7 → 12.5 → 33.6 → 42.8 → 43.5 px`, ROI p95 diff `7.6 → 16.2 → 30.3 → 33.9 → 46.4 / 255`) with smooth silhouette preservation (`det J >= 0.201`, `outside_mask = 0.0000`).
+- **`0 mL` (`residual`, default)**: actively counter-dampens existing Stage-1 bounce toward zero (including inside `per_track_volumes_json`).
+- **`0 mL` (`additive`)**: bit-identical passthrough (`0.0 px` added; useful in `per_track_volumes_json` to leave a track completely untouched).
+- **`100 → 984.55 mL` (`none`)**: strictly monotonic effective pixel amplitude and visual ROI shift with smooth silhouette preservation (`det J >= 0.20`, `outside_mask = 0.0000`).
 
 ![0 to 984.55 mL Side-View Zoomed Sweep](docs/verification_0_to_985ml_sweep.png)
 
 ### 2. Diverse Real-Video Pattern Matrix (8 Patterns)
 
-| Pattern | Detection / Gate | Behavior Verified | Outside Mask Diff |
+| Pattern | Detection / Gate (`opencv-python 4.x`) | Behavior Verified | Outside Mask Diff |
 |---|---|---|---:|
-| **P1: Front Jog (Moving Camera)** | `skin_heuristic_fallback` (`front`) | Independent dual L+R warp (`400 → 744 mL`: eff `14.6 → 27.8 px`), RANSAC camera comp | `0.0000` |
-| **P2: Static Standing** | `skin_heuristic_fallback` (`front`) | Static deadband skips warp — 100% bit-identical passthrough | `0.0000` |
-| **P3: Hands Crossing Chest** | `skin_heuristic_fallback` + DIS occ | Red DIS occlusion mask freezes crossed forearms (`diff=0.00`), resumes smoothly when arms open | `0.0000` |
-| **P4: 180° Turn / Back View** | Multi-frame `opencv_hog` + face turn guard | Drift-free anchor + automatic `w_yaw → 0` fade during back-view frames, resumes on front | `0.0000` |
-| **P5: Two Adults Side-by-Side** | Multi-frame `opencv_hog` (`ppl=2`) | Default fails closed with `#0/#1` overlay; `all_confirmed_adults` applies independent per-track mL (`#0=0 mL` untouched, `#1=744 mL` warped) | `0.0000` |
-| **P6: Adult Male Humor Mode** | `allow_male_subjects=True` (`side_right`) | Default skips male-only prompts; opt-in enables adult pectoral prose + side-profile pectoral warp | `0.0000` |
+| **P1: Front Jog (Moving Camera)** | `opencv_haar` (`front`) | Independent dual L+R warp (`400 → 744 mL` monotonic increase), RANSAC camera comp | `0.0000` |
+| **P2: Static Standing** | `opencv_haar` (`front`) | Static deadband skips default `bra` `residual` warp — 100% bit-identical passthrough | `0.0000` |
+| **P3: Hands Crossing Chest** | `opencv_haar` + DIS occ | Red DIS occlusion mask protects crossed forearms, resumes smoothly when arms open | `0.0000` |
+| **P4: 180° Turn / Back View** | `opencv_haar` + HOG gap bridge + face turn guard | Drift-free anchor + automatic `w_yaw → 0.0` fade during back-view frames, resumes on front | `0.0000` |
+| **P5: Two Adults Side-by-Side** | `opencv_haar` (`ppl=2`) | Default fails closed with `#0/#1` overlay; `all_confirmed_adults` applies per-track mL (`#0=0 mL` untouched in `additive`, `#1=744 mL` warped) | `0.0000` |
+| **P6: Adult Male Humor Mode** | `allow_male_subjects=True` (`opencv_haar`, `side_right`) | Default skips male-only prompts; opt-in enables adult pectoral prose + side-profile pectoral warp (hard minor guard remains strict) | `0.0000` |
 | **P7: Hard Scene Cut (3 Shots)** | `detect_shot_cuts` (`shots=3`) | Zero cross-cut bleed: Non-human (`diff=0.0000`) → Front Jog (warped) → Static Stand (`diff=0.0000`) | `0.0000` |
 | **P8: Non-Human Clip** | Auto gate (`ppl=0`) | Cleanly skipped (`applied=False`, bit-identical) | `0.0000` |
 
@@ -73,7 +74,7 @@ All 7 nodes were verified on diverse `960x544` (`24 fps`, `124 frames`) real AI-
 Keep dependencies minimal (4 packages only, no bundled weights):
 ```bash
 cd ComfyUI/custom_nodes
-git clone https://github.com/OWNER/ComfyUI-NatuPy.git
+git clone https://github.com/hibalos/ComfyUI-NatuPy.git
 cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```

@@ -123,10 +123,26 @@ _EN_MINOR_PATTERNS = (
     r"(?<![a-z])shota(?:con)?(?![a-z])",
     r"(?<![a-z])girls?(?![a-z])",
     r"(?<![a-z])boys?(?![a-z])",
+    r"(?<![a-z])lads?(?![a-z])",
+    r"(?<![a-z])youths?(?![a-z])",
+    r"(?<![a-z])not\s+yet\s+an?\s+adult(?![a-z])",
     r"(?<![a-z])sons?(?![a-z])",
     r"(?<![a-z])daughters?(?![a-z])",
 )
 _EN_MINOR_RE = re.compile("|".join(_EN_MINOR_PATTERNS), re.IGNORECASE)
+
+# Block "pupil"/"pupils" as a student term while sparing anatomical "eye pupil" / "dilated pupils"
+_EN_PUPIL_WORD_RE = re.compile(
+    r"(?<!eye\s)(?<!eyes\s)(?<!dilated\s)(?<!constricted\s)(?<!dark\s)(?<!her\s)(?<!his\s)(?<![a-z])pupils?(?![a-z])",
+    re.IGNORECASE,
+)
+
+# Under-18 ordinal birthdays (e.g. "his 16th birthday", "her seventeenth birthday"); 18th+ still allowed
+_EN_BIRTHDAY_RE = re.compile(
+    r"(?<![a-z0-9])(?:([1-9]|1[0-7])(?:st|nd|rd|th)|first|second|third|fourth|fifth|sixth|seventh|eighth|"
+    r"ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth)[\s-]+birthday(?![a-z])",
+    re.IGNORECASE,
+)
 
 # Context-aware "minor" & "baby" rules: block human minors/babies without false-triggering
 # on musical/technical phrases ("minor key", "minor camera shake") or colors/plants ("baby blue", "baby's breath").
@@ -165,7 +181,10 @@ _NON_AGE_UNITS = (
     r"steps(?=\s+(?:from|away|behind|ahead|apart|above|below)(?![a-z]))|"
     r"shots|k|p)(?![a-z]))"
 )
-_EN_AGE_SUBJECT = r"(?:she|he|who|woman|lady|female|dancer|athlete|model|runner|character)"
+_EN_AGE_SUBJECT = (
+    r"(?:she|he|who|woman|lady|female|man|male|guy|gentleman|actor|husband|boyfriend|"
+    r"dancer|athlete|model|runner|character|person)"
+)
 _EN_AGE_ADV = (
     r"(?:only|just|now|barely|still|almost|nearly|about|around|recently|"
     r"currently|exactly|actually|already|really|merely|roughly|approximately)"
@@ -183,9 +202,9 @@ _EN_SUBJECT_IS_AGE_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_SUBJECT_BARE_AGE_RE = re.compile(
-    r"(?:(?<![a-z])(?:woman|lady|female|dancer|athlete|model|runner|character)\s+(\d{1,2})\s+"
+    r"(?:(?<![a-z])(?:woman|lady|female|man|male|guy|gentleman|actor|husband|boyfriend|dancer|athlete|model|runner|character|person)\s+(\d{1,2})\s+"
     r"(?:dancing|running|jumping|jogging|walking|posing|standing|smiling|wearing|in|at|on|with)(?![a-z])"
-    r"|(?<![a-z0-9])(\d{1,2})[\s-]+years?\s+(?:woman|lady|female|dancer|athlete|model|runner|character)(?![a-z]))",
+    r"|(?<![a-z0-9])(\d{1,2})[\s-]+years?\s+(?:woman|lady|female|man|male|guy|gentleman|actor|husband|boyfriend|dancer|athlete|model|runner|character|person)(?![a-z]))",
     re.IGNORECASE,
 )
 
@@ -235,19 +254,20 @@ _EN_UNDER_18_PHRASE_RE = re.compile(
 
 # Japanese underage / minor / mixed-group minor indicators (fail-closed, zero adult compound false positives!)
 _JA_MINOR_RE = re.compile(
-    r"(?:幼児|乳児|児童|園児|小学生|中学生|高校生|中高生|女子高生|女子校生|女子中学生|女子小学生|"
-    r"子ども|子供|こども|未成年|思春期|幼女|女児|少女|美少女|少年|"
-    r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|女学生|"
+    r"(?:幼児|乳児|児童|園児|小学生|中学生|高校生|中高生|"
+    r"女子高生|女子校生|女子中学生|女子小学生|男子高校生|男子高生|男子中学生|男子小学生|"
+    r"子ども|子供|こども|未成年|思春期|幼女|女児|男児|少女|美少女|少年|坊や|ぼっちゃん|"
+    r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|制服の男子|女学生|男子学生|"
     r"10代|(?<![二三四五六七八九])十代|"
     r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|年|校)|"
     r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮])中[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![画空背途真最地海面像])中[一二三](?:生|女子|男子|年)|"
     r"中学[1-3一二三](?:年生?)?|小学[1-6一二三四五六](?:年生?)?|"
     r"高校の制服|中学校の制服|赤ちゃん|"
-    r"しょうじょ|しょうねん|ちゅうがくせい|こうこうせい|しょうがくせい|おんなのこ|おとこのこ|ようじ|"
+    r"しょうじょ|しょうねん|ちゅうがくせい|こうこうせい|しょうがくせい|おんなのこ|おとこのこ|ようじ|だんじ|ぼうや|"
     r"(?<![ァ-ヶー])ロリ|ショタ|(?<![ァ-ヶー])ティーン)"
 )
-# ASCII JS/JC/JK must NOT match inside English words like JSON, JSX, JQuery
-_JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(?:JS|JC|JK)(?![A-Za-z])")
+# ASCII JS/JC/JK/DK must NOT match inside English words like JSON, JSX, JQuery, JDK
+_JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(?:JS|JC|JK|DK)(?![A-Za-z])")
 _JA_AGE_RE = re.compile(r"(?:(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)|年齢\s*(?:は|[:=：])?\s*(\d{1,2})(?![0-9]))")
 _JA_NENREI_KANJI_RE = re.compile(r"年齢\s*(?:は|[:=：])?\s*([〇零一二三四五六七八九十]+)")
 _JA_MIMAN_NUM_RE = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)?\s*未満")
@@ -288,12 +308,23 @@ _EN_NEUTRAL_HUMAN_RE = re.compile(
 )
 _JA_NEUTRAL_HUMAN_RE = re.compile(r"(?:モデル|ダンサー|ランナー|アスリート|アイドル|ナース)")
 
-# Male cues (if present without any explicit female cue, skip)
+# Male cues: split explicit human nouns from pronoun/adjective cues so animals/objects ("male lion", "a dog and his ball") don't pass!
+_EN_MALE_HUMAN_RE = re.compile(
+    r"\b(?:man|men|gentleman|guy|guys|bearded\s+man|businessman|boyfriend|husband|actor|bodybuilder)\b",
+    re.IGNORECASE,
+)
+_EN_MALE_WEAK_RE = re.compile(r"\b(?:male|he|his|him)\b", re.IGNORECASE)
 _EN_MALE_RE = re.compile(
-    r"\b(?:man|men|male|gentleman|bearded\s+man|businessman|boyfriend|husband|actor|he|his|him)\b",
+    r"\b(?:man|men|male|gentleman|guy|guys|bearded\s+man|businessman|boyfriend|husband|actor|bodybuilder|he|his|him)\b",
     re.IGNORECASE,
 )
 _JA_MALE_RE = re.compile(r"(?:男性|おじさん|お兄さん|彼氏|夫|紳士|青年|メンズ)")
+_EN_NON_HUMAN_RE = re.compile(
+    r"\b(?:lion|lions|dog|dogs|puppy|cat|cats|wolf|wolves|bear|bears|tiger|tigers|horse|horses|stallion|bull|rooster|"
+    r"deer|stag|fox|bird|eagle|whale|dolphin|shark|monkey|ape|gorilla|elephant|animal|pet|"
+    r"robot|robots|sculpture|sculptures|statue|statues|figurine|mannequin)\b",
+    re.IGNORECASE,
+)
 
 # Chest out-of-frame / occluded framing cues
 _FRAMING_OUT_RE = re.compile(
@@ -308,7 +339,7 @@ _FRAMING_OUT_RE = re.compile(
 # Unsupported poses explicitly listed in NatuPy README (lying down, upside down, static statue)
 _UNSUPPORTED_POSE_RE = re.compile(
     r"(?:\b(?:lying\s+down|lying\s+on|sleeping|asleep|upside\s+down|handstand|headstand|"
-    r"statue|mannequin|frozen\s+still)\b|(?:寝ている|仰向け|うつ伏せ|逆立ち|銅像|マネキン))",
+    r"statue|sculpture|mannequin|frozen\s+still)\b|(?:寝ている|仰向け|うつ伏せ|逆立ち|銅像|彫刻|マネキン))",
     re.IGNORECASE,
 )
 
@@ -463,6 +494,14 @@ def check_minor_guard(prompt: str) -> str | None:
         if m:
             return f"minor_term:{m.group(0)}"
 
+        m = _EN_PUPIL_WORD_RE.search(variant)
+        if m:
+            return f"minor_term:{m.group(0)}"
+
+        m = _EN_BIRTHDAY_RE.search(variant)
+        if m:
+            return f"minor_birthday:{m.group(0)}"
+
         m = _JA_MINOR_RE.search(variant)
         if m:
             return f"minor_term_ja:{m.group(0)}"
@@ -589,8 +628,13 @@ def evaluate_prompt_gate(
         )
 
     has_explicit_female = bool(_EN_FEMALE_RE.search(text) or _JA_FEMALE_RE.search(text))
-    has_male = bool(_EN_MALE_RE.search(text) or _JA_MALE_RE.search(text))
+    has_male_human = bool(_EN_MALE_HUMAN_RE.search(text) or _JA_MALE_RE.search(text))
+    has_male_weak = bool(_EN_MALE_WEAK_RE.search(text))
     has_neutral_human = bool(_EN_NEUTRAL_HUMAN_RE.search(text) or _JA_NEUTRAL_HUMAN_RE.search(text))
+    has_non_human = bool(_EN_NON_HUMAN_RE.search(text))
+    # Weak male pronoun/adjective ("male lion", "male robot", "a dog and his ball") does NOT qualify as a human subject
+    # when paired with a non-human noun and no explicit human noun!
+    has_male = has_male_human or (has_male_weak and (has_neutral_human or not has_non_human))
 
     subject_style = "standard"
     if has_male and not has_explicit_female:

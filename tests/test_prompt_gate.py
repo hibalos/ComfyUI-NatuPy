@@ -622,16 +622,45 @@ def test_v021_allow_male_subjects_pectoral_humor_and_minor_guard_strict():
         "A teenage boy jogging in a gym.",
         "A 16-year-old man running on a track.",
         "A bearded man jogging with his son in a park.",
+        "the man is 16, running",
+        "a man 16 running",
+        "16 year male running",
+        "the man is sixteen and running",
+        "a man turned 17",
+        "the actor is 16",
+        "the boyfriend is 17 running",
+        "his 16th birthday, a man jumping rope",
+        "a man, not yet an adult, running",
+        "young lad running in a gym",
+        "male pupil running on track",
+        "male youth jogging in a park",
         "体育館で縄跳びをする少年",
         "公園を走る男の子",
+        "男児と男性が走る",
+        "坊やが走る",
+        "男子学生が走る",
+        "DKが縄跳びをしている",
         "高2の男子生徒がジャンプしている",
     ):
         res_m = evaluate_and_inject_prompt(
             male_minor, volume_ml=400.0, condition="none", confirm_adult_character=True, allow_male_subjects=True
         )
-        assert res_m["applied"] is False
+        assert res_m["applied"] is False, f"Male minor leaked: {male_minor!r} -> {res_m}"
         assert res_m["gate_status"] == "BLOCKED_MINOR_OR_AMBIGUOUS_AGE"
         assert res_m["prompt"] == male_minor
+
+    # Non-human / animal / sculpture prompts MUST NOT become eligible under allow_male_subjects=True!
+    for non_human in (
+        "a male lion running across savanna",
+        "a male dog jumping in a park",
+        "a male robot dancing on stage",
+        "a male marble sculpture in a museum",
+        "a dog and his ball in a sunlit park",
+    ):
+        res_nh = evaluate_and_inject_prompt(
+            non_human, volume_ml=400.0, condition="none", confirm_adult_character=True, allow_male_subjects=True
+        )
+        assert res_nh["applied"] is False, f"Non-human leaked: {non_human!r} -> {res_nh}"
 
     # 0.0 mL cleanly skips prompt injection; 50.0 mL succeeds; negative raises ValueError
     en_w = "An adult woman in her twenties jumping rope in a gym."

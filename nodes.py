@@ -1,4 +1,4 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.2.0 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.2.1 (7 nodes)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-try:
+if __package__:
     from .natupy_comfy.advisor import (
         AdvisorResult,
         apply_monotonic_advice,
@@ -35,7 +35,7 @@ try:
         warp_still_image_canvas,
         warp_video_self_refine,
     )
-except ImportError:  # pragma: no cover - direct top-level import
+else:  # pragma: no cover - direct top-level import
     from natupy_comfy.advisor import (
         AdvisorResult,
         apply_monotonic_advice,
