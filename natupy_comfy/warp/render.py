@@ -27,9 +27,15 @@ def _solve_single_side_coarse_field(
     deltas_v_mm: np.ndarray,
     occ_coarse_soft: np.ndarray | None = None,
     min_det_j_target: float = 0.22,
+    anatomical_pin_coarse: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool]:
     du_fwd = np.tensordot(tps.basis, deltas_u_mm.astype(np.float32), axes=([2], [0])) * tps.taper_coarse
     dv_fwd = np.tensordot(tps.basis, deltas_v_mm.astype(np.float32), axes=([2], [0])) * tps.taper_coarse
+    pin_f: np.ndarray | None = None
+    if anatomical_pin_coarse is not None:
+        pin_f = np.clip(anatomical_pin_coarse.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+        du_fwd = du_fwd * pin_f
+        dv_fwd = dv_fwd * pin_f
     det_j_clamped = False
 
     min_jf = _min_fwd_jacobian_coarse(du_fwd, dv_fwd, tps.step_u, tps.step_v)
@@ -71,6 +77,9 @@ def _solve_single_side_coarse_field(
             break
     du_inv = inv_2ch[..., 0] * tps.outer_rim_coarse
     dv_inv = inv_2ch[..., 1] * tps.outer_rim_coarse
+    if pin_f is not None:
+        du_inv = du_inv * pin_f
+        dv_inv = dv_inv * pin_f
 
     if occ_coarse_soft is not None:
         keep = np.clip(1.0 - occ_coarse_soft, 0.0, 1.0).astype(np.float32)
@@ -423,6 +432,66 @@ def _sample_alpha_roi_crop(matte: Any, sx0: int, sy0: int, sx1: int, sy1: int) -
     return out
 
 
+def _build_anatomical_pin_coarse(
+    tps: _SingleSideTPSBasis,
+    origin_x: float,
+    origin_y: float,
+    px_per_mm: float,
+    yaw_rad: float,
+    shoulder_xy: tuple[tuple[float, float, float] | None, tuple[float, float, float] | None] | None,
+) -> np.ndarray:
+    """Build superior clavicle/collar pin and C1 yaw-smooth lateral sleeve/armpit guard on the coarse TPS grid."""
+    l_sh = shoulder_xy[0] if shoulder_xy is not None else None
+    r_sh = shoulder_xy[1] if shoulder_xy is not None else None
+    has_l = (
+        l_sh is not None
+        and len(l_sh) >= 3
+        and float(l_sh[2]) >= 0.25
+        and math.isfinite(float(l_sh[0]))
+        and math.isfinite(float(l_sh[1]))
+    )
+    has_r = (
+        r_sh is not None
+        and len(r_sh) >= 3
+        and float(r_sh[2]) >= 0.25
+        and math.isfinite(float(r_sh[0]))
+        and math.isfinite(float(r_sh[1]))
+    )
+    if has_l and has_r:
+        assert l_sh is not None and r_sh is not None
+        ny_f = 0.5 * (float(l_sh[1]) + float(r_sh[1]))
+    elif has_l:
+        assert l_sh is not None
+        ny_f = float(l_sh[1])
+    elif has_r:
+        assert r_sh is not None
+        ny_f = float(r_sh[1])
+    else:
+        ny_f = float(origin_y) - 130.0 * float(px_per_mm)
+
+    us_g = np.linspace(tps.u_min, tps.u_max, tps.gw, dtype=np.float32)
+    vs_g = np.linspace(tps.v_min, tps.v_max, tps.gh, dtype=np.float32)
+    xs_grid = float(origin_x) + us_g * float(px_per_mm)
+    ys_grid = float(origin_y) + vs_g * float(px_per_mm)
+    collar_pin = _smoothstep(ys_grid, ny_f + 18.0 * px_per_mm, ny_f + 62.0 * px_per_mm).astype(np.float32)
+
+    yaw_deg = math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
+    if has_l and has_r and abs(float(l_sh[0]) - float(r_sh[0])) > 40.0 * px_per_mm and abs(yaw_deg) < 48.0:
+        assert l_sh is not None and r_sh is not None
+        sh_lo = min(float(l_sh[0]), float(r_sh[0]))
+        sh_hi = max(float(l_sh[0]), float(r_sh[0]))
+        sh_w = sh_hi - sh_lo
+        w_front_slv = float(1.0 - _smoothstep(abs(yaw_deg), 30.0, 48.0))
+        w_pin_l = float(1.0 - _smoothstep(-yaw_deg, 5.0, 20.0))
+        w_pin_r = float(1.0 - _smoothstep(yaw_deg, 5.0, 20.0))
+        p_l = (1.0 - w_pin_l) + w_pin_l * _smoothstep(xs_grid, sh_lo + 0.02 * sh_w, sh_lo + 0.16 * sh_w)
+        p_r = (1.0 - w_pin_r) + w_pin_r * (1.0 - _smoothstep(xs_grid, sh_hi - 0.16 * sh_w, sh_hi - 0.02 * sh_w))
+        slv_pin = ((1.0 - w_front_slv) + w_front_slv * (p_l * p_r)).astype(np.float32)
+    else:
+        slv_pin = np.ones(tps.gw, dtype=np.float32)
+    return (collar_pin[:, None] * slv_pin[None, :]).astype(np.float32)
+
+
 def _build_person_field_roi(
     frame_img: np.ndarray,
     side_bases: dict[str, _SingleSideTPSBasis],
@@ -438,16 +507,30 @@ def _build_person_field_roi(
     occ_is_u8: bool = False,
     occ_patch: tuple[int, int, int, int, np.ndarray] | None = None,
     compute_latent_mask: bool = True,
+    joint_basis: _SingleSideTPSBasis | None = None,
+    shoulder_xy: tuple[tuple[float, float, float] | None, tuple[float, float, float] | None] | None = None,
+    min_det_j_target: float = 0.26,
 ) -> tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool] | None:
     h, w = frame_img.shape[:2]
     active_sides = [sd for sd in ("L", "R") if side_weights.get(sd, 0.0) > 1e-6 and sd in side_bases]
     if not active_sides:
         return None
 
-    u_min = min(side_bases[sd].u_min for sd in active_sides)
-    u_max = max(side_bases[sd].u_max for sd in active_sides)
-    v_min = min(side_bases[sd].v_min for sd in active_sides)
-    v_max = max(side_bases[sd].v_max for sd in active_sides)
+    use_joint = (
+        len(active_sides) == 2
+        and joint_basis is not None
+        and "L" in deltas_by_side_mm
+        and "R" in deltas_by_side_mm
+    )
+    if use_joint:
+        assert joint_basis is not None
+        u_min, u_max = joint_basis.u_min, joint_basis.u_max
+        v_min, v_max = joint_basis.v_min, joint_basis.v_max
+    else:
+        u_min = min(side_bases[sd].u_min for sd in active_sides)
+        u_max = max(side_bases[sd].u_max for sd in active_sides)
+        v_min = min(side_bases[sd].v_min for sd in active_sides)
+        v_max = max(side_bases[sd].v_max for sd in active_sides)
 
     x0 = max(0, int(math.floor(origin_x + u_min * px_per_mm)))
     x1 = min(w, int(math.ceil(origin_x + u_max * px_per_mm)))
@@ -472,6 +555,52 @@ def _build_person_field_roi(
     u_mm_vec = (xs_roi - np.float32(origin_x)) * inv_ppm
     v_mm_vec = (ys_roi - np.float32(origin_y)) * inv_ppm
 
+    if use_joint:
+        assert joint_basis is not None
+        w_L = np.float32(side_weights["L"])
+        w_R = np.float32(side_weights["R"])
+        du_all = np.concatenate([deltas_by_side_mm["L"][0] * w_L, deltas_by_side_mm["R"][0] * w_R], axis=0).astype(np.float32)
+        dv_all = np.concatenate([deltas_by_side_mm["L"][1] * w_L, deltas_by_side_mm["R"][1] * w_R], axis=0).astype(np.float32)
+        pin_coarse = _build_anatomical_pin_coarse(joint_basis, origin_x, origin_y, px_per_mm, yaw_rad, shoulder_xy)
+        du_inv_mm, dv_inv_mm, clamped_j = _solve_single_side_coarse_field(
+            joint_basis,
+            du_all,
+            dv_all,
+            occ_coarse_soft=None,
+            min_det_j_target=min_det_j_target,
+            anatomical_pin_coarse=pin_coarse,
+        )
+        if clamped_j:
+            det_j_clamped = True
+
+        gx = (u_mm_vec - np.float32(joint_basis.u_min)) * np.float32(
+            (joint_basis.gw - 1) / max(joint_basis.u_max - joint_basis.u_min, 1e-6)
+        )
+        gy = (v_mm_vec - np.float32(joint_basis.v_min)) * np.float32(
+            (joint_basis.gh - 1) / max(joint_basis.v_max - joint_basis.v_min, 1e-6)
+        )
+        valid_x = np.flatnonzero((gx > np.float32(-1.0)) & (gx < np.float32(joint_basis.gw)))
+        valid_y = np.flatnonzero((gy > np.float32(-1.0)) & (gy < np.float32(joint_basis.gh)))
+        if valid_x.size > 0 and valid_y.size > 0:
+            ix0, ix1 = int(valid_x[0]), int(valid_x[-1]) + 1
+            iy0, iy1 = int(valid_y[0]), int(valid_y[-1]) + 1
+            map_x, map_y = np.meshgrid(gx[ix0:ix1], gy[iy0:iy1])
+            n_ch = 4 if compute_latent_mask else 3
+            packed = np.empty((joint_basis.gh, joint_basis.gw, n_ch), dtype=np.float32)
+            packed[..., 0] = du_inv_mm
+            packed[..., 1] = dv_inv_mm
+            packed[..., 2] = joint_basis.chest_mask_coarse
+            if compute_latent_mask:
+                packed[..., 3] = joint_basis.latent_core_coarse
+            sampled = cv2.remap(packed, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            dx_roi[iy0:iy1, ix0:ix1] = sampled[..., 0] * ppm_f32
+            dy_roi[iy0:iy1, ix0:ix1] = sampled[..., 1] * ppm_f32
+            w_joint = np.float32(max(float(w_L), float(w_R)))
+            chest_roi[iy0:iy1, ix0:ix1] = np.clip(sampled[..., 2], np.float32(0.0), np.float32(1.0)) * w_joint
+            if compute_latent_mask:
+                latent_roi[iy0:iy1, ix0:ix1] = np.clip(sampled[..., 3], np.float32(0.0), np.float32(1.0)) * w_joint
+        return (x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, False)
+
     w_both = float(min(side_weights.get("L", 0.0), side_weights.get("R", 0.0))) if len(active_sides) == 2 else 0.0
 
     for sd in active_sides:
@@ -479,9 +608,15 @@ def _build_person_field_roi(
         sw_f32 = np.float32(sw)
         tps = side_bases[sd]
         du_s_mm, dv_s_mm = deltas_by_side_mm[sd]
+        pin_coarse = _build_anatomical_pin_coarse(tps, origin_x, origin_y, px_per_mm, yaw_rad, shoulder_xy)
 
         du_inv_mm, dv_inv_mm, clamped_s = _solve_single_side_coarse_field(
-            tps, du_s_mm * sw, dv_s_mm * sw, occ_coarse_soft=None, min_det_j_target=0.22
+            tps,
+            du_s_mm * sw,
+            dv_s_mm * sw,
+            occ_coarse_soft=None,
+            min_det_j_target=min_det_j_target,
+            anatomical_pin_coarse=pin_coarse,
         )
         if clamped_s:
             det_j_clamped = True

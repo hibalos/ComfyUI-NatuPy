@@ -115,6 +115,7 @@ def warp_still_image_canvas(
 
     supplied_track = track is not None and track.height == h and track.width == w and track.frames >= 1
     pre_track = track if supplied_track else None
+    reused_track = False
     did_retrack = False
     if supplied_track:
         assert track is not None
@@ -292,7 +293,7 @@ def warp_still_image_canvas(
             ext_full_hw = _extract_external_alpha_roi(matte0, 0, 0, w, h)
         fg_bin = ext_full_hw if ext_full_hw is not None else alpha_roi_to_full_mask(matte0, h, w)
         matte_source = "alpha_roi"
-    elif bg_lock_mode == "auto":
+    elif bg_lock_mode == "auto" and not reused_track:
         from ..perception.onnx_cpu import segment_person_roi
 
         ax0, ay0 = float(shot.anchor_x_px[0]), float(shot.anchor_y_px[0])
@@ -483,13 +484,15 @@ def warp_still_image_canvas(
                 (fg_alpha > np.float32(1e-4)) | (hopped_alpha_2d > np.float32(1e-4)) | (hopped_cm > np.float32(1e-4))
             )
             mask_val = np.maximum(np.maximum(hopped_cm, hopped_alpha_2d), fg_alpha)
-        if ext_zero_hw is not None and float(thorax_scale) == 0.0:
+        if ext_zero_hw is not None:
             write_support = write_support & (~ext_zero_hw)
         comp = np.where(write_support[..., None], comp, ref_batch[0])
         comp_mask_f = np.where(write_support, np.clip(mask_val, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
-        if ext_zero_hw is not None and float(thorax_scale) == 0.0:
+        if ext_zero_hw is not None:
             comp[ext_zero_hw] = ref_batch[0][ext_zero_hw]
             comp_mask_f[ext_zero_hw] = np.float32(0.0)
+            hopped_lm = hopped_lm.copy()
+            hopped_lm[ext_zero_hw] = np.float32(0.0)
         out_f32[f] = comp
         comp_masks[f] = comp_mask_f
         latent_masks[f] = hopped_lm

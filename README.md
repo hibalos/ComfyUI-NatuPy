@@ -38,7 +38,7 @@ All classical OpenCV cascade/skin/GrabCut paths have been completely removed and
 
 | Mode | Behavior | Recommended Use |
 |---|---|---|
-| **`auto`** *(default)* | On internal ONNX mattes, uses **shape-first premultiplied foreground-over-clean-plate compositing** (actual bust contour moves naturally; untouched background stays bit-identical `0/255`; occluding arms/hands composite on top). On explicit external `person_mask`, enforces strict native-resolution exclusion. Fails closed if a cached track lacks mattes. | General photo & 2D anime videos (front, 3/4, side) |
+| **`auto`** *(default)* | View-aware on internal ONNX mattes: uses **shape-first premultiplied foreground-over-clean-plate compositing** on profile / 3/4 views (`\|yaw\| >= 45°`, letting the bust silhouette lift cleanly while keeping untouched background bit-identical `0/255`) and smooth collar/sleeve-pinned interior `bg_lock` on frontal views (`\|yaw\| < 45°`, eliminating waist/collar distortion). On explicit external `person_mask`, enforces strict native-resolution exclusion. Fails closed if a cached track lacks mattes. | General photo & 2D anime videos (front, 3/4, side) |
 | **`external_only`** | Strictly requires an explicit `person_mask` (or cached external matte), preserving every `person_mask <= 0` pixel (including 1-px holes) bit-identically. Fails closed (`SKIPPED_MATTE_COLLAPSE`) if no external mask is provided. | ComfyUI workflows with SAM2 / BiRefNet / custom mattes |
 | **`strict_interior`** | Uses ONNX `PP-HumanSegV2-Lite` with scale-aware interior distance-transform damping so every original background pixel stays bit-identical `0/255` (silhouette contour remains pinned). | Strict original-pixel-boundary interior-only edits |
 | **`off`** | Disables background lock and ignores `person_mask`. | Pre-masked crops / ablation testing |
@@ -76,22 +76,22 @@ Measured end-to-end with `natupy-warp` (`743.54 mL`, `none`, `additive`, `bg_loc
 
 | Clip | Resolution / Frames | v0.2.6 (OpenCV Haar/GrabCut) | **v0.3.0 (Pure-CPU ONNX)** | Notes |
 |---|---|---:|---:|---|
-| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.9s` / `472.8 MiB` | **`10.11s` / `449.7 MiB`** | Faster & lower RSS; real bust silhouette moves cleanly |
-| **Portrait Photo (`final.mp4`)** | `720×1280`, 192f (8.0s) | `~28s` / `1,197.6 MiB` | **`25.10s` / `850.6 MiB`** | **`-347 MiB` Peak RSS**; clean 720p portrait auto-detect |
-| **Portrait Anime (`anime1`)** | `720×1280`, 192f (8.0s) | Manual ROI required (`0` Haar detections) | **`34.63s` / `830.6 MiB`** | **100% automatic** ONNX detection & ROI segmentation |
+| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.9s` / `472.8 MiB` | **`12.64s` / `459.2 MiB`** | Lower RSS; real bust silhouette lifts cleanly (`wall = 0/255`) |
+| **Portrait Photo (`final.mp4`)** | `720×1280`, 192f (8.0s) | `~28s` / `1,197.6 MiB` | **`27.86s` / `872.7 MiB`** | **`-325 MiB` Peak RSS**; joint L+R TPS + pinned collar/sleeves |
+| **Portrait Anime (`anime1`)** | `720×1280`, 192f (8.0s) | Manual ROI required (`0` Haar detections) | **`31.69s` / `831.1 MiB`** | **100% automatic** ONNX detection & ROI segmentation |
 
 ### 2. Monotonic Volume Sweep (`0.0 → 984.55 mL`, Side Jump Rope, Frame 10)
 
-Every tile below shows the **exact same frame (`f=10`)** and **frame-local rendered `N3` displacement** (`dY`, screen-up negative) with a fixed volume-independent yellow `REF` line. Untouched background wall pixels (`x >= 590`) have **`0/255` diff** and `outside_mask = 0.0000` across all volumes (note: `100 mL` raw peak `3.35 px` falls cleanly below `O1_side`'s `3.44 px` static deadband and is skipped bit-identically).
+Every tile below shows the **exact same frame (`f=10`)** and **frame-local rendered `N3` displacement** (`dY`, screen-up negative) with a fixed volume-independent yellow `REF` line. Untouched background wall pixels (`x >= 590`) have **`0/255` diff** and `outside_mask = 0.0000` across all volumes (note: `100 mL` raw peak falls cleanly below `O1_side`'s static deadband and is skipped bit-identically).
 
 | Volume (`none`, `additive`) | `f=10` Rendered `N3 dY` | `f=10` Effective `eff` | Clip Max `eff` | Min `det J` (float64) | Outside Mask Diff |
 |---|---:|---:|---:|---:|---:|
 | `0 mL` (Passthrough) | `0.0 px` | `0.0 px` | `0.0 px` | `1.000` | `0.0000` |
-| `200 mL` | `-2.5 px` | `2.9 px` | `8.8 px` | `0.866` | `0.0000` |
-| `300 mL` | `-7.5 px` | `7.8 px` | `13.9 px` | `0.762` | `0.0000` |
-| `534.21 mL` | `-23.0 px` | `23.9 px` | `34.5 px` | `0.559` | `0.0000` |
-| `743.54 mL` | `-43.4 px` | `45.5 px` | `48.4 px` | `0.488` | `0.0000` |
-| `984.55 mL` | **`-47.4 px`** | **`49.6 px`** | **`49.6 px`** | **`0.426`** | **`0.0000`** |
+| `200 mL` | `-2.6 px` | `3.0 px` | `8.5 px` | `0.870` | `0.0000` |
+| `300 mL` | `-7.7 px` | `8.0 px` | `13.4 px` | `0.779` | `0.0000` |
+| `534.21 mL` | `-23.3 px` | `24.2 px` | `29.6 px` | `0.606` | `0.0000` |
+| `743.54 mL` | `-35.0 px` | `36.4 px` | `42.2 px` | `0.532` | `0.0000` |
+| `984.55 mL` | **`-37.6 px`** | **`39.4 px`** | **`49.5 px`** | **`0.449`** | **`0.0000`** |
 
 ![0 to 984.55 mL Side-View Monotonic Shape-First Sweep](docs/verification_0_to_985ml_sweep.png)
 
@@ -99,12 +99,12 @@ Every tile below shows the **exact same frame (`f=10`)** and **frame-local rende
 
 | Setting (`O1_side`, `f=10`) | `f=10` Rendered `N3 dY` | `f=10` Effective `eff` | Clip Max `eff` | Min `det J` |
 |---|---:|---:|---:|---:|
-| `743.54 mL` — **`sports`** | `-13.8 px` | `13.9 px` | `17.6 px` | `0.676` |
-| `743.54 mL` — **`bra`** | `-16.8 px` | `17.4 px` | `23.9 px` | `0.676` |
-| `743.54 mL` — **`bikini`** | `-29.7 px` | `30.5 px` | `39.0 px` | `0.551` |
-| `743.54 mL` — **`none`** | `-43.4 px` | `45.5 px` | `48.4 px` | `0.488` |
-| `534.21 mL` — `bra`, **`softness=1.0`** | `-6.9 px` | `7.5 px` | `13.3 px` | `0.814` |
-| `534.21 mL` — `bra`, **`softness=1.8`** | `-18.5 px` | `19.7 px` | `25.9 px` | `0.693` |
+| `743.54 mL` — **`sports`** | `-13.9 px` | `14.1 px` | `16.9 px` | `0.684` |
+| `743.54 mL` — **`bra`** | `-17.0 px` | `17.6 px` | `23.7 px` | `0.678` |
+| `743.54 mL` — **`bikini`** | `-29.9 px` | `30.7 px` | `35.3 px` | `0.582` |
+| `743.54 mL` — **`none`** | `-35.0 px` | `36.4 px` | `42.2 px` | `0.532` |
+| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.0 px` | `7.7 px` | `12.8 px` | `0.790` |
+| `534.21 mL` — `bra`, **`softness=1.8`** | `-18.6 px` | `19.9 px` | `23.6 px` | `0.710` |
 
 ![Garment Support Conditions (sports/bra/bikini/none) and Softness Comparison](docs/verification_conditions_and_softness.png)
 
@@ -112,14 +112,14 @@ Every tile below shows the **exact same frame (`f=10`)** and **frame-local rende
 
 | Pattern | Detection (`OnnxCpuBackend`) | Verified Behavior | Outside Mask Diff |
 |---|---|---|---:|
-| **P1: Front Jog (Photo)** | `onnx_yolox_rtmpose` (`front`) | Dual L+R warp (`600 mL bra`, `dY=-10.3px`, `detJ=0.66`), RANSAC camera comp | `0.0000` |
+| **P1: Front Jog (Photo)** | `onnx_yolox_rtmpose` (`front`) | Joint L+R warp (`600 mL bra`, `dY=-9.7px`, `eff=12.6px`, `detJ=0.24`), RANSAC camera comp | `0.0000` |
 | **P2: Static Stand (Photo)** | `onnx_yolox_rtmpose` (`front`) | `SKIPPED_STATIC_DEADBAND` — bit-identical passthrough (`0/255`) | `0.0000` |
-| **P3: Hand Occlusion (Photo)** | `onnx_yolox_rtmpose` + occ | Forearms composited cleanly on top (`600 mL bra`, `detJ=0.78`, `0` arm distortion) | `0.0000` |
-| **P4: 180° Back-View Turn** | `onnx_yolox_rtmpose` (`back`) | True shoulder-swap back-view suppression: **`56/124f` exact `w_yaw=0.0`** (`dY=0.0px`) | `0.0000` |
+| **P3: Hand Occlusion (Photo)** | `onnx_yolox_rtmpose` + occ | Forearms protected cleanly (`600 mL bra`, `eff=9.1px`, `detJ=0.34`, `0` arm distortion) | `0.0000` |
+| **P4: 180° Back-View Turn** | `onnx_yolox_rtmpose` (`back`) | True shoulder-swap back-view suppression: **`56/124f` exact `w_yaw=0.0`** (`0/255`) | `0.0000` |
 | **P5: 2 Adults Photo** | `onnx_yolox_rtmpose` (`ppl=2`) | Fail-closed `SKIPPED_MULTI_PERSON_NO_TARGET` by default (`0/255` diff) | `0.0000` |
-| **P6: Side Jump Rope (Photo)** | `onnx_yolox_rtmpose` (`side_right`) | Matte-guided anterior registration + silhouette plate (`743.54 mL none`, `dY=-46.7px`, `detJ=0.49`) | `0.0000` |
-| **P7: 720p Portrait Photo** | `onnx_yolox_rtmpose` (`front`) | Symmetric dual-lobe bounce (`743.54 mL none`, `dY=-74.3px`, `detJ=0.49`), zero park-background warp | `0.0000` |
-| **P8: 720p Portrait Anime** | `onnx_yolox_rtmpose` (100% AUTO) | Fully automatic anime detection + ROI seg (`743.54 mL none`, `dY=-64.8px`, `detJ=0.20`) | `0.0000` |
+| **P6: Side Jump Rope (Photo)** | `onnx_yolox_rtmpose` (`side_right`) | Forearm-rejected anterior apex registration + silhouette plate (`743.54 mL none`, `dY=-39.1px`, `eff=42.2px`, `detJ=0.53`) | `0.0000` |
+| **P7: 720p Portrait Photo** | `onnx_yolox_rtmpose` (`front`) | Joint L+R bounce (`743.54 mL none`, `dY=-60.2px`, `eff=63.2px`, `detJ=0.21`), pinned collar/sleeves | `0.0000` |
+| **P8: 720p Portrait Anime** | `onnx_yolox_rtmpose` (100% AUTO) | Fully automatic anime detection + ROI seg (`743.54 mL none`, `dY=-51.7px`, `eff=57.4px`, `detJ=0.21`) | `0.0000` |
 | **P9: 2 Anime Adults (`A3`)** | `onnx_yolox_rtmpose` (`ppl=2`) | Fail-closed `SKIPPED_MULTI_PERSON_NO_TARGET` on 2D anime (`0/255` diff) | `0.0000` |
 
 ![Verified 9-Pattern Photo & Anime Matrix (v0.3.0)](docs/verification_patterns_matrix.png)
@@ -181,7 +181,7 @@ natupy-warp character.png -o bounce.mp4 --volume 400 --condition bra \
 
 ## Node Connection Guide (Real ComfyUI Screenshots)
 
-Ready-to-import workflows live in [`workflows/`](workflows/). All safety confirmation switches (`confirm_adult_character`, `confirm_generated_or_cg`) default to `False` in exported JSONs.
+Ready-to-import workflows live in [`examples/`](examples/). All safety confirmation switches (`confirm_adult_character`, `confirm_generated_or_cg`) default to `False` in exported JSONs.
 
 ### 1. Standard V2V / Anime Self-Refine + Lazy Stage-2 Hook (Recommended)
 ![ComfyUI Standard V2V Node Connection Guide (workflow_02)](docs/workflow_02_v2v_connection.png)

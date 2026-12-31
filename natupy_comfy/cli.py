@@ -34,7 +34,14 @@ from .physics import ACTIVITIES, CONDITIONS, simulate_from_activity
 from .prompt_gate import check_minor_guard, evaluate_and_inject_prompt, evaluate_prompt_gate
 from .tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
-from .warp.tps import _signed_dy_from_roi
+from .warp.pipeline import _tilt_rad_for_yaw
+from .warp.tps import (
+    _project_n3_apex_xy,
+    _side_visibility_weights_for_yaw,
+    _signed_dy_from_roi,
+    _thorax_origin_from_anchor,
+    get_canonical_rest,
+)
 
 _BG_LOCK_CHOICES: tuple[str, ...] = tuple(
     dict.fromkeys(("auto", "external_only", "strict_interior", "off", *BG_LOCK_MODES))
@@ -943,10 +950,49 @@ def _prepare_guide_context(
         else:
             apex_valid = finite_apex.copy()
     elif track is not None:
+        canon_rest_pair: tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]] | None = None
+        try:
+            canon_rest_pair = get_canonical_rest()
+        except Exception:
+            canon_rest_pair = None
+
+        def _shot_n3_xy(sh: Any, lt: int) -> tuple[float, float]:
+            ax_raw = float(sh.anchor_x_px[lt])
+            ay_raw = float(sh.anchor_y_px[lt])
+            if not (math.isfinite(ax_raw) and math.isfinite(ay_raw)):
+                return (ax_raw, ay_raw)
+            if canon_rest_pair is None:
+                return (ax_raw, ay_raw)
+            ppm_raw = getattr(sh, "px_per_mm", 0.0)
+            try:
+                ppm_val = float(ppm_raw)
+            except (TypeError, ValueError):
+                return (ax_raw, ay_raw)
+            if not math.isfinite(ppm_val) or ppm_val <= 0.0:
+                return (ax_raw, ay_raw)
+            yaw_arr = getattr(sh, "yaw_rad", ())
+            yaw_val = float(yaw_arr[lt]) if lt < len(yaw_arr) else 0.0
+            if not math.isfinite(yaw_val):
+                yaw_val = 0.0
+            try:
+                tilt_deg = float(getattr(sh, "chest_tilt_deg", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                tilt_deg = 0.0
+            if not math.isfinite(tilt_deg):
+                tilt_deg = 0.0
+            tilt_val = _tilt_rad_for_yaw(tilt_deg, yaw_val)
+            sw_map = _side_visibility_weights_for_yaw(yaw_val)
+            anchor_type = str(getattr(sh, "anchor_type", "thorax_midline"))
+            rest_l, rest_r = canon_rest_pair
+            ox, oy = _thorax_origin_from_anchor(
+                ax_raw, ay_raw, anchor_type, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val
+            )
+            return _project_n3_apex_xy(ox, oy, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val)
+
         if track.frames == 1 and b > 1:
             elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1 and len(sh.anchor_x_px) >= 1), None)
             if elig_s is not None:
-                ay0, ax0 = float(elig_s.anchor_y_px[0]), float(elig_s.anchor_x_px[0])
+                ax0, ay0 = _shot_n3_xy(elig_s, 0)
                 if math.isfinite(ay0) and math.isfinite(ax0):
                     anchor_y[:] = ay0
                     anchor_x[:] = ax0
@@ -957,8 +1003,9 @@ def _prepare_guide_context(
                     s_end = min(b, sh.end)
                     n_s = s_end - sh.start
                     if n_s > 0 and len(sh.anchor_y_px) >= n_s and len(sh.anchor_x_px) >= n_s:
-                        raw_ay = np.asarray(sh.anchor_y_px[:n_s], dtype=np.float32)
-                        raw_ax = np.asarray(sh.anchor_x_px[:n_s], dtype=np.float32)
+                        proj_pts = [_shot_n3_xy(sh, lt) for lt in range(n_s)]
+                        raw_ax = np.asarray([p[0] for p in proj_pts], dtype=np.float32)
+                        raw_ay = np.asarray([p[1] for p in proj_pts], dtype=np.float32)
                         finite_s = np.isfinite(raw_ay) & np.isfinite(raw_ax)
                         anchor_y[sh.start:s_end] = np.where(finite_s, raw_ay, np.float32(0.50 * h))
                         anchor_x[sh.start:s_end] = np.where(finite_s, raw_ax, np.float32(0.50 * w))

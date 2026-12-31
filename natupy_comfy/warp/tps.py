@@ -64,7 +64,7 @@ def solve_rendered_n3_displacement(
     dx_roi: np.ndarray,
     dy_roi: np.ndarray,
 ) -> tuple[float, float, bool]:
-    """Solve q = ref + D_inv(q) via 16 damped steps to recover rendered forward (dx_n3, dy_n3, valid)."""
+    """Solve q = ref + D_inv(q) via half-relaxed fixed-point steps with strict bounds & residual validation."""
     rh, rw = y1 - y0, x1 - x0
     if rh <= 0 or rw <= 0 or dx_roi.shape != (rh, rw) or dy_roi.shape != (rh, rw):
         return (0.0, 0.0, False)
@@ -72,20 +72,36 @@ def solve_rendered_n3_displacement(
     ry = float(ref_y) - float(y0)
     if not (0.0 <= rx <= float(rw - 1) and 0.0 <= ry <= float(rh - 1)):
         return (0.0, 0.0, False)
+    max_x = float(rw - 1)
+    max_y = float(rh - 1)
     qx, qy = rx, ry
-    for _ in range(16):
-        d_x = _bilinear_sample_2d(dx_roi, qx, qy)
-        d_y = _bilinear_sample_2d(dy_roi, qx, qy)
+    for _ in range(64):
+        sx = max(0.0, min(max_x, qx))
+        sy = max(0.0, min(max_y, qy))
+        d_x = _bilinear_sample_2d(dx_roi, sx, sy)
+        d_y = _bilinear_sample_2d(dy_roi, sx, sy)
         if not (math.isfinite(d_x) and math.isfinite(d_y)):
             return (0.0, 0.0, False)
-        tx = max(0.0, min(float(rw - 1), rx + d_x))
-        ty = max(0.0, min(float(rh - 1), ry + d_y))
+        tx = rx + d_x
+        ty = ry + d_y
         nx = 0.5 * qx + 0.5 * tx
         ny = 0.5 * qy + 0.5 * ty
-        if max(abs(nx - qx), abs(ny - qy)) < 0.01:
+        if max(abs(nx - qx), abs(ny - qy)) < 0.005:
             qx, qy = nx, ny
             break
         qx, qy = nx, ny
+    if not (0.0 <= qx <= max_x and 0.0 <= qy <= max_y):
+        return (0.0, 0.0, False)
+    d_x_final = _bilinear_sample_2d(dx_roi, qx, qy)
+    d_y_final = _bilinear_sample_2d(dy_roi, qx, qy)
+    if not (math.isfinite(d_x_final) and math.isfinite(d_y_final)):
+        return (0.0, 0.0, False)
+    tx_final = rx + d_x_final
+    ty_final = ry + d_y_final
+    if not (0.0 <= tx_final <= max_x and 0.0 <= ty_final <= max_y):
+        return (0.0, 0.0, False)
+    if math.hypot(qx - tx_final, qy - ty_final) > 0.5:
+        return (0.0, 0.0, False)
     dx_n3 = qx - rx
     dy_n3 = qy - ry
     return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
@@ -109,25 +125,17 @@ def evaluate_rendered_n3_lobes(
     *,
     x_scale: float = 1.0,
 ) -> tuple[float, float, float, float, bool]:
-    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking dominant lobe on front views."""
+    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from pose weights."""
     w_L = float(side_weights.get("L", 0.0))
     w_R = float(side_weights.get("R", 0.0))
     if w_L > 0.25 and w_R > 0.25:
-        lx, ly = _project_n3_apex_xy(ox, oy, rest_L, rest_R, {"L": 1.0, "R": 0.0}, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
-        rx, ry = _project_n3_apex_xy(ox, oy, rest_L, rest_R, {"L": 0.0, "R": 1.0}, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
-        ldx, ldy, l_ok = solve_rendered_n3_displacement(lx, ly, x0, y0, x1, y1, dx_roi, dy_roi)
-        rdx, rdy, r_ok = solve_rendered_n3_displacement(rx, ry, x0, y0, x1, y1, dx_roi, dy_roi)
-        if l_ok and r_ok:
-            lmag = math.hypot(ldx, ldy)
-            rmag = math.hypot(rdx, rdy)
-            if lmag >= rmag:
-                return (lx, ly, ldx, ldy, True)
-            return (rx, ry, rdx, rdy, True)
-        if l_ok:
-            return (lx, ly, ldx, ldy, True)
-        if r_ok:
-            return (rx, ry, rdx, rdy, True)
-        return (0.5 * (lx + rx), 0.5 * (ly + ry), 0.0, 0.0, False)
+        primary = "R" if w_R > w_L + 1e-3 else "L"
+        p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
+        px, py = _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+        dx_n3, dy_n3, ok = solve_rendered_n3_displacement(px, py, x0, y0, x1, y1, dx_roi, dy_roi)
+        if ok:
+            return (px, py, dx_n3, dy_n3, True)
+        return (px, py, 0.0, 0.0, False)
     ax, ay = _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
     dx_n3, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx_roi, dy_roi)
     return (ax, ay, dx_n3, dy_n3, ok)
@@ -268,32 +276,28 @@ class _SingleSideTPSBasis:
     gi_y: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float32))
 
 
-def _build_single_side_tps_basis(
+def _build_tps_basis_from_points(
     side: str,
-    rest_side: dict[str, tuple[float, float, float]],
+    P: np.ndarray,
     yaw_rad: float,
     tilt_rad: float,
+    n3_idx: int,
     *,
-    grid_n: int = 44,
-    reg_lambda: float = 1600.0,
-    x_scale: float = 1.0,
+    rx_pad: float,
+    rx_min: float,
+    ry_pad: float,
+    ry_min: float,
+    n_ring: int,
+    grid_n: int,
+    reg_lambda: float,
+    xs_c: float,
 ) -> _SingleSideTPSBasis:
-    xs_c = max(0.50, min(1.0, float(x_scale)))
-    ctrl_pts: list[tuple[float, float]] = []
-    n3_idx = 0
-    for j, k in enumerate(MOVING_CONTROL_POINTS):
-        if k == "N3":
-            n3_idx = j
-        rx_m, ry_m, rz_m = rest_side[k]
-        ctrl_pts.append(_project_3d_to_canonical_mm((rx_m * xs_c, ry_m, rz_m), yaw_rad, tilt_rad))
-
-    P = np.asarray(ctrl_pts, dtype=np.float64)
     m = P.shape[0]
     cu, cv = float(np.mean(P[:, 0])), float(np.mean(P[:, 1]))
-    rx = max(0.5 * float(np.ptp(P[:, 0])) + 24.0, 44.0)
-    ry = max(0.5 * float(np.ptp(P[:, 1])) + 44.0, 68.0)
+    rx = max(0.5 * float(np.ptp(P[:, 0])) + rx_pad, rx_min)
+    ry = max(0.5 * float(np.ptp(P[:, 1])) + ry_pad, ry_min)
 
-    angles = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
+    angles = np.linspace(0.0, 2.0 * math.pi, n_ring, endpoint=False)
     ring = np.stack([cu + rx * 1.22 * np.cos(angles), cv + ry * 1.26 * np.sin(angles)], axis=1)
     u_min, u_max = cu - rx * 1.34, cu + rx * 1.34
     v_min, v_max = cv - ry * 1.36, cv + ry * 1.36
@@ -365,4 +369,76 @@ def _build_single_side_tps_basis(
         x_scale=xs_c,
         gi_x=gi_x,
         gi_y=gi_y,
+    )
+
+
+def _build_single_side_tps_basis(
+    side: str,
+    rest_side: dict[str, tuple[float, float, float]],
+    yaw_rad: float,
+    tilt_rad: float,
+    *,
+    grid_n: int = 44,
+    reg_lambda: float = 1600.0,
+    x_scale: float = 1.0,
+) -> _SingleSideTPSBasis:
+    xs_c = max(0.50, min(1.0, float(x_scale)))
+    ctrl_pts: list[tuple[float, float]] = []
+    n3_idx = 0
+    for j, k in enumerate(MOVING_CONTROL_POINTS):
+        if k == "N3":
+            n3_idx = j
+        rx_m, ry_m, rz_m = rest_side[k]
+        ctrl_pts.append(_project_3d_to_canonical_mm((rx_m * xs_c, ry_m, rz_m), yaw_rad, tilt_rad))
+    return _build_tps_basis_from_points(
+        side,
+        np.asarray(ctrl_pts, dtype=np.float64),
+        yaw_rad,
+        tilt_rad,
+        n3_idx,
+        rx_pad=24.0,
+        rx_min=44.0,
+        ry_pad=44.0,
+        ry_min=68.0,
+        n_ring=16,
+        grid_n=grid_n,
+        reg_lambda=reg_lambda,
+        xs_c=xs_c,
+    )
+
+
+def _build_joint_lr_tps_basis(
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    yaw_rad: float,
+    tilt_rad: float,
+    *,
+    grid_n: int = 48,
+    reg_lambda: float = 1600.0,
+    x_scale: float = 1.0,
+) -> _SingleSideTPSBasis:
+    """Precompute canonical joint 24-point [L 12, R 12] TPS basis to avoid sternum seam/pinch on front/3-4 views."""
+    xs_c = max(0.50, min(1.0, float(x_scale)))
+    ctrl_pts: list[tuple[float, float]] = []
+    n3_idx = 0
+    for rest_side, is_l in ((rest_L, True), (rest_R, False)):
+        for j, k in enumerate(MOVING_CONTROL_POINTS):
+            if is_l and k == "N3":
+                n3_idx = j
+            rx_m, ry_m, rz_m = rest_side[k]
+            ctrl_pts.append(_project_3d_to_canonical_mm((rx_m * xs_c, ry_m, rz_m), yaw_rad, tilt_rad))
+    return _build_tps_basis_from_points(
+        "LR",
+        np.asarray(ctrl_pts, dtype=np.float64),
+        yaw_rad,
+        tilt_rad,
+        n3_idx,
+        rx_pad=22.0,
+        rx_min=82.0,
+        ry_pad=42.0,
+        ry_min=68.0,
+        n_ring=20,
+        grid_n=grid_n,
+        reg_lambda=reg_lambda,
+        xs_c=xs_c,
     )

@@ -607,8 +607,32 @@ def test_strict_advisor_coverage_after_retrack_and_nonstrict_isolation():
     assert r_retrack_miss.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_retrack_miss.reason
     assert np.array_equal(r_retrack_miss.images_rgb, frames2p)
 
-    # Full track coverage -> applies cleanly
-    sa_both = ShotAdvice(shot_idx=0, start=0, end=12, available=True, status="OK_SYSTEMONE", allow=True)
+    # Retracking without temporal evidence (empty inspected_frames & inspected_subject_frames) -> fail closed (R4 P0-2)
+    sa_no_temporal = ShotAdvice(shot_idx=0, start=0, end=12, available=True, status="OK_SYSTEMONE", allow=True)
+    setattr(sa_no_temporal, "inspected_track_ids", (0, 1))
+    setattr(sa_no_temporal, "person_count", 2)
+    adv_no_temporal = AdvisorResult(
+        available=True, status="OK_SYSTEMONE", allow=True, per_shot={0: sa_no_temporal}, safety_strict=True
+    )
+    r_retrack_no_temp = warp_video_self_refine(
+        frames2p, fps=24.0, volume_ml=600.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_t0, pose_keypoints=poses2p, multi_person_mode="all_confirmed_adults",
+        advisor_result=adv_no_temporal, bg_lock_mode="off", warp_mode="additive",
+    )
+    assert r_retrack_no_temp.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_retrack_no_temp.reason
+    assert np.array_equal(r_retrack_no_temp.images_rgb, frames2p)
+
+    # Full track + temporal coverage -> applies cleanly
+    sa_both = ShotAdvice(
+        shot_idx=0,
+        start=0,
+        end=12,
+        available=True,
+        status="OK_SYSTEMONE",
+        allow=True,
+        inspected_frames=(0, 3, 6, 9, 11),
+    )
     setattr(sa_both, "inspected_track_ids", (0, 1))
     setattr(sa_both, "person_count", 2)
     adv_both = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, per_shot={0: sa_both}, safety_strict=True)
@@ -620,8 +644,16 @@ def test_strict_advisor_coverage_after_retrack_and_nonstrict_isolation():
     )
     assert r_retrack_ok.applied is True
 
-    # Whole-shot union marker (-1,) with person_count >= shot.person_count -> applies cleanly
-    sa_union = ShotAdvice(shot_idx=0, start=0, end=12, available=True, status="OK_SYSTEMONE", allow=True)
+    # Whole-shot union marker (-1,) with temporal frames and person_count >= shot.person_count -> applies cleanly
+    sa_union = ShotAdvice(
+        shot_idx=0,
+        start=0,
+        end=12,
+        available=True,
+        status="OK_SYSTEMONE",
+        allow=True,
+        inspected_frames=(0, 3, 6, 9, 11),
+    )
     setattr(sa_union, "inspected_track_ids", (-1,))
     setattr(sa_union, "person_count", 2)
     adv_union = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, per_shot={0: sa_union}, safety_strict=True)

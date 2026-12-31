@@ -138,33 +138,223 @@ def test_p0_external_only_and_cached_off_track_fail_closed():
 
 
 def test_p0_still_canvas_outside_mask_zero_for_all_thorax_scales():
-    """P0: still_image_canvas must strictly preserve out == orig outside bust_mask for thorax_scale 0.0 and 0.72."""
+    """P0: still_image_canvas must strictly preserve out == orig outside bust_mask AND caller's explicit
+    external exclusion mask (including 1-px interior holes) for thorax_scale 0.0 and 0.72 across all protected modes."""
     frames, masks, poses = _make_synthetic_person_clip(n=1, h=384, w=384)
+    # Punch a 1-px exclusion hole directly inside the bust area to prove exact native-resolution exclusion
+    masks_hole = masks.copy()
+    hole_y, hole_x = 192, 192
+    assert masks_hole[0, hole_y, hole_x] > 0.5
+    masks_hole[0, hole_y, hole_x] = 0.0
     ref_f32 = frames.astype(np.float32) / 255.0
     sim = simulate_from_activity(743.54, "none", "jump_rope", 12, 24.0, confirm_adult_character=True)
+    bg_ext = masks_hole[0] <= 0.0
 
-    for th_sc in (0.0, 0.72):
+    for mode in ("external_only", "auto", "strict_interior"):
+        for th_sc in (0.0, 0.72):
+            res = warp_still_image_canvas(
+                ref_f32,
+                sim,
+                confirm_adult_character=True,
+                confirm_generated_or_cg=True,
+                pose_keypoints=poses,
+                person_mask=masks_hole,
+                bg_lock_mode=mode,
+                thorax_scale=th_sc,
+            )
+            assert res.applied is True
+            assert res.telemetry["min_det_j"] >= 0.20
+            for f in range(res.images_rgb.shape[0]):
+                outside = res.bust_mask[f] <= 1e-6
+                assert outside.sum() > 1000
+                max_out_diff = float(np.max(np.abs(res.images_rgb[f] - ref_f32[0])[outside]))
+                assert max_out_diff == 0.0, f"mode={mode} thorax_scale={th_sc} f={f}: outside_mask diff={max_out_diff}"
+                max_excl_diff = float(np.max(np.abs(res.images_rgb[f] - ref_f32[0])[bg_ext]))
+                assert max_excl_diff == 0.0, f"mode={mode} thorax_scale={th_sc} f={f}: excluded mask diff={max_excl_diff}"
+                assert float(res.bust_mask[f, hole_y, hole_x]) == 0.0
+                assert float(res.latent_mask[f, hole_y, hole_x]) == 0.0
+
+
+def test_r5_still_cached_off_track_fails_closed_under_auto():
+    """R5 P1: Cached single-frame bg_lock='off' track passed into still auto/strict_interior must fail closed."""
+    frames, _, poses = _make_synthetic_person_clip(n=1, h=384, w=384)
+    ref_f32 = frames.astype(np.float32) / 255.0
+    tr_off = tracker.analyze_video_track(frames, fps=24.0, pose_keypoints=poses, bg_lock_mode="off")
+    assert tr_off.has_eligible_subject is True
+    sim = simulate_from_activity(600.0, "none", "jump_rope", 12, 24.0, confirm_adult_character=True)
+    for mode in ("auto", "strict_interior", "external_only"):
         res = warp_still_image_canvas(
             ref_f32,
             sim,
             confirm_adult_character=True,
             confirm_generated_or_cg=True,
-            pose_keypoints=poses,
-            person_mask=masks,
-            bg_lock_mode="external_only",
-            thorax_scale=th_sc,
+            track=tr_off,
+            bg_lock_mode=mode,
         )
-        assert res.applied is True
-        assert res.telemetry["min_det_j"] >= 0.20
-        for f in range(res.images_rgb.shape[0]):
-            outside = res.bust_mask[f] <= 1e-6
-            assert outside.sum() > 1000
-            max_out_diff = float(np.max(np.abs(res.images_rgb[f] - ref_f32[0])[outside]))
-            assert max_out_diff == 0.0, f"thorax_scale={th_sc} f={f}: outside_mask diff={max_out_diff}"
-        if th_sc == 0.0:
-            bg_ext = masks[0] <= 0.0
-            for f in range(res.images_rgb.shape[0]):
-                assert float(np.max(np.abs(res.images_rgb[f] - ref_f32[0])[bg_ext])) == 0.0
+        assert res.applied is False, f"Cached off still track should fail closed under {mode}"
+        assert "SKIPPED_MATTE_COLLAPSE" in res.reason
+
+
+def test_r5_trackless_strict_advisor_sends_full_frames_for_off_center_subject():
+    """R5 P0-1: Trackless safety_strict=True requests must send full uncropped frames so off-center
+    transient subjects at x<15% are genuinely present in submitted JPEGs."""
+    import base64
+    from natupy_comfy.advisor import _build_advisor_image_payloads_for_shot
+
+    bg_frames = {fid: np.full((320, 1024, 3), 0.25, dtype=np.float32) for fid in (0, 12, 18, 23, 35)}
+    subj_frames = {fid: fr.copy() for fid, fr in bg_frames.items()}
+    # Off-center transient red subject strictly left of 15% width (x in [60..120]) on frame 0 only
+    subj_frames[0][80:240, 60:120, :] = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+
+    bg_strict = _build_advisor_image_payloads_for_shot(bg_frames, [0, 12, 23, 35], 18, None, safety_strict=True)
+    sub_strict = _build_advisor_image_payloads_for_shot(subj_frames, [0, 12, 23, 35], 18, None, safety_strict=True)
+    assert sub_strict[0] != bg_strict[0], "Trackless strict advisor cropped out off-center subject on frame 0!"
+    dec = cv2.imdecode(np.frombuffer(base64.b64decode(sub_strict[0]), dtype=np.uint8), cv2.IMREAD_COLOR)
+    assert dec is not None and int(dec[:, :, 2].max()) > 200
+
+
+def test_r5_external_only_enforces_per_frame_provenance():
+    """R5 P1-2: Mixed cached matte provenance (only f0 external, f1..N internal) must skip internal frames."""
+    from dataclasses import replace
+
+    frames, masks, poses = _make_synthetic_person_clip(n=12, h=384, w=384, hop_amp=16.0)
+    tr_ext = tracker.analyze_video_track(
+        frames, fps=24.0, pose_keypoints=poses, person_mask=masks, bg_lock_mode="external_only"
+    )
+    sh0 = tr_ext.shots[0]
+    mixed_mattes = [sh0.person_mattes[0]] + [
+        replace(m, is_external=False) if m is not None else None for m in sh0.person_mattes[1:]
+    ]
+    sh0.person_mattes = mixed_mattes
+    r = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=600.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_ext,
+        bg_lock_mode="external_only",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    # Frames 1..11 (marked internal) MUST remain bit-exact unmodified!
+    assert np.array_equal(r.images_rgb[1:], frames[1:]), "Internal matte frames were warped under external_only!"
+
+
+def test_r5_deterministic_n3_lobe_and_strict_solver_bounds_residual():
+    """R5 P1-3: Front-view N3 lobe selection must be pose-deterministic (zero horizontal jump across displacements)
+    and solve_rendered_n3_displacement must converge on detJ~0.21 affine fields and reject out-of-ROI destinations."""
+    from natupy_comfy.warp.tps import evaluate_rendered_n3_lobes, solve_rendered_n3_displacement
+
+    # 1) Affine vertical field with min detJ ≈ 0.21: dx = 0.79 * (x - ref_x) + 7.0 -> exact q - ref = 7.0 / 0.21 = 33.3333
+    rw, rh = 160, 160
+    xs = np.arange(rw, dtype=np.float32)[None, :]
+    ref_x, ref_y = 40.0, 80.0
+    dx_aff = np.broadcast_to((0.79 * (xs - ref_x) + 7.0).astype(np.float32), (rh, rw)).copy()
+    dy_aff = np.zeros((rh, rw), dtype=np.float32)
+    dx_s, dy_s, ok_s = solve_rendered_n3_displacement(ref_x, ref_y, 0, 0, rw, rh, dx_aff, dy_aff)
+    assert ok_s is True
+    assert abs(dx_s - (7.0 / 0.21)) < 0.25, f"Affine N3 solver error too large: {dx_s:.3f} vs {7.0/0.21:.3f}"
+    assert abs(dy_s) < 1e-3
+
+    # 2) Constant +10 px displacement near right ROI edge -> destination past ROI -> must be invalid!
+    dx_oob = np.full((32, 32), 10.0, dtype=np.float32)
+    dy_oob = np.zeros((32, 32), dtype=np.float32)
+    _, _, ok_oob = solve_rendered_n3_displacement(26.0, 16.0, 0, 0, 32, 32, dx_oob, dy_oob)
+    assert ok_oob is False
+
+    # 3) Front-view evaluate_rendered_n3_lobes must NOT flip L <-> R when R displacement exceeds L
+    rest_L, rest_R = get_canonical_rest()
+    dx0 = np.zeros((320, 320), dtype=np.float32)
+    dy_L_big = np.zeros((320, 320), dtype=np.float32)
+    dy_L_big[:, 160:] = -15.0
+    dy_R_big = np.zeros((320, 320), dtype=np.float32)
+    dy_R_big[:, :160] = -25.0
+    apx1, apy1, _, _, ok1 = evaluate_rendered_n3_lobes(160.0, 160.0, rest_L, rest_R, {"L": 1.0, "R": 1.0}, 0.0, 0.0, 0.8, 0, 0, 320, 320, dx0, dy_L_big)
+    apx2, apy2, _, _, ok2 = evaluate_rendered_n3_lobes(160.0, 160.0, rest_L, rest_R, {"L": 1.0, "R": 1.0}, 0.0, 0.0, 0.8, 0, 0, 320, 320, dx0, dy_R_big)
+    assert ok1 is True and ok2 is True
+    assert apx1 == apx2 and apy1 == apy2, f"Front-view REF flipped lobes: ({apx1},{apy1}) vs ({apx2},{apy2})"
+
+
+def test_r5_front_view_collar_pinned_and_multiperson_disjoint_isolation():
+    """R5: Front views pin collar/neckline cleanly (<5 px) and disjoint multi-person tracks isolate
+    det_j_clamped + select primary_tid from active plans (so {0:0, 1:743} emits valid apex_valid_mask)."""
+    import json
+
+    # Two clearly separated adults in a wide 640x384 frame
+    n, h, w = 16, 384, 640
+    rng = np.random.default_rng(77)
+    bg = rng.integers(85, 165, size=(h, w, 3), dtype=np.uint8)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    masks = np.zeros((n, h, w), dtype=np.float32)
+    poses: list[dict] = []
+    yy, xx = np.mgrid[0:h, 0:w]
+    for f in range(n):
+        dy = 15.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))
+        people = []
+        fr = bg.copy()
+        fg = np.zeros((h, w), dtype=np.uint8)
+        for cx in (170.0, 470.0):
+            cy = 195.0 + dy
+            xy, cf = _make_coco17_pose(cx, cy, scale=0.82)
+            flat = [float(v) for i in range(17) for v in (xy[i, 0], xy[i, 1], cf[i])]
+            people.append({"pose_keypoints_2d": flat})
+            cv2.circle(fg, (int(cx), int(round(cy - 100))), 26, 1, -1)
+            cv2.ellipse(fg, (int(cx), int(round(cy + 18))), (60, 112), 0, 0, 360, 1, -1)
+        m = fg > 0
+        tex = np.clip(140 + 50 * np.sin(xx * 0.20) * np.cos((yy - 195.0 - dy) * 0.20), 40, 230).astype(np.uint8)
+        fr[m] = np.stack([tex[m], np.clip(tex[m] // 2 + 30, 0, 255).astype(np.uint8), tex[m]], axis=-1)
+        frames[f] = fr
+        masks[f] = fg.astype(np.float32)
+        poses.append({"canvas_width": w, "canvas_height": h, "people": people})
+
+    tr = tracker.analyze_video_track(
+        frames, fps=24.0, pose_keypoints=poses, person_mask=masks, bg_lock_mode="external_only", analyze_all_people=True
+    )
+    assert tr.has_eligible_subject is True and tr.shots[0].person_count == 2
+
+    # 1) Track 0 disabled (0 mL), Track 1 active (743.54 mL) -> apex_valid_mask MUST be populated for Track 1!
+    r_t1 = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr,
+        multi_person_mode="all_confirmed_adults",
+        per_track_volumes_json=json.dumps({"0": 0.0, "1": 743.54}),
+        bg_lock_mode="external_only",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_t1.applied is True
+    assert sum(1 for v in r_t1.telemetry["apex_valid_mask"] if v) >= 8
+    assert max(abs(v) for v in r_t1.telemetry["rendered_n3_dy_series_px"]) > 1.0
+    # Left half (Track 0 = 0 mL) must remain bit-exact unmodified!
+    assert np.array_equal(r_t1.images_rgb[:, :, :300], frames[:, :, :300])
+
+    # 2) Track 0 gentle (300 mL) + Track 1 extreme (984.55 mL) -> Track 0 det_j_clamped must NOT inherit Track 1!
+    r_mix = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=400.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr,
+        multi_person_mode="all_confirmed_adults",
+        per_track_volumes_json=json.dumps({"0": 300.0, "1": 984.55}),
+        bg_lock_mode="external_only",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_mix.applied is True
+    p_tel = {int(p["track_id"]): p for p in r_mix.telemetry["shots"][0]["persons"]}
+    assert p_tel[0]["det_j_clamped"] is False, f"Track 0 (300 mL) inherited Track 1 clamp: {p_tel}"
+    assert p_tel[0]["min_det_j"] > 0.50
+    assert p_tel[1]["effective_disp_px"] > p_tel[0]["effective_disp_px"]
 
 
 def test_kinematics_head_turn_resistant_and_yaw_continuous():
@@ -215,11 +405,16 @@ def test_conditions_softness_damping_and_canonical_ref_stability():
         )
         assert r.applied is True
         assert r.telemetry["min_det_j"] >= 0.20
-        cur_ref = (r.telemetry["apex_x_series_px"][10], r.telemetry["apex_y_series_px"][10])
+        cur_ref_all = [
+            (r.telemetry["apex_x_series_px"][fi], r.telemetry["apex_y_series_px"][fi])
+            for fi, ok in enumerate(r.telemetry["apex_valid_mask"])
+            if ok
+        ]
+        assert len(cur_ref_all) >= 12
         if ref_xy is None:
-            ref_xy = cur_ref
+            ref_xy = cur_ref_all
         else:
-            assert cur_ref == ref_xy, f"Canonical REF drifted for condition={cond}: {cur_ref} != {ref_xy}"
+            assert cur_ref_all == ref_xy, f"Canonical REF drifted across frames for condition={cond}"
         cond_eff[cond] = float(r.telemetry["effective_disp_px"])
 
     assert cond_eff["sports"] < cond_eff["bra"] < cond_eff["bikini"] < cond_eff["none"], f"Condition order broken: {cond_eff}"
@@ -288,7 +483,7 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
     cap = cv2.VideoCapture(SMOKE_VIDEO)
     fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
     fs = []
-    for _ in range(32):
+    for _ in range(48):
         ok, bgr = cap.read()
         if not ok:
             break
@@ -300,7 +495,7 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
 
     ref_y_seen = None
     eff_by_vol: dict[float, float] = {}
-    n3_by_vol: dict[float, float] = {}
+    n3_f10_by_vol: dict[float, float] = {}
     for vol in (534.21, 743.54, 984.55):
         r = warp.warp_video_self_refine(
             arr,
@@ -331,10 +526,10 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
         else:
             assert y10 == ref_y_seen
         eff_by_vol[vol] = float(r.telemetry["effective_disp_px"])
-        n3_by_vol[vol] = float(max(abs(v) for v in r.telemetry["rendered_n3_dy_series_px"]))
+        n3_f10_by_vol[vol] = abs(float(r.telemetry["rendered_n3_dy_series_px"][10]))
 
     assert eff_by_vol[534.21] < eff_by_vol[743.54] < eff_by_vol[984.55], f"Non-monotonic O1 eff: {eff_by_vol}"
-    assert n3_by_vol[534.21] < n3_by_vol[743.54] < n3_by_vol[984.55], f"Non-monotonic O1 N3 dY: {n3_by_vol}"
+    assert n3_f10_by_vol[534.21] < n3_f10_by_vol[743.54] < n3_f10_by_vol[984.55], f"Non-monotonic O1 f10 N3 dY: {n3_f10_by_vol}"
 
     # Verify real navy bust silhouette moves upward on frame 10 at 743.54 mL (not frozen at 0 px!)
     f10 = arr[10]

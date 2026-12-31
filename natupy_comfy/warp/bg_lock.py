@@ -80,7 +80,8 @@ def _compute_bg_lock_keep_roi(
         dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
     else:
         fg_bin_u8 = (fg_roi >= 0.50).astype(np.uint8)
-        dist = cv2.distanceTransform(fg_bin_u8, cv2.DIST_L2, 5)
+        fg_eroded = cv2.erode(fg_bin_u8, _get_ellipse_kernel(3))
+        dist = cv2.distanceTransform(fg_eroded, cv2.DIST_L2, 5)
 
     if px_per_mm is not None and math.isfinite(float(px_per_mm)) and float(px_per_mm) > 0.0:
         ramp_px = float(np.clip(18.0 * float(px_per_mm), 5.0, 18.0))
@@ -91,7 +92,7 @@ def _compute_bg_lock_keep_roi(
     if exact_external:
         keep[fg_roi <= np.float32(0.0)] = np.float32(0.0)
     else:
-        keep[fg_roi < np.float32(0.50)] = np.float32(0.0)
+        keep[fg_eroded == 0] = np.float32(0.0)
     return keep
 
 

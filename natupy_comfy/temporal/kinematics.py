@@ -193,9 +193,9 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
                 w_pose = min(w_pose, float(1.0 - smoothstep(rise_px, 0.0, 16.0 * ppm)))
 
     ax = nx
-    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~120 mm below shoulders;
-    # actual NatuPy model.rest["N3"].y is ~0.0 mm, ranging -1.4..+1.2 mm across 100..985 mL).
-    ay = ny + 120.0 * ppm
+    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~130 mm below shoulders;
+    # aligns frontal N3 dead-center on bust apex without pushing T2/U3 into V-neck collar).
+    ay = ny + 130.0 * ppm
 
     return {
         "has_torso": has_torso,

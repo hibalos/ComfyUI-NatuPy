@@ -617,8 +617,15 @@ def _finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
-def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) -> np.ndarray:
+def _crop_for_shot_frame(
+    frame: np.ndarray,
+    fid: int,
+    shot: ShotTrack | None,
+    safety_strict: bool = False,
+) -> np.ndarray:
     h, w = frame.shape[:2]
+    if shot is None and safety_strict:
+        return frame
     people_count = max(1, int(getattr(shot, "person_count", 1) or 1)) if shot is not None else 1
     if shot is not None and shot.start <= fid < shot.end:
         shot_st = int(shot.start)
@@ -773,11 +780,17 @@ def _build_advisor_image_payloads_for_shot(
     crop_ids: list[int],
     mid_id: int,
     shot: ShotTrack | None,
+    safety_strict: bool = False,
 ) -> list[str]:
     jpegs: list[str] = []
     for fid in crop_ids:
         frame = np.clip(sampled_frames_by_id[fid][..., :3], 0.0, 1.0)
-        jpegs.append(_encode_jpeg_b64(_crop_for_shot_frame(frame, fid, shot), max_side=384))
+        jpegs.append(
+            _encode_jpeg_b64(
+                _crop_for_shot_frame(frame, fid, shot, safety_strict=safety_strict),
+                max_side=384,
+            )
+        )
     full_frame = np.clip(sampled_frames_by_id[mid_id][..., :3], 0.0, 1.0)
     jpegs.append(_encode_jpeg_b64(full_frame, max_side=384))
     return jpegs
@@ -1444,7 +1457,9 @@ def query_semantic_advisor(
             )
             continue
 
-        jpegs_b64 = _build_advisor_image_payloads_for_shot(sampled_map, crop_ids, mid_id, shot)
+        jpegs_b64 = _build_advisor_image_payloads_for_shot(
+            sampled_map, crop_ids, mid_id, shot, safety_strict=safety_strict
+        )
         shot_deadline = min(global_deadline, time.monotonic() + per_shot_budget_s)
         res_s, err_s = _query_one_shot(
             norm_url,

@@ -404,14 +404,14 @@ def _build_track_from_obs(
 
     tilt_deg = float(chest_tilt_deg)
 
-    # Re-anchor thorax_midline observations with shot-consistent median px_per_mm (ny_t + 120.0 * ppm_shot)
+    # Re-anchor thorax_midline observations with shot-consistent median px_per_mm (ny_t + 130.0 * ppm_shot)
     # so per-frame ppm(t) flicker never causes vertical origin bobbing.
     def _obs_anchor_xy(obs: PersonObs) -> tuple[float, float]:
         ax_o, ay_o = float(obs.torso_xy[0]), float(obs.torso_xy[1])
         if obs.anchor_type == "thorax_midline":
             obs_ppm = float(obs.native_px_per_mm if obs.native_px_per_mm > 0.0 else obs.px_per_mm)
-            ny_o = ay_o - 120.0 * obs_ppm
-            ay_o = ny_o + 120.0 * px_per_mm
+            ny_o = ay_o - 130.0 * obs_ppm
+            ay_o = ny_o + 130.0 * px_per_mm
         return (ax_o, ay_o)
 
     # Seed anchor coordinates
@@ -1115,8 +1115,8 @@ def _build_track_from_obs(
                 continue
             ax_base = float(anchor_x[lt])
             ay_base = float(anchor_y[lt])
-            ny_t = ay_base - 120.0 * px_per_mm
-            by0 = max(0, int(round(ny_t + 70.0 * px_per_mm)))
+            ny_t = ay_base - 130.0 * px_per_mm
+            by0 = max(0, int(round(ny_t + 60.0 * px_per_mm)))
             by1 = min(h, int(round(ny_t + 165.0 * px_per_mm)))
             if by1 - by0 < 4:
                 continue
@@ -1157,9 +1157,13 @@ def _build_track_from_obs(
                     occ_sub = shot_occ[lt, iy0:iy1, mx0:mx1]
                     occ_thr = 90 if (compact_occ and occ_sub.dtype == np.uint8) else 0.35
                     fg_band &= occ_sub <= occ_thr
+            dir_x = 1.0 if math.sin(yt) >= 0.0 else -1.0
+            # Reject extended forearms/hands holding props far anterior to torso midline.
+            xs_band = np.arange(mx0, mx1, dtype=np.float64)
+            rel_x = dir_x * (xs_band - ax_base)
+            fg_band &= ((rel_x >= -20.0 * px_per_mm) & (rel_x <= 210.0 * px_per_mm))[None, :]
             if not bool(fg_band.any()):
                 continue
-            dir_x = 1.0 if math.sin(yt) >= 0.0 else -1.0
             row_xs: list[float] = []
             row_ys: list[float] = []
             for r_idx in range(fg_band.shape[0]):
@@ -1194,8 +1198,8 @@ def _build_track_from_obs(
             v_dx = dx_ant_raw[valid_ant]
             v_dy = dy_ant_raw[valid_ant]
             if valid_ant.size >= 3:
-                # Temporal median smoothing (window up to 11 valid frames) -> zero jitter, preserves real lean
-                win_ant = min(11, int(valid_ant.size) if valid_ant.size % 2 == 1 else int(valid_ant.size) - 1)
+                # Responsive temporal median smoothing (window up to 5 valid frames) -> low jitter without jump-peak lag
+                win_ant = min(5, int(valid_ant.size) if valid_ant.size % 2 == 1 else int(valid_ant.size) - 1)
                 half_ant = win_ant // 2
                 pad_dx = np.pad(v_dx, half_ant, mode="edge")
                 pad_dy = np.pad(v_dy, half_ant, mode="edge")
