@@ -126,6 +126,8 @@ class ShotTrack:
     observed_frame_indices: tuple[int, ...] = ()
     all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] = field(default_factory=dict)
     w_track_no_matte: np.ndarray | None = None
+    cam_cum_dx: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    cam_cum_dy: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
 
     @property
     def length(self) -> int:
@@ -249,6 +251,8 @@ def _make_ineligible_shot(
         matte_collapse_flags=zb.copy(),
         crossing_flags=zb.copy(),
         fail_closed_reasons=[reason] * n,
+        cam_cum_dx=zf.copy(),
+        cam_cum_dy=zf.copy(),
     )
 
 
@@ -1032,6 +1036,11 @@ def _build_track_from_obs(
         if n >= 2:
             cam_dx[0] = cam_dx[1]
             cam_dy[0] = cam_dy[1]
+    cam_cum_dx = np.zeros(n, dtype=np.float32)
+    cam_cum_dy = np.zeros(n, dtype=np.float32)
+    if use_ransac_comp and n >= 2:
+        cam_cum_dx[1:] = np.cumsum(cam_dx[1:], dtype=np.float64).astype(np.float32)
+        cam_cum_dy[1:] = np.cumsum(cam_dy[1:], dtype=np.float64).astype(np.float32)
 
     # Foreground stepped animation cadence detection & continuous drive reconstruction
     step_px_cad = np.hypot(subj_vx - cam_dx, subj_vy - cam_dy) if use_ransac_comp else np.hypot(subj_vx, subj_vy)
@@ -1375,6 +1384,8 @@ def _build_track_from_obs(
         observed_frame_indices=observed_frame_indices,
         all_people_boxes_by_frame=boxes_by_frame_copy,
         w_track_no_matte=w_track_no_matte,
+        cam_cum_dx=cam_cum_dx,
+        cam_cum_dy=cam_cum_dy,
         detected_people_f0=detected_people_f0
         if detected_people_f0
         else [

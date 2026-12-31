@@ -424,7 +424,7 @@ def _download_https_to_path(url: str, dst: pathlib.Path, *, timeout_s: float = D
             _PinnedPublicHTTPSHandler(context=ssl_ctx),
             _SafeHttpsRedirectHandler(MAX_REDIRECTS, resolve_dns=True),
         )
-    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.3.1"})
+    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.4.0"})
     total = 0
     with opener.open(req, timeout=max(5.0, float(timeout_s))) as resp:
         final_url = getattr(resp, "geturl", lambda: url)()

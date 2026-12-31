@@ -510,7 +510,7 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
             capture_pixel_fields=True,
         )
         assert r.applied is True
-        assert r.telemetry["bg_lock_strategy"] == "silhouette_plate"
+        assert r.telemetry["bg_lock_strategy"] == "unified_3d_svf"
         assert r.telemetry["zero_field_fallback_frames"] == 0
         # Exact float64 4-corner Jacobian check on returned fields
         assert r.pixel_warp_fields is not None and len(r.pixel_warp_fields) > 0

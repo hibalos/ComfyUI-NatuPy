@@ -20,7 +20,8 @@ from natupy_comfy.warp import pipeline as warp_pipe
 from natupy_comfy.warp.bg_lock import alpha_roi_to_full_mask, compute_bg_lock_from_alpha_roi
 from natupy_comfy.warp.pipeline import warp_video_self_refine
 from natupy_comfy.warp.still import warp_still_image_canvas
-from natupy_comfy.warp.tps import _build_single_side_tps_basis, _project_3d_to_canonical_mm
+from natupy_comfy.warp.surface3d import Surface3DGeometryCache, build_3d_svf_field, rotation_matrix_3d
+from natupy_comfy.warp.svf import integrate_svf
 
 
 def _coco17_front_person(cx: float = 192.0, cy: float = 190.0, scale: float = 0.85) -> tuple[np.ndarray, np.ndarray]:
@@ -188,42 +189,6 @@ def _make_two_shot_clip(n_per_shot: int = 12, h: int = 384, w: int = 384) -> tup
     return (frames.astype(np.float32) / 255.0, poses)
 
 
-def _reference_tps_L_Eg(rest_side: dict[str, tuple[float, float, float]], yaw_rad: float, tilt_rad: float, grid_n: int = 44, reg_lambda: float = 1600.0):
-    ctrl_pts = [_project_3d_to_canonical_mm(rest_side[k], yaw_rad, tilt_rad) for k in MOVING_CONTROL_POINTS]
-    P = np.asarray(ctrl_pts, dtype=np.float64)
-    m = P.shape[0]
-    cu, cv = float(np.mean(P[:, 0])), float(np.mean(P[:, 1]))
-    rx = max(0.5 * float(np.ptp(P[:, 0])) + 24.0, 44.0)
-    ry = max(0.5 * float(np.ptp(P[:, 1])) + 44.0, 68.0)
-    angles = np.linspace(0.0, 2.0 * math.pi, 16, endpoint=False)
-    ring = np.stack([cu + rx * 1.22 * np.cos(angles), cv + ry * 1.26 * np.sin(angles)], axis=1)
-    u_min, u_max = cu - rx * 1.34, cu + rx * 1.34
-    v_min, v_max = cv - ry * 1.36, cv + ry * 1.36
-    corners = np.array([[u_min, v_min], [u_max, v_min], [u_min, v_max], [u_max, v_max]], dtype=np.float64)
-    C = np.vstack([P, np.vstack([ring, corners])])
-    n_ctrl = C.shape[0]
-    diff = C[:, None, :] - C[None, :, :]
-    r2 = np.sum(diff * diff, axis=2)
-    K = 0.5 * r2 * np.log(np.maximum(r2, 1e-12))
-    np.fill_diagonal(K, 0.0)
-    K += reg_lambda * np.eye(n_ctrl, dtype=np.float64)
-    Q = np.concatenate([np.ones((n_ctrl, 1), dtype=np.float64), C], axis=1)
-    L = np.zeros((n_ctrl + 3, n_ctrl + 3), dtype=np.float64)
-    L[:n_ctrl, :n_ctrl] = K
-    L[:n_ctrl, n_ctrl:] = Q
-    L[n_ctrl:, :n_ctrl] = Q.T
-    us = np.linspace(u_min, u_max, grid_n, dtype=np.float64)
-    vs = np.linspace(v_min, v_max, grid_n, dtype=np.float64)
-    ug, vg = np.meshgrid(us, vs)
-    G = np.stack([ug.ravel(), vg.ravel()], axis=1)
-    gdiff = G[:, None, :] - C[None, :, :]
-    gr2 = np.sum(gdiff * gdiff, axis=2)
-    Kg = 0.5 * gr2 * np.log(np.maximum(gr2, 1e-12))
-    Qg = np.concatenate([np.ones((G.shape[0], 1), dtype=np.float64), G], axis=1)
-    Eg = np.concatenate([Kg, Qg], axis=1)
-    return L, Eg, m, n_ctrl
-
-
 def _make_hollow_torso_mask(h: int, w: int, cx: float = 192.0, cy: float = 190.0, scale: float = 0.85) -> np.ndarray:
     """Valid area_frac (~0.35-0.55) but 0.0 inside the entire COCO-17 torso core polygon (5,6,12,11)."""
     mask = np.zeros((h, w), dtype=np.float32)
@@ -234,39 +199,76 @@ def _make_hollow_torso_mask(h: int, w: int, cx: float = 192.0, cy: float = 190.0
     return mask
 
 
-def test_tps_solve_identity_speed_and_fallback():
+def test_svf_3d_surface_precision_speed_and_zero_nan():
+    """v0.4.0 SVF / 3D-surface precision, cache parity, pure-CPU speed, and zero-NaN fallback."""
     sim = simulate_from_activity(volume_ml=400.0, condition="none", activity="jump_rope", frames=12, fps=24.0, confirm_adult_character=True)
     yaw = math.radians(22.0)
     tilt = math.radians(-10.0)
-    L, Eg, m, n_ctrl = _reference_tps_L_Eg(sim.rest_L, yaw, tilt)
-    assert L.shape == (35, 35)
 
-    rhs = np.eye(n_ctrl + 3, m, dtype=np.float64)
-    pinv9_sol = np.linalg.pinv(L, rcond=1e-9)[:, :m]
-    pinv15_sol = np.linalg.pinv(L, rcond=1e-15)[:, :m]
-    solve_sol = np.linalg.solve(L, rhs)
-    # solve() satisfies L @ x = rhs to machine precision; old pinv(rcond=1e-9) truncated legitimate smallest singular value (~9e-7).
-    assert float(np.max(np.abs(L @ solve_sol - rhs))) < 1e-12
-    assert float(np.max(np.abs(L @ pinv9_sol - rhs))) > 1e-8
-    assert float(np.max(np.abs(Eg @ solve_sol - Eg @ pinv15_sol))) < 1e-9
-    assert float(np.max(np.abs(Eg @ solve_sol - Eg @ pinv9_sol))) < 2e-3
+    # 1) Orthogonal 3D rotation matrix precision
+    M = rotation_matrix_3d(yaw, tilt).astype(np.float64)
+    assert M.shape == (3, 3)
+    assert float(np.max(np.abs(M.T @ M - np.eye(3)))) < 1e-6
+    assert abs(abs(float(np.linalg.det(M))) - 1.0) < 1e-6
 
-    tps_new = _build_single_side_tps_basis("L", sim.rest_L, yaw, tilt)
-    ref_basis_15 = (Eg @ pinv15_sol).reshape(44, 44, m).astype(np.float32)
-    ref_basis_9 = (Eg @ pinv9_sol).reshape(44, 44, m).astype(np.float32)
-    assert float(np.max(np.abs(tps_new.basis - ref_basis_15))) < 1e-6
+    peak_t = int(np.argmax([abs(sim.displacements_L[t]["N3"][1]) for t in range(sim.frames)]))
+    disp_L_mm = {
+        k: (
+            float(sim.displacements_L[peak_t][k][0]) * 1000.0,
+            float(sim.displacements_L[peak_t][k][1]) * 1000.0,
+            float(sim.displacements_L[peak_t][k][2]) * 1000.0,
+        )
+        for k in MOVING_CONTROL_POINTS
+    }
+    disp_R_mm = {
+        k: (
+            float(sim.displacements_R[peak_t][k][0]) * 1000.0,
+            float(sim.displacements_R[peak_t][k][1]) * 1000.0,
+            float(sim.displacements_R[peak_t][k][2]) * 1000.0,
+        )
+        for k in MOVING_CONTROL_POINTS
+    }
 
-    # Benchmark 12x 35x35 linear solves (< 5 ms)
+    # 2) Direct vs cached 3D SVF precision + zero NaN/Inf + diffeomorphic Jacobian
+    cache = Surface3DGeometryCache()
+    res_uncached = build_3d_svf_field(disp_L_mm, disp_R_mm, yaw, tilt)
+    res_cached = build_3d_svf_field(disp_L_mm, disp_R_mm, yaw, tilt, cache=cache)
+    for arr in (
+        res_uncached.du_inv_mm,
+        res_uncached.dv_inv_mm,
+        res_uncached.support_coarse,
+        res_uncached.latent_coarse,
+        res_uncached.abs_log_det_j_coarse,
+        res_uncached.strain_ratio_coarse,
+    ):
+        assert np.all(np.isfinite(arr))
+    assert float(np.max(np.abs(res_cached.du_inv_mm - res_uncached.du_inv_mm))) < 1e-6
+    assert float(np.max(np.abs(res_cached.dv_inv_mm - res_uncached.dv_inv_mm))) < 1e-6
+    assert res_cached.svf_metrics.min_det_j >= 0.25
+    assert float(np.max(np.hypot(res_cached.du_inv_mm, res_cached.dv_inv_mm))) > 1.0
+
+    # 3) Benchmark 12x cached 3D SVF evaluations on pure CPU (< 250 ms)
     t0 = time.perf_counter()
     for _ in range(12):
-        _ = np.linalg.solve(L, rhs)
-    solve_ms = (time.perf_counter() - t0) * 1000.0
-    assert solve_ms < 5.0, f"12x 35x35 np.linalg.solve took {solve_ms:.3f} ms"
+        _ = build_3d_svf_field(disp_L_mm, disp_R_mm, yaw, tilt, cache=cache)
+    svf_ms = (time.perf_counter() - t0) * 1000.0
+    assert svf_ms < 250.0, f"12x cached build_3d_svf_field took {svf_ms:.2f} ms"
 
-    # LinAlgError fallback must still produce exact pinv(rcond=1e-9) basis
-    with patch("natupy_comfy.warp.tps.np.linalg.solve", side_effect=np.linalg.LinAlgError("singular")):
-        tps_fb = _build_single_side_tps_basis("L", sim.rest_L, yaw, tilt)
-    assert np.allclose(tps_fb.basis, ref_basis_9, atol=1e-6)
+    # 4) Non-finite displacements & non-finite velocity fields fall back safely to exact zero with zero NaNs
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_disp = {k: (0.0, bad_val, 0.0) for k in MOVING_CONTROL_POINTS}
+        res_bad = build_3d_svf_field(bad_disp, bad_disp, yaw, tilt, cache=cache)
+        assert np.all(np.isfinite(res_bad.du_inv_mm)) and float(np.max(np.abs(res_bad.du_inv_mm))) == 0.0
+        assert np.all(np.isfinite(res_bad.dv_inv_mm)) and float(np.max(np.abs(res_bad.dv_inv_mm))) == 0.0
+        assert res_bad.svf_metrics.min_det_j == 1.0 and res_bad.svf_metrics.peak_strain_ratio == 1.0
+
+        vx_bad = np.full((32, 32), bad_val, dtype=np.float32)
+        vy_bad = np.zeros((32, 32), dtype=np.float32)
+        du_b, dv_b, ldj_b, sr_b, m_b = integrate_svf(vx_bad, vy_bad, 8.0, 6.0)
+        assert np.all(np.isfinite(du_b)) and float(np.max(np.abs(du_b))) == 0.0
+        assert np.all(np.isfinite(dv_b)) and float(np.max(np.abs(dv_b))) == 0.0
+        assert np.all(np.isfinite(ldj_b)) and np.all(np.isfinite(sr_b))
+        assert m_b.min_det_j == 1.0 and m_b.peak_strain_ratio == 1.0
 
 
 def test_bg_lock_mode_off_strictly_ignores_person_mask_video_and_still():

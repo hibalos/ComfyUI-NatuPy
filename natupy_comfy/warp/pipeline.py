@@ -1,4 +1,4 @@
-"""Video self-refine warp pipeline (Layer 4) with per-shot advisor, AlphaROI bg_lock, and R1-R4 invariants."""
+"""Video self-refine warp pipeline (Layer 4) with unified 3D-projected diffeomorphic SVF, 2-tier clean plate, and per-shot advisor."""
 
 from __future__ import annotations
 
@@ -41,25 +41,22 @@ except Exception:
     _TEMPORAL_BG_LOCK_MODES = ()
 from ..temporal.pipeline import ShotTrack, TrackAnalysisResult, analyze_video_track
 from .bg_lock import alpha_roi_to_full_mask, compute_bg_lock_from_alpha_roi
+from .clean_plate import ShotCleanPlate, build_shot_clean_plate
 from .jacobian import compute_pixel_det_j_min
 from .render import (
-    _build_person_field_roi,
-    _check_profile_tear,
-    _check_profile_tear_from_roi,
     _compute_occlusion_weights_with_hysteresis,
     _extract_occ_roi,
     _finalize_and_remap_roi,
+    _sample_svf_field_to_roi,
     _smooth_shot_weights_preserving_hard_zeros,
     group_latent_mask_temporal,
 )
+from .surface3d import Surface3DGeometryCache, build_3d_svf_field, rotation_matrix_3d
 from .tps import (
     _active_sides_for_weights,
-    _build_joint_lr_tps_basis,
-    _build_single_side_tps_basis,
     _project_3d_to_canonical_mm,
     _project_n3_apex_xy,
     _side_visibility_weights_for_yaw,
-    _smoothstep,
     _thorax_origin_from_anchor,
     compute_frontal_x_scale,
     evaluate_rendered_n3_lobes,
@@ -71,10 +68,79 @@ BG_LOCK_MODES: tuple[str, ...] = tuple(
 )
 
 
-def _tilt_rad_for_yaw(chest_tilt_deg: float, yaw_rad: float) -> float:
-    """Smoothly ramp chest_tilt_deg from 0 deg at front (|yaw|<=50) to full value at side (|yaw|>=70)."""
-    wrapped_abs_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-    return math.radians(float(chest_tilt_deg)) * float(_smoothstep(wrapped_abs_deg, 50.0, 70.0))
+def _tilt_rad_for_yaw(chest_tilt_deg: float, yaw_rad: float = 0.0) -> float:
+    """Convert chest_tilt_deg directly to radians uniformly across all yaws (tilt enters R(yaw, tilt))."""
+    _ = yaw_rad
+    return math.radians(float(chest_tilt_deg))
+
+
+class _TrackingSVFCache(Surface3DGeometryCache):
+    """Surface3DGeometryCache subclass that tracks exact unique projected-geometry rebuild count."""
+
+    def __init__(self, max_entries: int = 16, tol: float = 1e-4) -> None:
+        super().__init__(max_entries=max_entries, tol=tol)
+        self.rebuilds: int = 0
+
+    def get_or_build(self, yaw_rad: float, tilt_rad: float, x_scale: float, grid_n: int):
+        prev_entries = list(self._entries)
+        prev_ids = {id(e) for e in prev_entries}
+        geom = super().get_or_build(yaw_rad, tilt_rad, x_scale, grid_n)
+        if id(geom) not in prev_ids:
+            self.rebuilds += 1
+        return geom
+
+
+def _build_side_disp_3d_mm(
+    disp_d: dict[str, tuple[float, float, float]],
+    *,
+    use_residual: bool,
+    obs_sub_mm: float,
+) -> dict[str, tuple[float, float, float]]:
+    """Build unscaled 3D thorax displacement dict (mm) for all moving control points with residual subtraction."""
+    n3_dy_abs = max(abs(float(disp_d["N3"][1])), 1e-4)
+    out: dict[str, tuple[float, float, float]] = {}
+    for k in MOVING_CONTROL_POINTS:
+        dx_m, dy_m, dz_m = disp_d[k]
+        dx_mm = float(dx_m) * 1000.0
+        dy_mm = float(dy_m) * 1000.0
+        dz_mm = float(dz_m) * 1000.0
+        if use_residual and obs_sub_mm != 0.0:
+            pt_rel = (
+                1.0
+                if k in ("N2", "N3", "N4", "M3", "B3")
+                else max(0.35, min(1.0, abs(float(dy_m)) / n3_dy_abs))
+            )
+            # Screen-down dv = -y_mm, so subtracting obs_sub_mm * pt_rel from dv adds +obs_sub_mm * pt_rel to +y_mm.
+            dy_mm = dy_mm + obs_sub_mm * pt_rel
+        out[k] = (dx_mm, dy_mm, dz_mm)
+    return out
+
+
+def _scale_disp_3d_mm(
+    disp_mm: dict[str, tuple[float, float, float]],
+    scale: float,
+) -> dict[str, tuple[float, float, float]]:
+    sc = float(scale)
+    return {k: (v[0] * sc, v[1] * sc, v[2] * sc) for k, v in disp_mm.items()}
+
+
+def _projected_peak_px(
+    disp_mm: dict[str, tuple[float, float, float]],
+    M_uv: np.ndarray,
+    ppm: float,
+    scale: float = 1.0,
+) -> float:
+    """Compute peak projected 2D pixel displacement across control points via R(yaw, tilt)."""
+    m00, m01, m02 = float(M_uv[0, 0]), float(M_uv[0, 1]), float(M_uv[0, 2])
+    m10, m11, m12 = float(M_uv[1, 0]), float(M_uv[1, 1]), float(M_uv[1, 2])
+    peak = 0.0
+    for dx_mm, dy_mm, dz_mm in disp_mm.values():
+        du = m00 * dx_mm + m01 * dy_mm + m02 * dz_mm
+        dv = m10 * dx_mm + m11 * dy_mm + m12 * dz_mm
+        mag = math.hypot(du, dv)
+        if mag > peak:
+            peak = mag
+    return peak * float(ppm) * abs(float(scale))
 
 
 def _shot_has_usable_matte(shot: ShotTrack) -> bool:
@@ -1344,9 +1410,15 @@ def warp_video_self_refine(
 
     any_shot_applied = False
     any_det_j_clamped = False
+    any_svf_strain_clamped = False
     max_hole_frac = 0.0
-    any_profile_tear = False
     min_det_j_global = 1.0
+    peak_strain_global = 1.0
+    min_sv_global = 1.0
+    max_sv_global = 1.0
+    max_unobs_disocc = 0.0
+    max_d_over_l = 0.0
+    total_svf_rebuilds = 0
     max_disp_global_px = 0.0
     eff_disp_global_px = 0.0
     zero_field_fallback_frames = 0
@@ -1539,14 +1611,16 @@ def warp_video_self_refine(
                     and (p_shot.matte_active or (len(mattes_list) == n and any(m is not None for m in mattes_list)))
                 )
 
-            shot_deltas_by_side: list[dict[str, tuple[np.ndarray, np.ndarray]]] = []
+            shot_deltas_3d: list[tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]] = []
             is_stepped_plan = bool(p_shot.cadence_mode == "stepped_foreground" and len(p_shot.fg_hold_mask) == n)
-            shot_deltas_unit: list[dict[str, tuple[np.ndarray, np.ndarray]]] | None = [] if is_stepped_plan else None
+            shot_deltas_unit: list[
+                tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]
+            ] | None = [] if is_stepped_plan else None
             shot_side_weights: list[dict[str, float]] = []
             shot_tilt_rads: list[float] = []
             shot_max_px = 0.0
             plan_state_kind: str | None = None
-            plan_unit_d: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+            plan_unit_d: tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]] | None = None
             plan_sw_map: dict[str, float] | None = None
 
             for lt in range(n):
@@ -1562,40 +1636,16 @@ def warp_video_self_refine(
                     obs_scale = min(0.7, 0.7 * float(p_shot.observed_conf[lt]))
                     obs_sub_mm = (obs_scale * float(p_shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
 
-                per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-                per_side_u: dict[str, tuple[np.ndarray, np.ndarray]] | None = {} if is_stepped_plan else None
-                frame_raw_peak_px = 0.0
-                for sd in ("L", "R"):
-                    if sw_map[sd] <= 1e-6:
-                        continue
-                    disp_d = sim.displacements_L[lt] if sd == "L" else sim.displacements_R[lt]
-                    n3_dy_abs = max(abs(disp_d["N3"][1]), 1e-4)
-                    du_l: list[float] = []
-                    dv_l: list[float] = []
-                    du_u_l: list[float] | None = [] if is_stepped_plan else None
-                    dv_u_l: list[float] | None = [] if is_stepped_plan else None
-                    for k in MOVING_CONTROL_POINTS:
-                        du_mm, dv_mm = _project_3d_to_canonical_mm(disp_d[k], yaw_t, tilt_t)
-                        if use_residual and obs_sub_mm != 0.0:
-                            pt_rel = (
-                                1.0
-                                if k in ("N2", "N3", "N4", "M3", "B3")
-                                else max(0.35, min(1.0, abs(disp_d[k][1]) / n3_dy_abs))
-                            )
-                            dv_mm = dv_mm - obs_sub_mm * pt_rel
-                        if du_u_l is not None and dv_u_l is not None:
-                            du_u_l.append(du_mm)
-                            dv_u_l.append(dv_mm)
-                        du_l.append(du_mm * wf)
-                        dv_l.append(dv_mm * wf)
-                    du_a = np.asarray(du_l, dtype=np.float32)
-                    dv_a = np.asarray(dv_l, dtype=np.float32)
-                    per_side_d[sd] = (du_a, dv_a)
-                    if per_side_u is not None and du_u_l is not None and dv_u_l is not None:
-                        per_side_u[sd] = (np.asarray(du_u_l, dtype=np.float32), np.asarray(dv_u_l, dtype=np.float32))
-                    peak_f = float(np.max(np.hypot(du_a, dv_a))) * ppm * sw_map[sd]
-                    if peak_f > frame_raw_peak_px:
-                        frame_raw_peak_px = peak_f
+                unit_L = _build_side_disp_3d_mm(sim.displacements_L[lt], use_residual=use_residual, obs_sub_mm=obs_sub_mm)
+                unit_R = _build_side_disp_3d_mm(sim.displacements_R[lt], use_residual=use_residual, obs_sub_mm=obs_sub_mm)
+                disp_L = _scale_disp_3d_mm(unit_L, wf)
+                disp_R = _scale_disp_3d_mm(unit_R, wf)
+
+                M_uv = rotation_matrix_3d(yaw_t, tilt_t)[:2, :]
+                frame_raw_peak_px = max(
+                    _projected_peak_px(disp_L, M_uv, ppm),
+                    _projected_peak_px(disp_R, M_uv, ppm),
+                )
 
                 if is_stepped_plan:
                     is_hold_p = bool(p_shot.fg_hold_mask[lt])
@@ -1608,7 +1658,7 @@ def warp_video_self_refine(
                             resolved_peak_px = 0.0
                         else:
                             plan_state_kind = "active"
-                            plan_unit_d = per_side_u
+                            plan_unit_d = (unit_L, unit_R)
                             plan_sw_map = sw_map
                             resolved_peak_px = frame_raw_peak_px
                     elif plan_state_kind == "zero":
@@ -1618,11 +1668,8 @@ def warp_video_self_refine(
                             resolved_peak_px = 0.0
                         else:
                             hold_peak_px = max(
-                                (
-                                    float(np.max(np.hypot(du_u, dv_u))) * wf * ppm * plan_sw_map[sd]
-                                    for sd, (du_u, dv_u) in plan_unit_d.items()
-                                ),
-                                default=0.0,
+                                _projected_peak_px(plan_unit_d[0], M_uv, ppm, wf),
+                                _projected_peak_px(plan_unit_d[1], M_uv, ppm, wf),
                             )
                             resolved_peak_px = 0.0 if hold_peak_px < 0.05 else hold_peak_px
                     else:
@@ -1631,9 +1678,9 @@ def warp_video_self_refine(
                         shot_max_px = resolved_peak_px
                 elif frame_raw_peak_px > shot_max_px:
                     shot_max_px = frame_raw_peak_px
-                shot_deltas_by_side.append(per_side_d)
-                if shot_deltas_unit is not None and per_side_u is not None:
-                    shot_deltas_unit.append(per_side_u)
+                shot_deltas_3d.append((disp_L, disp_R))
+                if shot_deltas_unit is not None:
+                    shot_deltas_unit.append((unit_L, unit_R))
 
             deadband_px = max(1.25 * float(h) / 768.0, 3.0 * float(p_shot.tracker_noise_px))
             if shot_max_px < deadband_px:
@@ -1666,18 +1713,22 @@ def warp_video_self_refine(
                     "tilt_rads": shot_tilt_rads,
                     "ppm": ppm,
                     "x_scale": x_scale,
-                    "deltas": shot_deltas_by_side,
+                    "deltas": shot_deltas_3d,
                     "deltas_unit": shot_deltas_unit,
                     "side_weights": shot_side_weights,
                     "shot_max_px": shot_max_px,
                     "deadband_px": deadband_px,
-                    "tps_cache": {},
-                    "basis_rebuilds": 0,
+                    "svf_cache": _TrackingSVFCache(),
                     "det_j_clamped": False,
+                    "svf_strain_clamped": False,
                     "min_det_j": 1.0,
+                    "peak_strain_ratio": 1.0,
+                    "min_singular_value": 1.0,
+                    "max_singular_value": 1.0,
+                    "max_unobserved_disocc": 0.0,
+                    "max_d_over_l": 0.0,
                     "eff_disp_px": 0.0,
                     "max_hole": 0.0,
-                    "profile_tear": False,
                     "use_bg_lock": use_bg_lock,
                     "mattes": mattes_list,
                     "bg_lock_frames": 0,
@@ -1689,7 +1740,7 @@ def warp_video_self_refine(
                 }
             )
 
-        # Stage B: render active people (disjoint-component ROI composition + view-aware silhouette / AlphaROI bg_lock)
+        # Stage B: per-shot clean plate + unified all-yaw SVF rendering with disjoint-component ROI composition
         if active_plans:
             primary_tid_for_shot = min((int(pl["p_tid"]) for pl in active_plans), default=-1)
             if render_debug and dbg_u8 is None:
@@ -1702,47 +1753,111 @@ def warp_video_self_refine(
             if out_buf is None:
                 out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
 
+            # Build compact Tier-1 temporal clean plate ONCE per shot when using unified internal mattes
+            shot_clean_plate: ShotCleanPlate | None = None
+            if bg_lock_mode == "auto" and ext_person_full is None and n >= 2:
+                has_internal_matte = any(
+                    bool(pl["use_bg_lock"])
+                    and any(
+                        m is not None and not bool(getattr(m, "is_external", False))
+                        for m in pl["mattes"]
+                    )
+                    for pl in active_plans
+                )
+                if has_internal_matte:
+                    ux0, uy0, ux1, uy1 = w, h, 0, 0
+                    for pl in active_plans:
+                        p_sh = pl["p_shot"]
+                        p_ppm = float(pl["ppm"])
+                        for lt_b in range(n):
+                            yaw_b = float(p_sh.yaw_rad[lt_b])
+                            tilt_b = float(pl["tilt_rads"][lt_b])
+                            sw_b = pl["side_weights"][lt_b]
+                            ox_b, oy_b = _thorax_origin_from_anchor(
+                                float(p_sh.anchor_x_px[lt_b]),
+                                float(p_sh.anchor_y_px[lt_b]),
+                                p_sh.anchor_type,
+                                canon_rest_L,
+                                canon_rest_R,
+                                sw_b,
+                                yaw_b,
+                                tilt_b,
+                                p_ppm,
+                            )
+                            ux0 = min(ux0, int(math.floor(ox_b - 245.0 * p_ppm)) - 48)
+                            uy0 = min(uy0, int(math.floor(oy_b - 165.0 * p_ppm)) - 48)
+                            ux1 = max(ux1, int(math.ceil(ox_b + 245.0 * p_ppm)) + 48)
+                            uy1 = max(uy1, int(math.ceil(oy_b + 165.0 * p_ppm)) + 48)
+                    rx0_p = max(0, min(w, ux0))
+                    ry0_p = max(0, min(h, uy0))
+                    rx1_p = max(rx0_p, min(w, ux1))
+                    ry1_p = max(ry0_p, min(h, uy1))
+                    if (rx1_p - rx0_p) >= 8 and (ry1_p - ry0_p) >= 8:
+                        if len(active_plans) == 1:
+                            comb_mattes: list[Any] = list(active_plans[0]["mattes"])
+                        else:
+                            comb_mattes = []
+                            for lt_m in range(n):
+                                m_list = [
+                                    pl["mattes"][lt_m]
+                                    for pl in active_plans
+                                    if lt_m < len(pl["mattes"]) and pl["mattes"][lt_m] is not None
+                                ]
+                                comb_mattes.append(m_list if m_list else None)
+                        cam_dx_arg = (
+                            shot.cam_cum_dx
+                            if len(shot.cam_cum_dx) == n
+                            else (
+                                active_plans[0]["p_shot"].cam_cum_dx
+                                if len(active_plans[0]["p_shot"].cam_cum_dx) == n
+                                else None
+                            )
+                        )
+                        cam_dy_arg = (
+                            shot.cam_cum_dy
+                            if len(shot.cam_cum_dy) == n
+                            else (
+                                active_plans[0]["p_shot"].cam_cum_dy
+                                if len(active_plans[0]["p_shot"].cam_cum_dy) == n
+                                else None
+                            )
+                        )
+                        shot_clean_plate = build_shot_clean_plate(
+                            arr[st:en],
+                            comb_mattes,
+                            cam_cum_dx=cam_dx_arg,
+                            cam_cum_dy=cam_dy_arg,
+                            roi_xyxy=(rx0_p, ry0_p, rx1_p, ry1_p),
+                        )
+
             for lt in range(n):
                 f = st + lt
                 frame_src = arr[f]
                 occ_src = eff_occ_full[f] if eff_occ_patches is None else None
                 occ_patch_f = eff_occ_patches[f] if eff_occ_patches is not None else None
-                frame_parts: list[tuple[dict[str, Any], float, float, float, float, dict[str, float], tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool], AlphaROI | None, AlphaROI | None, bool]] = []
+                frame_parts: list[
+                    tuple[
+                        dict[str, Any],
+                        float,
+                        float,
+                        float,
+                        float,
+                        dict[str, float],
+                        tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+                        AlphaROI | None,
+                        AlphaROI | None,
+                        bool,
+                    ]
+                ] = []
 
                 for pl in active_plans:
                     p_shot = pl["p_shot"]
-                    sim = pl["sim"]
                     ppm = pl["ppm"]
                     yaw_t = float(p_shot.yaw_rad[lt])
                     tilt_t = float(pl["tilt_rads"][lt])
                     sw_map = pl["side_weights"][lt]
-                    per_side_d = pl["deltas"][lt]
-                    tps_cache = pl["tps_cache"]
+                    disp_L_lt, disp_R_lt = pl["deltas"][lt]
                     is_primary_track = int(pl["p_tid"]) == primary_tid_for_shot
-
-                    for sd in ("L", "R"):
-                        if sw_map[sd] <= 1e-6:
-                            continue
-                        cur_b = tps_cache.get(sd)
-                        if (
-                            cur_b is None
-                            or abs(yaw_t - cur_b.yaw_rad) > math.radians(1.5)
-                            or abs(tilt_t - cur_b.tilt_rad) > math.radians(1.5)
-                        ):
-                            rest_s = canon_rest_L if sd == "L" else canon_rest_R
-                            tps_cache[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_t, x_scale=pl["x_scale"])
-                            pl["basis_rebuilds"] += 1
-                    if sw_map["L"] > 1e-6 and sw_map["R"] > 1e-6:
-                        cur_lr = tps_cache.get("LR")
-                        if (
-                            cur_lr is None
-                            or abs(yaw_t - cur_lr.yaw_rad) > math.radians(1.5)
-                            or abs(tilt_t - cur_lr.tilt_rad) > math.radians(1.5)
-                        ):
-                            tps_cache["LR"] = _build_joint_lr_tps_basis(
-                                canon_rest_L, canon_rest_R, yaw_t, tilt_t, x_scale=pl["x_scale"]
-                            )
-                            pl["basis_rebuilds"] += 1
 
                     ox, oy = _thorax_origin_from_anchor(
                         float(p_shot.anchor_x_px[lt]),
@@ -1775,16 +1890,14 @@ def warp_video_self_refine(
                             continue
 
                     wf_cur = float(pl["w_smooth"][lt]) * float(pl["sh_strength"])
-                    wf_cur_f32 = np.float32(wf_cur)
                     st_prev_act = pl["last_active_state"]
                     use_cached_hold = bool(is_hold_f and st_prev_act is not None and st_prev_act["kind"] == "active")
                     if use_cached_hold:
                         assert st_prev_act is not None
-                        prev_unit_deltas = st_prev_act["unit_d"]
+                        unit_L_prev, unit_R_prev = st_prev_act["unit_d"]
                         sw_map = st_prev_act["sw_map"]
-                        per_side_d = {
-                            sd: (du_u * wf_cur_f32, dv_u * wf_cur_f32) for sd, (du_u, dv_u) in prev_unit_deltas.items()
-                        }
+                        disp_L_lt = _scale_disp_3d_mm(unit_L_prev, wf_cur)
+                        disp_R_lt = _scale_disp_3d_mm(unit_R_prev, wf_cur)
                         if is_primary_track:
                             apx_h, apy_h = _project_n3_apex_xy(
                                 ox, oy, canon_rest_L, canon_rest_R, sw_map, yaw_t, tilt_t, ppm, x_scale=pl["x_scale"]
@@ -1793,14 +1906,15 @@ def warp_video_self_refine(
                             apex_y_series[f] = float(apy_h)
                             apex_populated[f] = True
 
+                    M_uv_lt = rotation_matrix_3d(yaw_t, tilt_t)[:2, :]
                     peak_frame_px = max(
-                        (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
-                        default=0.0,
+                        _projected_peak_px(disp_L_lt, M_uv_lt, ppm),
+                        _projected_peak_px(disp_R_lt, M_uv_lt, ppm),
                     )
                     if bool(pl["hard_zero"][lt]) or float(pl["w_smooth"][lt]) < 1e-3 or peak_frame_px < 0.05:
                         continue
 
-                    # Enforce fail-closed matte health & per-frame provenance checks BEFORE warping (NEVER unmasked fallback!)
+                    # Enforce fail-closed matte health & per-frame provenance checks BEFORE building SVF field!
                     matte_lt = None
                     if bool(pl["use_bg_lock"]):
                         mattes_lt_list = pl["mattes"]
@@ -1821,35 +1935,14 @@ def warp_video_self_refine(
                                 pl["last_active_state"] = {"kind": "zero"}
                             continue
 
-                    for sd in ("L", "R"):
-                        if sw_map[sd] > 1e-6 and sd not in tps_cache:
-                            rest_s = canon_rest_L if sd == "L" else canon_rest_R
-                            tps_cache[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_t, x_scale=pl["x_scale"])
-                            pl["basis_rebuilds"] += 1
-                    joint_b_lt = None
-                    if sw_map["L"] > 1e-6 and sw_map["R"] > 1e-6:
-                        cur_lr = tps_cache.get("LR")
-                        if (
-                            cur_lr is None
-                            or abs(yaw_t - cur_lr.yaw_rad) > math.radians(1.5)
-                            or abs(tilt_t - cur_lr.tilt_rad) > math.radians(1.5)
-                        ):
-                            tps_cache["LR"] = _build_joint_lr_tps_basis(
-                                canon_rest_L, canon_rest_R, yaw_t, tilt_t, x_scale=pl["x_scale"]
-                            )
-                            pl["basis_rebuilds"] += 1
-                        joint_b_lt = tps_cache["LR"]
-                    pd_lt = p_shot.pose_per_frame[lt] if lt < len(p_shot.pose_per_frame) else None
-                    shoulder_xy_lt = (pd_lt.get("l_sh"), pd_lt.get("r_sh")) if pd_lt else None
-
-                    built: tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool] | None
+                    sampled: tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
                     if use_cached_hold:
                         assert st_prev_act is not None
                         rc = st_prev_act["roi_cache"]
                         used_fast_rc = False
-                        built = None
-                        if rc is not None and abs(wf_cur - float(rc[12])) <= 1e-4:
-                            ax0, ay0, ax1, ay1, adx_r, ady_r, acm_r, alm_r, acl_r, _, prev_ox, prev_oy, _ = rc
+                        sampled = None
+                        if rc is not None and abs(wf_cur - float(rc[10])) <= 1e-4:
+                            ax0, ay0, ax1, ay1, adx_r, ady_r, asup_r, alm_r, prev_ox, prev_oy, _ = rc
                             sh_x = int(round(ox - prev_ox))
                             sh_y = int(round(oy - prev_oy))
                             tx0, ty0, tx1, ty1 = ax0 + sh_x, ay0 + sh_y, ax1 + sh_x, ay1 + sh_y
@@ -1862,61 +1955,81 @@ def warp_video_self_refine(
                                 if not cur_occ_hit:
                                     sx0_b, sy0_b = cx0_b - tx0, cy0_b - ty0
                                     sx1_b, sy1_b = sx0_b + (cx1_b - cx0_b), sy0_b + (cy1_b - cy0_b)
-                                    built = (
+                                    sampled = (
                                         cx0_b,
                                         cy0_b,
                                         cx1_b,
                                         cy1_b,
                                         adx_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
                                         ady_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
-                                        acm_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
+                                        asup_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
                                         alm_r[sy0_b:sy1_b, sx0_b:sx1_b].copy() if alm_r.size > 0 else alm_r,
-                                        acl_r,
-                                        False,
                                     )
                                     used_fast_rc = True
                         if not used_fast_rc:
-                            built = _build_person_field_roi(
-                                frame_src,
-                                tps_cache,
-                                per_side_d,
-                                sw_map,
+                            svf_res = build_3d_svf_field(
+                                disp_L_lt,
+                                disp_R_lt,
+                                yaw_t,
+                                tilt_t,
+                                x_scale=pl["x_scale"],
+                                cache=pl["svf_cache"],
+                                compute_latent=compute_latent_mask,
+                            )
+                            svm = svf_res.svf_metrics
+                            if svm.peak_strain_ratio > pl["peak_strain_ratio"]:
+                                pl["peak_strain_ratio"] = float(svm.peak_strain_ratio)
+                            if svm.min_singular_value < pl["min_singular_value"]:
+                                pl["min_singular_value"] = float(svm.min_singular_value)
+                            if svm.max_singular_value > pl["max_singular_value"]:
+                                pl["max_singular_value"] = float(svm.max_singular_value)
+                            if svm.d_over_l_ratio > pl["max_d_over_l"]:
+                                pl["max_d_over_l"] = float(svm.d_over_l_ratio)
+                            if svm.strain_clamped:
+                                pl["svf_strain_clamped"] = True
+                            sampled = _sample_svf_field_to_roi(
+                                svf_res,
                                 ox,
                                 oy,
                                 ppm,
-                                occ_src,
-                                has_external_matte=pl["p_has_ext"],
-                                yaw_rad=yaw_t,
-                                occ_is_u8=occ_is_u8,
-                                occ_patch=occ_patch_f,
+                                h,
+                                w,
                                 compute_latent_mask=compute_latent_mask,
-                                joint_basis=joint_b_lt,
-                                shoulder_xy=shoulder_xy_lt,
-                                min_det_j_target=0.26,
                             )
-                        if built is not None:
+                        if sampled is not None:
                             pl["reused_hold_frames"] += 1
-                    elif is_stepped_shot and pl["deltas_unit"] is not None:
-                        built = _build_person_field_roi(
-                            frame_src,
-                            tps_cache,
-                            per_side_d,
-                            sw_map,
+                    else:
+                        svf_res = build_3d_svf_field(
+                            disp_L_lt,
+                            disp_R_lt,
+                            yaw_t,
+                            tilt_t,
+                            x_scale=pl["x_scale"],
+                            cache=pl["svf_cache"],
+                            compute_latent=compute_latent_mask,
+                        )
+                        svm = svf_res.svf_metrics
+                        if svm.peak_strain_ratio > pl["peak_strain_ratio"]:
+                            pl["peak_strain_ratio"] = float(svm.peak_strain_ratio)
+                        if svm.min_singular_value < pl["min_singular_value"]:
+                            pl["min_singular_value"] = float(svm.min_singular_value)
+                        if svm.max_singular_value > pl["max_singular_value"]:
+                            pl["max_singular_value"] = float(svm.max_singular_value)
+                        if svm.d_over_l_ratio > pl["max_d_over_l"]:
+                            pl["max_d_over_l"] = float(svm.d_over_l_ratio)
+                        if svm.strain_clamped:
+                            pl["svf_strain_clamped"] = True
+                        sampled = _sample_svf_field_to_roi(
+                            svf_res,
                             ox,
                             oy,
                             ppm,
-                            occ_src,
-                            has_external_matte=pl["p_has_ext"],
-                            yaw_rad=yaw_t,
-                            occ_is_u8=occ_is_u8,
-                            occ_patch=occ_patch_f,
+                            h,
+                            w,
                             compute_latent_mask=compute_latent_mask,
-                            joint_basis=joint_b_lt,
-                            shoulder_xy=shoulder_xy_lt,
-                            min_det_j_target=0.26,
                         )
-                        if built is not None:
-                            bx0_c, by0_c, bx1_c, by1_c, bdx_c, bdy_c, bcm_c, blm_c, bcl_c, btear_c = built
+                        if is_stepped_shot and pl["deltas_unit"] is not None and sampled is not None:
+                            bx0_c, by0_c, bx1_c, by1_c, bdx_c, bdy_c, bsup_c, blm_c = sampled
                             act_has_occ = _extract_occ_roi(
                                 occ_src, occ_patch_f, bx0_c, by0_c, bx1_c, by1_c, occ_is_u8=occ_is_u8
                             )[0]
@@ -1930,10 +2043,8 @@ def warp_video_self_refine(
                                     by1_c,
                                     bdx_c.copy(),
                                     bdy_c.copy(),
-                                    bcm_c.copy(),
+                                    bsup_c.copy(),
                                     blm_c.copy() if blm_c.size > 0 else blm_c,
-                                    bcl_c,
-                                    btear_c,
                                     ox,
                                     oy,
                                     wf_cur,
@@ -1945,43 +2056,23 @@ def warp_video_self_refine(
                                 "sw_map": sw_map,
                                 "roi_cache": roi_cache,
                             }
-                    else:
-                        built = _build_person_field_roi(
-                            frame_src,
-                            tps_cache,
-                            per_side_d,
-                            sw_map,
-                            ox,
-                            oy,
-                            ppm,
-                            occ_src,
-                            has_external_matte=pl["p_has_ext"],
-                            yaw_rad=yaw_t,
-                            occ_is_u8=occ_is_u8,
-                            occ_patch=occ_patch_f,
-                            compute_latent_mask=compute_latent_mask,
-                            joint_basis=joint_b_lt,
-                            shoulder_xy=shoulder_xy_lt,
-                            min_det_j_target=0.26,
-                        )
 
-                    if built is not None:
+                    if sampled is not None:
                         ext_matte_for_part: AlphaROI | None = None
-                        sil_matte_for_part: AlphaROI | None = None
-                        is_sil_part = False
+                        comp_matte_for_part: AlphaROI | None = None
+                        is_unified_plate = False
                         if bool(pl["use_bg_lock"]) and matte_lt is not None:
-                            abs_yaw_deg_lt = abs(math.degrees(math.atan2(math.sin(yaw_t), math.cos(yaw_t))))
-                            is_sil_part = bool(
+                            # Unified all-yaw dispatch: front, 3/4, and side ALL use the exact same compositor!
+                            is_unified_plate = bool(
                                 bg_lock_mode == "auto"
                                 and ext_person_full is None
                                 and not bool(getattr(matte_lt, "is_external", False))
-                                and abs_yaw_deg_lt >= 45.0
                             )
-                            if is_sil_part:
-                                sil_matte_for_part = matte_lt
+                            if is_unified_plate:
+                                comp_matte_for_part = matte_lt
                                 pl["bg_lock_frames"] += 1
                             else:
-                                bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built
+                                bx0, by0, bx1, by1, bdx, bdy, bsup, blm = sampled
                                 if ext_person_full is not None:
                                     native_roi = ext_person_full[f, by0:by1, bx0:bx1]
                                 else:
@@ -2000,14 +2091,25 @@ def warp_video_self_refine(
                                     native_mask_roi=native_roi,
                                     px_per_mm=ppm,
                                 )
-                                bdx *= keep_fg
-                                bdy *= keep_fg
+                                bdx = bdx * keep_fg
+                                bdy = bdy * keep_fg
                                 pl["bg_lock_frames"] += 1
-                                built = (bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear)
-                        pl["last_render_dbg"] = (per_side_d, sw_map)
+                                sampled = (bx0, by0, bx1, by1, bdx, bdy, bsup, blm)
+                        pl["last_render_dbg"] = (disp_L_lt, disp_R_lt, sw_map)
                         pl["warped_frames"] += 1
                         frame_parts.append(
-                            (pl, ox, oy, yaw_t, tilt_t, sw_map, built, ext_matte_for_part, sil_matte_for_part, is_sil_part)
+                            (
+                                pl,
+                                ox,
+                                oy,
+                                yaw_t,
+                                tilt_t,
+                                sw_map,
+                                sampled,
+                                ext_matte_for_part,
+                                comp_matte_for_part,
+                                is_unified_plate,
+                            )
                         )
 
                 if not frame_parts:
@@ -2050,64 +2152,55 @@ def warp_video_self_refine(
 
                 for comp_parts in components:
                     comp_has_ext = any(fp[0]["p_has_ext"] for fp in comp_parts)
-                    # Resolve component compositing strategy: shape-first silhouette_plate ONLY when all parts are internal ONNX side/3-4 mattes.
-                    all_sil = bool(bg_lock_mode == "auto" and ext_person_full is None and all(fp[9] for fp in comp_parts))
+                    all_unified = bool(bg_lock_mode == "auto" and ext_person_full is None and all(fp[9] for fp in comp_parts))
                     if bg_lock_mode == "off":
                         seen_strategies.add("off")
-                    elif all_sil:
-                        seen_strategies.add("silhouette_plate")
+                    elif all_unified:
+                        seen_strategies.add("unified_3d_svf")
                     elif ext_person_full is not None or bg_lock_mode == "external_only" or any(fp[7] is not None for fp in comp_parts):
                         seen_strategies.add("strict_external")
                     else:
                         seen_strategies.add("strict_interior")
 
-                    # If mixed silhouette + external in an overlapping multi-person component, damp silhouette parts via keep_fg safely.
-                    if (not all_sil) and any(fp[9] for fp in comp_parts):
+                    # If mixed unified + external in an overlapping multi-person component, damp unified parts via keep_fg safely.
+                    if (not all_unified) and any(fp[9] for fp in comp_parts):
                         fixed_parts = []
                         for fp in comp_parts:
-                            pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, built_f, ext_m_f, sil_m_f, is_sil_f = fp
-                            if is_sil_f and sil_m_f is not None:
-                                bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built_f
+                            pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, comp_m_f, is_uni_f = fp
+                            if is_uni_f and comp_m_f is not None:
+                                bx0, by0, bx1, by1, bdx, bdy, bsup, blm = samp_f
                                 keep_fg = compute_bg_lock_from_alpha_roi(
-                                    sil_m_f, bx0, by0, bx1, by1, yaw_f, dx_roi=bdx, dy_roi=bdy, px_per_mm=pl_f["ppm"]
+                                    comp_m_f, bx0, by0, bx1, by1, yaw_f, dx_roi=bdx, dy_roi=bdy, px_per_mm=pl_f["ppm"]
                                 )
-                                bdx *= keep_fg
-                                bdy *= keep_fg
-                                built_f = (bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear)
-                                fixed_parts.append((pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, built_f, ext_m_f, None, False))
+                                bdx = bdx * keep_fg
+                                bdy = bdy * keep_fg
+                                samp_f = (bx0, by0, bx1, by1, bdx, bdy, bsup, blm)
+                                fixed_parts.append((pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, None, False))
                             else:
                                 fixed_parts.append(fp)
                         comp_parts = fixed_parts
 
-                    sil_matte_arg: AlphaROI | None = None
-                    sil_alpha_full_arg: np.ndarray | None = None
-                    if all_sil:
+                    comp_matte_arg: AlphaROI | None = None
+                    comp_alpha_full_arg: np.ndarray | None = None
+                    if all_unified:
                         if len(comp_parts) == 1:
-                            sil_matte_arg = comp_parts[0][8]
+                            comp_matte_arg = comp_parts[0][8]
                         else:
-                            sil_union: np.ndarray | None = None
+                            comp_union: np.ndarray | None = None
                             for fp in comp_parts:
-                                sm_p = fp[8]
-                                if sm_p is None:
-                                    sil_union = None
+                                cm_p = fp[8]
+                                if cm_p is None:
+                                    comp_union = None
                                     break
-                                fm_p = alpha_roi_to_full_mask(sm_p, h, w)
-                                sil_union = fm_p if sil_union is None else np.maximum(sil_union, fm_p)
-                            sil_alpha_full_arg = sil_union
+                                fm_p = alpha_roi_to_full_mask(cm_p, h, w)
+                                comp_union = fm_p if comp_union is None else np.maximum(comp_union, fm_p)
+                            comp_alpha_full_arg = comp_union
 
                     pre_dx_u: np.ndarray | None = None
                     pre_dy_u: np.ndarray | None = None
                     if len(comp_parts) == 1:
-                        pl0, ox0, oy0, yaw0_f, _, _, (x0, y0, x1, y1, dx_u, dy_u, cm_u, lm_u, cl_u, tear_u), _, _, _ = comp_parts[0]
-                        tear_ctx_arg: tuple[dict[str, Any], float, float, float, float] | None = (
-                            pl0["tps_cache"],
-                            ox0,
-                            oy0,
-                            pl0["ppm"],
-                            yaw0_f,
-                        )
+                        x0, y0, x1, y1, dx_u, dy_u, cm_u, lm_u = comp_parts[0][6]
                     else:
-                        tear_ctx_arg = None
                         x0 = min(fp[6][0] for fp in comp_parts)
                         y0 = min(fp[6][1] for fp in comp_parts)
                         x1 = max(fp[6][2] for fp in comp_parts)
@@ -2120,9 +2213,7 @@ def warp_video_self_refine(
                             if compute_latent_mask
                             else np.zeros((0, 0), dtype=np.float32)
                         )
-                        cl_u = False
-                        tear_u = False
-                        for _, _, _, _, _, _, (px0, py0, px1, py1, pdx, pdy, pcm, plm, pcl, ptear), _, _, _ in comp_parts:
+                        for _, _, _, _, _, _, (px0, py0, px1, py1, pdx, pdy, pcm, plm), _, _, _ in comp_parts:
                             ry0, ry1 = py0 - y0, py1 - y0
                             rx0, rx1 = px0 - x0, px1 - x0
                             dx_u[ry0:ry1, rx0:rx1] += pdx
@@ -2130,13 +2221,12 @@ def warp_video_self_refine(
                             cm_u[ry0:ry1, rx0:rx1] = np.maximum(cm_u[ry0:ry1, rx0:rx1], pcm)
                             if compute_latent_mask:
                                 lm_u[ry0:ry1, rx0:rx1] = np.maximum(lm_u[ry0:ry1, rx0:rx1], plm)
-                            cl_u = cl_u or pcl
-                            tear_u = tear_u or ptear
                         pre_dx_u = dx_u.copy()
                         pre_dy_u = dy_u.copy()
 
                     sdy_box: list[float] = []
                     zero_fb_box: list[bool] = []
+                    unobs_box: list[float] = []
                     ext_p_union_roi: np.ndarray | None = None
                     if bg_lock_mode != "off":
                         if ext_person_full is not None:
@@ -2151,7 +2241,7 @@ def warp_video_self_refine(
                                 union_ext = part_roi if union_ext is None else np.maximum(union_ext, part_roi)
                             ext_p_union_roi = union_ext
 
-                    _, _, clamped_f, hfrac_f, tear_f, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
+                    _, _, clamped_f, hfrac_f, _, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
                         frame_src_comp,
                         out_buf[f],
                         x0,
@@ -2164,8 +2254,8 @@ def warp_video_self_refine(
                         lm_u,
                         occ_src,
                         has_external_matte=comp_has_ext,
-                        det_j_clamped=cl_u,
-                        profile_tear=tear_u,
+                        det_j_clamped=False,
+                        profile_tear=False,
                         capture_field=True,
                         compute_latent_mask=compute_latent_mask,
                         signed_dy_out=sdy_box,
@@ -2176,13 +2266,16 @@ def warp_video_self_refine(
                         latent_mask_dst=(latent_masks[f] if compute_latent_mask else None),
                         return_full_masks=False,
                         ext_person_roi=ext_p_union_roi,
-                        silhouette_alpha_full=sil_alpha_full_arg,
-                        silhouette_matte=sil_matte_arg,
-                        tear_ctx=tear_ctx_arg,
+                        compositor_alpha_full=comp_alpha_full_arg,
+                        compositor_matte=comp_matte_arg,
+                        shot_clean_plate=(shot_clean_plate if all_unified else None),
+                        shot_local_t=lt,
                         zero_fallback_out=zero_fb_box,
+                        unobserved_disocc_out=unobs_box,
                     )
                     if zero_fb_box:
                         zero_field_fallback_frames += 1
+                    unobs_f = float(unobs_box[0]) if unobs_box else 0.0
 
                     if eff_d_f > frame_eff_d_max:
                         frame_eff_d_max = eff_d_f
@@ -2227,11 +2320,11 @@ def warp_video_self_refine(
 
                         # Per-person attribution strictly over each person's own post-clamp component slice.
                         for fp in comp_parts:
-                            pl_p, ox_p, oy_p, yaw_p, _, _, (px0, py0, px1, py1, _, _, _, _, pcl, _), _, _, _ = fp
+                            pl_p = fp[0]
+                            px0, py0, px1, py1 = fp[6][:4]
                             if len(comp_parts) == 1:
                                 p_eff_d = eff_d_f
                                 p_min_j = min_j_f
-                                p_tear = tear_f
                                 p_clamped = clamped_f
                             else:
                                 ry0, ry1 = py0 - y0, py1 - y0
@@ -2240,9 +2333,6 @@ def warp_video_self_refine(
                                 pdy_post = post_dy[ry0:ry1, rx0:rx1]
                                 p_eff_d = math.sqrt(float((pdx_post * pdx_post + pdy_post * pdy_post).max())) if pdx_post.size else 0.0
                                 p_min_j = compute_pixel_det_j_min(pdx_post.astype(np.float64), pdy_post.astype(np.float64))
-                                p_tear = _check_profile_tear_from_roi(
-                                    frame_src_comp, pdx_post, pdy_post, px0, py0, pl_p["tps_cache"], ox_p, oy_p, pl_p["ppm"], yaw_p
-                                )
                                 slice_changed = (
                                     (
                                         float(np.max(np.abs(pdx_post - pre_dx_u[ry0:ry1, rx0:rx1]))) > 1e-4
@@ -2251,7 +2341,7 @@ def warp_video_self_refine(
                                     if (pdx_post.size and pre_dx_u is not None and pre_dy_u is not None)
                                     else False
                                 )
-                                p_clamped = bool(pcl or slice_changed)
+                                p_clamped = bool(slice_changed)
                             if p_eff_d > pl_p["eff_disp_px"]:
                                 pl_p["eff_disp_px"] = p_eff_d
                             if p_clamped:
@@ -2260,9 +2350,8 @@ def warp_video_self_refine(
                                 pl_p["min_det_j"] = p_min_j
                             if hfrac_f > pl_p["max_hole"]:
                                 pl_p["max_hole"] = hfrac_f
-                            if p_tear:
-                                pl_p["profile_tear"] = True
-                                any_profile_tear = True
+                            if unobs_f > pl_p["max_unobserved_disocc"]:
+                                pl_p["max_unobserved_disocc"] = unobs_f
 
                     if clamped_f:
                         any_det_j_clamped = True
@@ -2270,8 +2359,8 @@ def warp_video_self_refine(
                         min_det_j_global = min_j_f
                     if hfrac_f > max_hole_frac:
                         max_hole_frac = hfrac_f
-                    if tear_f:
-                        any_profile_tear = True
+                    if unobs_f > max_unobs_disocc:
+                        max_unobs_disocc = unobs_f
 
                 frame_effective_disp_px[f] = float(frame_eff_d_max)
                 if frame_eff_d_max > eff_disp_global_px:
@@ -2302,23 +2391,32 @@ def warp_video_self_refine(
                         else np.clip(np.round(out_buf[f] * 255.0), 0, 255).astype(np.uint8)
                     )
                     for fp in frame_parts:
-                        pl, ox, oy = fp[0], fp[1], fp[2]
+                        pl, ox, oy, yaw_d, tilt_d = fp[0], fp[1], fp[2], fp[3], fp[4]
                         p_shot = pl["p_shot"]
                         sim = pl["sim"]
                         ppm = pl["ppm"]
-                        dbg_pair = pl.get("last_render_dbg")
-                        if dbg_pair is not None:
-                            per_side_d, sw_map = dbg_pair
+                        xs_c = max(0.50, min(1.0, float(pl["x_scale"])))
+                        dbg_triple = pl.get("last_render_dbg")
+                        if dbg_triple is not None:
+                            disp_L_d, disp_R_d, sw_map = dbg_triple
                         else:
+                            disp_L_d, disp_R_d = pl["deltas"][lt]
                             sw_map = pl["side_weights"][lt]
-                            per_side_d = pl["deltas"][lt]
-                        tps_cache = pl["tps_cache"]
-                        for sd, (du_s, dv_s) in per_side_d.items():
-                            tps_s = tps_cache[sd]
+                        for sd, disp_s in (("L", disp_L_d), ("R", disp_R_d)):
+                            if sw_map[sd] <= 1e-6:
+                                continue
+                            rest_s = canon_rest_L if sd == "L" else canon_rest_R
                             col = (255, 225, 60) if sd == "L" else (90, 235, 255)
-                            for j in range(len(tps_s.ctrl_rest_mm)):
-                                px = int(round(ox + (float(tps_s.ctrl_rest_mm[j, 0]) + float(du_s[j]) * sw_map[sd]) * ppm))
-                                py = int(round(oy + (float(tps_s.ctrl_rest_mm[j, 1]) + float(dv_s[j]) * sw_map[sd]) * ppm))
+                            for k in MOVING_CONTROL_POINTS:
+                                rx, ry, rz = rest_s[k]
+                                dx_mm, dy_mm, dz_mm = disp_s[k]
+                                u_mm, v_mm = _project_3d_to_canonical_mm(
+                                    (rx * xs_c + dx_mm * 0.001, ry + dy_mm * 0.001, rz + dz_mm * 0.001),
+                                    yaw_d,
+                                    tilt_d,
+                                )
+                                px = int(round(ox + u_mm * ppm))
+                                py = int(round(oy + v_mm * ppm))
                                 if 0 <= px < w and 0 <= py < h:
                                     cv2.circle(vis, (px, py), 3, col, -1, cv2.LINE_AA)
                         if multi_in_shot:
@@ -2372,23 +2470,45 @@ def warp_video_self_refine(
                 any_shot_applied = True
                 if pl["shot_max_px"] > max_disp_global_px:
                     max_disp_global_px = pl["shot_max_px"]
+                if pl["peak_strain_ratio"] > peak_strain_global:
+                    peak_strain_global = float(pl["peak_strain_ratio"])
+                if pl["min_singular_value"] < min_sv_global:
+                    min_sv_global = float(pl["min_singular_value"])
+                if pl["max_singular_value"] > max_sv_global:
+                    max_sv_global = float(pl["max_singular_value"])
+                if pl["max_d_over_l"] > max_d_over_l:
+                    max_d_over_l = float(pl["max_d_over_l"])
+                if pl["max_unobserved_disocc"] > max_unobs_disocc:
+                    max_unobs_disocc = float(pl["max_unobserved_disocc"])
+                if pl["svf_strain_clamped"]:
+                    any_svf_strain_clamped = True
+                p_rebuilds = int(pl["svf_cache"].rebuilds)
+                total_svf_rebuilds += p_rebuilds
                 shot_persons_tel.append(
                     {
                         "track_id": pl["p_tid"],
                         "volume_ml": round(float(pl["p_vol"]), 2),
                         "condition": pl["p_cond"],
                         "applied": True,
+                        "warp_engine": "svf_3d_v040",
                         "view_angle": p_shot.view_angle,
                         "active_sides_f0": list(_active_sides_for_weights(pl["side_weights"][0])),
                         "px_per_mm": round(pl["ppm"], 3),
                         "max_disp_px": round(pl["shot_max_px"], 2),
                         "effective_disp_px": round(pl["eff_disp_px"], 2),
                         "deadband_px": round(pl["deadband_px"], 2),
-                        "tps_basis_rebuilds": pl["basis_rebuilds"],
+                        "svf_geometry_rebuilds": p_rebuilds,
+                        "tps_basis_rebuilds": p_rebuilds,
                         "det_j_clamped": pl["det_j_clamped"],
+                        "svf_strain_clamped": bool(pl["svf_strain_clamped"]),
                         "min_det_j": round(pl["min_det_j"], 3),
+                        "peak_strain_ratio": round(pl["peak_strain_ratio"], 3),
+                        "min_singular_value": round(pl["min_singular_value"], 3),
+                        "max_singular_value": round(pl["max_singular_value"], 3),
+                        "unobserved_disocc_frac": round(pl["max_unobserved_disocc"], 4),
+                        "d_over_l_ratio": round(pl["max_d_over_l"], 3),
                         "max_hole_frac": round(pl["max_hole"], 4),
-                        "profile_tear": pl["profile_tear"],
+                        "profile_tear": False,
                         "camera_comp_method": p_shot.camera_comp_method,
                         "bg_lock_applied": bool(pl["use_bg_lock"] and pl["bg_lock_frames"] > 0),
                         "bg_lock_frames": int(pl["bg_lock_frames"]),
@@ -2429,23 +2549,34 @@ def warp_video_self_refine(
             )
         else:
             p_app = next((p for p in shot_persons_tel if p.get("applied")), shot_persons_tel[0])
+            sh_rebuilds = sum(int(p.get("svf_geometry_rebuilds", 0)) for p in shot_persons_tel)
             shot_telemetry.append(
                 {
                     "shot": s_idx,
                     "start": st,
                     "end": en,
                     "applied": True,
+                    "warp_engine": "svf_3d_v040",
                     "view_angle": p_app["view_angle"],
                     "active_sides_f0": p_app["active_sides_f0"],
                     "px_per_mm": p_app["px_per_mm"],
                     "max_disp_px": round(max(float(p.get("max_disp_px", 0.0)) for p in shot_persons_tel), 2),
                     "effective_disp_px": round(max(float(p.get("effective_disp_px", 0.0)) for p in shot_persons_tel), 2),
                     "deadband_px": p_app["deadband_px"],
-                    "tps_basis_rebuilds": sum(int(p.get("tps_basis_rebuilds", 0)) for p in shot_persons_tel),
+                    "svf_geometry_rebuilds": sh_rebuilds,
+                    "tps_basis_rebuilds": sh_rebuilds,
                     "det_j_clamped": any(bool(p.get("det_j_clamped", False)) for p in shot_persons_tel),
+                    "svf_strain_clamped": any(bool(p.get("svf_strain_clamped", False)) for p in shot_persons_tel),
                     "min_det_j": round(min(float(p.get("min_det_j", 1.0)) for p in shot_persons_tel), 3),
+                    "peak_strain_ratio": round(max(float(p.get("peak_strain_ratio", 1.0)) for p in shot_persons_tel), 3),
+                    "min_singular_value": round(min(float(p.get("min_singular_value", 1.0)) for p in shot_persons_tel), 3),
+                    "max_singular_value": round(max(float(p.get("max_singular_value", 1.0)) for p in shot_persons_tel), 3),
+                    "unobserved_disocc_frac": round(
+                        max(float(p.get("unobserved_disocc_frac", 0.0)) for p in shot_persons_tel), 4
+                    ),
+                    "d_over_l_ratio": round(max(float(p.get("d_over_l_ratio", 0.0)) for p in shot_persons_tel), 3),
                     "max_hole_frac": round(max(float(p.get("max_hole_frac", 0.0)) for p in shot_persons_tel), 4),
-                    "profile_tear": any(bool(p.get("profile_tear", False)) for p in shot_persons_tel),
+                    "profile_tear": False,
                     "camera_comp_method": p_app["camera_comp_method"],
                     "bg_lock_applied": any(bool(p.get("bg_lock_applied", False)) for p in shot_persons_tel),
                     "bg_lock_frames": sum(int(p.get("bg_lock_frames", 0)) for p in shot_persons_tel),
@@ -2483,7 +2614,13 @@ def warp_video_self_refine(
     if compute_latent_mask:
         latent_masks = group_latent_mask_temporal(latent_masks, video_vae_stride, shot_bounds=shot_bounds)
 
-    needs_stage2 = bool(any_det_j_clamped or (max_hole_frac > 0.04) or any_profile_tear)
+    needs_stage2 = bool(
+        any_det_j_clamped
+        or any_svf_strain_clamped
+        or (max_hole_frac > 0.04)
+        or (max_unobs_disocc > 0.35 and eff_disp_global_px > 18.0)
+        or (peak_strain_global > 2.8)
+    )
     first_applied = next((st_d for st_d in shot_telemetry if st_d.get("applied")), shot_telemetry[0])
     first_elig_shot = next(s for s in track.shots if s.eligible)
 
@@ -2504,14 +2641,15 @@ def warp_video_self_refine(
         bg_lock_strategy = "strict_external"
     elif "strict_interior" in seen_strategies or bg_lock_mode == "strict_interior":
         bg_lock_strategy = "strict_interior"
-    elif "silhouette_plate" in seen_strategies:
-        bg_lock_strategy = "silhouette_plate"
+    elif "unified_3d_svf" in seen_strategies:
+        bg_lock_strategy = "unified_3d_svf"
     else:
         bg_lock_strategy = "strict_interior"
 
     telemetry = {
         "applied": True,
         "mode": "video_self_refine",
+        "warp_engine": "svf_3d_v040",
         "warp_mode": warp_mode,
         "video_vae_stride": video_vae_stride,
         "detection_method": first_elig_shot.detection_method,
@@ -2523,8 +2661,16 @@ def warp_video_self_refine(
         "effective_disp_px": round(eff_disp_global_px, 2),
         "min_det_j": round(min_det_j_global, 3),
         "det_j_clamped": any_det_j_clamped,
+        "svf_strain_clamped": any_svf_strain_clamped,
+        "peak_strain_ratio": round(peak_strain_global, 3),
+        "min_singular_value": round(min_sv_global, 3),
+        "max_singular_value": round(max_sv_global, 3),
+        "unobserved_disocc_frac": round(max_unobs_disocc, 4),
+        "d_over_l_ratio": round(max_d_over_l, 3),
+        "svf_geometry_rebuilds": int(total_svf_rebuilds),
+        "tps_basis_rebuilds": int(total_svf_rebuilds),
         "max_hole_frac": round(max_hole_frac, 4),
-        "profile_tear": any_profile_tear,
+        "profile_tear": False,
         "bg_lock_mode": bg_lock_mode,
         "bg_lock_strategy": bg_lock_strategy,
         "bg_lock_applied": any(bool(st_d.get("bg_lock_applied", False)) for st_d in shot_telemetry if st_d.get("applied")),

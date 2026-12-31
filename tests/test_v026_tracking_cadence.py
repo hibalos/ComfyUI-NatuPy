@@ -125,7 +125,7 @@ def _make_pose_frame(cx: float, cy: float, w: int, h: int, *, side: bool = False
 
 
 def test_v026_version():
-    assert natupy_comfy.__version__ == "0.3.1"
+    assert natupy_comfy.__version__ == "0.4.0"
 
 
 def test_view_independent_detection_invariance_and_side_subsumption():
@@ -928,11 +928,11 @@ def test_r2_stepped_zero_active_drawing_keeps_held_frames_zero():
 
 
 def test_r2_stepped_actual_strength_and_occ_parity():
-    """R2 P1 (Neon+Devin): active drawings solve at actual wf_cur & occ (exact Stage-2 profile_tear, strength & occ parity)."""
+    """R2 P1 (Neon+Devin): active drawings solve at actual wf_cur & occ (exact Stage-2, strength & occ parity)."""
     from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
 
     n, h, w = 24, 384, 480
-    # Split high-contrast side silhouette background so profile_tear triggers cleanly at >14 px forward N3 shift
+    # Split high-contrast side silhouette background for stepped vs continuous parity checks
     bg = np.full((h, w, 3), (20, 40, 210), dtype=np.uint8)
     frames = np.empty((n, h, w, 3), dtype=np.uint8)
     for t in range(n):
@@ -940,9 +940,10 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         cv2.rectangle(fr, (140, 80), (260, 320), (235, 195, 175), -1)
         frames[t] = fr
 
-    def _make_pair(disp_px: float, ppm: float = 0.80):
-        dx_m = (disp_px / ppm) * 0.001
-        d_map = {k: (0.0, 0.0, dx_m) for k in MOVING_CONTROL_POINTS}
+    def _make_pair(disp_px: float, ppm: float = 0.80, *, axis: str = "z"):
+        d_m = (disp_px / ppm) * 0.001
+        vec = (0.0, d_m, 0.0) if axis == "y" else (0.0, 0.0, d_m)
+        d_map = {k: vec for k in MOVING_CONTROL_POINTS}
         sim = simulate_from_activity(
             volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
         )
@@ -965,7 +966,7 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         tr_s.shots[0].fg_hold_mask = np.array([(t % 2 == 1) for t in range(n)], dtype=bool)
         return tr_c, tr_s, sim
 
-    # 1) 16 px * 0.10 = 1.6 px (< 14 px) -> profile_tear=False, needs_stage2=False (matching continuous!)
+    # 1) 16 px * 0.10 = 1.6 px -> profile_tear=False, needs_stage2=False (matching continuous!)
     tr_c1, tr_s1, sim1 = _make_pair(16.0)
     wc1 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.10,
@@ -981,9 +982,12 @@ def test_r2_stepped_actual_strength_and_occ_parity():
     )
     assert wc1.telemetry.get("profile_tear", False) is False
     assert ws1.telemetry.get("profile_tear", False) is False
+    assert wc1.needs_stage2 is False
     assert ws1.needs_stage2 is False
+    assert abs(ws1.telemetry["effective_disp_px"] - wc1.telemetry["effective_disp_px"]) < 0.05
 
-    # 2) 12 px * 1.50 = 18.0 px (> 14 px) -> profile_tear=True, needs_stage2=True (matching continuous!)
+    # 2) v0.4.0 unified 3D SVF eliminates legacy profile_tear on moderate side shift while preserving
+    #    exact continuous/stepped parity on both moderate (needs_stage2=False) and high-strain (needs_stage2=True)!
     tr_c2, tr_s2, sim2 = _make_pair(12.0)
     wc2 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
@@ -997,8 +1001,29 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         track=tr_s2, motion_override=sim2, roi_mode="manual", warp_mode="additive", compact_output=True,
         bg_lock_mode="off",
     )
-    assert wc2.telemetry["profile_tear"] is True and wc2.needs_stage2 is True
-    assert ws2.telemetry["profile_tear"] is True and ws2.needs_stage2 is True
+    assert wc2.telemetry["profile_tear"] is False and ws2.telemetry["profile_tear"] is False
+    assert ws2.needs_stage2 == wc2.needs_stage2
+    assert abs(ws2.telemetry["effective_disp_px"] - wc2.telemetry["effective_disp_px"]) < 0.05
+    assert abs(ws2.telemetry["peak_strain_ratio"] - wc2.telemetry["peak_strain_ratio"]) < 0.02
+
+    # 2b) High-strain vertical drive at warp_strength=1.50 trips v0.4.0 Stage-2 gate identically on stepped & continuous!
+    tr_c2b, tr_s2b, sim2b = _make_pair(45.0, axis="y")
+    wc2b = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_c2b, motion_override=sim2b, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
+    )
+    ws2b = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_s2b, motion_override=sim2b, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
+    )
+    assert wc2b.needs_stage2 is True and ws2b.needs_stage2 is True
+    assert wc2b.telemetry["svf_strain_clamped"] is True and ws2b.telemetry["svf_strain_clamped"] is True
+    assert wc2b.telemetry["peak_strain_ratio"] > 2.8 and ws2b.telemetry["peak_strain_ratio"] > 2.8
+    assert abs(ws2b.telemetry["effective_disp_px"] - wc2b.telemetry["effective_disp_px"]) < 0.05
 
     # 3) Amplitude & det_j_clamped parity at warp_strength=0.25 (zero double-damping!)
     tr_c3, tr_s3, sim3 = _make_pair(32.0)
