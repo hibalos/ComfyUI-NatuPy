@@ -2726,6 +2726,74 @@ def test_v040_r3_targeted_multi_person_bystander_tier1_exclusion_via_real_tracke
                 f"Sub-test D ({drop_name}, all_p={all_p}): {magenta_d} magenta pixels leaked into Tier-1"
             )
 
+    # --- Sub-test E (Astra R4 P1): all_confirmed_adults (target_track=-1, analyze_all_people=True) with
+    #     bystander lacking torso keypoints (zero keypoint conf -> aggregate shell shares primary matte!) ---
+    p1_nkp_list_d = [
+        PersonPerception(
+            bbox_xyxy=p.bbox_xyxy,
+            det_score=p.det_score,
+            kpts_xy=p.kpts_xy.copy(),
+            kpts_conf=np.zeros_like(p.kpts_conf),
+            person_matte=p.person_matte,
+            source=p.source,
+        )
+        for p in p1_list_d
+    ]
+    for drop_name, drop_frames in (
+        ("complete", set()),
+        ("interior_5_8", {5, 6, 7, 8}),
+        ("leading_0_2", {0, 1, 2}),
+        ("trailing_13_15", {13, 14, 15}),
+    ):
+        fps_e = [
+            FramePerception(frame_idx=t, people=[p0_list_d[t]] if t in drop_frames else [p0_list_d[t], p1_nkp_list_d[t]])
+            for t in range(n_d)
+        ]
+        tr_e = tracker.analyze_video_track(
+            frames_d,
+            fps=24.0,
+            target_track=-1,
+            analyze_all_people=True,
+            bg_lock_mode="auto",
+            camera_stabilize=True,
+            perception_backend=_SynthTwoPersonBackend(fps_e),
+        )
+        assert tr_e.has_eligible_subject is True
+        sh_e = tr_e.shots[0]
+        assert sh_e.person_count == 2
+        assert sh_e.selected_track == -1
+        assert sh_e.cam_motion_known is True
+
+        captured_t1.clear()
+        r_e = warp.warp_video_self_refine(
+            frames_d,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_e,
+            target_track=-1,
+            multi_person_mode="all_confirmed_adults",
+            bg_lock_mode="auto",
+            warp_mode="additive",
+            compact_output=True,
+        )
+        assert r_e.applied is True
+        assert len(captured_t1) == 1
+        pl_e, _, _ = captured_t1[0]
+        assert pl_e is not None and bool(pl_e.valid_mask.any())
+        _, val_by_e = pl_e.sample_for_frame(0, int(by_world_xd) - 24, 132, int(by_world_xd) + 24, 252)
+        assert int(val_by_e.sum()) == 0, (
+            f"Sub-test E ({drop_name}, all_confirmed_adults): {int(val_by_e.sum())} valid bystander pixels leaked"
+        )
+        magenta_e = int(
+            np.sum(pl_e.valid_mask & (pl_e.bg_rgb_f32[..., 0] > 0.45) & (pl_e.bg_rgb_f32[..., 1] < 0.30))
+        )
+        assert magenta_e == 0, (
+            f"Sub-test E ({drop_name}, all_confirmed_adults): {magenta_e} magenta pixels leaked into Tier-1"
+        )
+
 
 def test_v040_r3_primary_n3_lobe_3d_depth_hysteresis_no_frontal_flip():
     """Opus P2-1: Pure 3D depth hysteresis prevents frontal L<->R chatter flips, preserves 0.00 px REF parity vs

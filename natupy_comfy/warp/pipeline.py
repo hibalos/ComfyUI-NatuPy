@@ -1950,7 +1950,7 @@ def warp_video_self_refine(
                                             pl_tid = int(pl["p_tid"])
                                             if pl_tid >= 0:
                                                 covered_tids.add(pl_tid)
-                                            else:
+                                            elif id(m_pl) not in seen_m_ids:
                                                 uncanonical_covered += 1
                                         if id(m_pl) not in seen_m_ids:
                                             seen_m_ids.add(id(m_pl))
@@ -1969,7 +1969,7 @@ def warp_video_self_refine(
                                             sh_tid = _canonical_track_id(shot)
                                             if sh_tid >= 0:
                                                 covered_tids.add(sh_tid)
-                                            else:
+                                            elif (not shot.sub_tracks) and (id(m_sh) not in seen_m_ids):
                                                 uncanonical_covered += 1
                                         if id(m_sh) not in seen_m_ids:
                                             seen_m_ids.add(id(m_sh))
@@ -2000,7 +2000,7 @@ def warp_video_self_refine(
                                             sub_tid = _canonical_track_id(sub)
                                             if sub_tid >= 0:
                                                 covered_tids.add(sub_tid)
-                                            else:
+                                            elif id(m_sub) not in seen_m_ids:
                                                 uncanonical_covered += 1
                                         if id(m_sub) not in seen_m_ids:
                                             seen_m_ids.add(id(m_sub))
