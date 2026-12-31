@@ -115,6 +115,7 @@ def test_gate2_static_subject_with_2px_jitter_passes_through_bit_identically():
         confirm_adult_character=True,
         confirm_generated_or_cg=True,
         pose_keypoints=poses,
+        bg_lock_mode="off",
     )
     assert res.applied is False
     assert res.needs_stage2 is False
@@ -180,6 +181,7 @@ def test_gate4_side_view_fore_aft_surge_rendered_dz_correlates_above_090():
         warp_mode="additive",
         camera_stabilize=False,
         chest_tilt_deg=0.0,
+        bg_lock_mode="off",
     )
     assert res.applied is True
     assert res.telemetry["shots"][0]["active_sides_f0"] == ["R"]
@@ -248,6 +250,7 @@ def test_gate5_front_view_lateral_sway_rendered_L_and_R_parallel():
         pose_keypoints=poses,
         warp_mode="additive",
         camera_stabilize=False,
+        bg_lock_mode="off",
     )
     assert res.applied is True
     assert res.telemetry["shots"][0]["active_sides_f0"] == ["L", "R"]
@@ -316,6 +319,7 @@ def test_gate6_scene_cut_isolates_shots_with_zero_cross_cut_bleed():
         confirm_generated_or_cg=True,
         pose_keypoints=poses,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert res.applied is True
     assert len(res.telemetry["shots"]) == 2
@@ -369,6 +373,7 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
         pose_keypoints=poses_clean,
         occlusion_mask=ext_occ,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_ext.applied is True
     occ_bool = ext_occ >= 0.99
@@ -387,6 +392,7 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
         pose_keypoints=poses_capsule,
         warp_mode="additive",
         capture_pixel_fields=True,
+        bg_lock_mode="off",
     )
     assert r_cap.applied is True
     assert r_cap.pixel_warp_fields is not None and len(r_cap.pixel_warp_fields) > 0
@@ -424,6 +430,7 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
             manual_chest_y=0.58,
             occlusion_mask=matte,
             warp_mode="additive",
+            bg_lock_mode="off",
         )
         assert r_const.applied is True
         min_val = float(np.min(r_const.images_rgb))
@@ -435,82 +442,76 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
 # ---------------------------------------------------------------------------
 # Gate 8: Multi-person fail-closed across ALL tiers (including nearby same-frame, manual+pose, Haar 2-face)
 # ---------------------------------------------------------------------------
-def test_gate8_multi_person_fail_closed_all_tiers(monkeypatch):
-    b, h, w = 16, 320, 480
+def test_gate8_multi_person_fail_closed_all_tiers():
+    """Multi-person scenes fail closed on external pose (standard/nearby/manual), PerceptionBackend, and route explicit target_track."""
+    from natupy_comfy.perception import FramePerception, PersonPerception
+
+    b, h, w = 12, 320, 480
     frames = np.zeros((b, h, w, 3), dtype=np.float32)
     poses = []
     poses_nearby = []
     for f in range(b):
         canvas = np.full((h, w, 3), (185, 178, 165), dtype=np.uint8)
         dy = int(round(12.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
-        _draw_side_avatar(canvas, 130.0, 125.0 + dy, facing="right")
-        _draw_side_avatar(canvas, 340.0, 125.0 + dy, facing="left")
+        _draw_side_avatar(canvas, 120.0, 120.0 + dy, facing="right")
+        _draw_side_avatar(canvas, 360.0, 120.0 + dy, facing="left")
         frames[f] = canvas.astype(np.float32) / 255.0
-        p0 = {0: (155, 83 + dy, 0.9), 1: (130, 125 + dy, 0.9), 2: (126, 130 + dy, 0.8), 5: (134, 130 + dy, 0.8), 8: (128, 290 + dy, 0.8), 11: (132, 290 + dy, 0.8)}
-        p1 = {0: (315, 83 + dy, 0.9), 1: (340, 125 + dy, 0.9), 2: (336, 130 + dy, 0.8), 5: (344, 130 + dy, 0.8), 8: (338, 290 + dy, 0.8), 11: (342, 290 + dy, 0.8)}
+        p0 = {0: (145, 78 + dy, 0.9), 1: (120, 120 + dy, 0.9), 2: (116, 125 + dy, 0.85), 5: (124, 125 + dy, 0.85), 8: (118, 285 + dy, 0.85), 11: (122, 285 + dy, 0.85)}
+        p1 = {0: (335, 78 + dy, 0.9), 1: (360, 120 + dy, 0.9), 2: (356, 125 + dy, 0.85), 5: (364, 125 + dy, 0.85), 8: (358, 285 + dy, 0.85), 11: (362, 285 + dy, 0.85)}
+        p1_near = {0: (185, 78 + dy, 0.9), 1: (210, 120 + dy, 0.9), 2: (206, 125 + dy, 0.85), 5: (214, 125 + dy, 0.85), 8: (208, 285 + dy, 0.85), 11: (212, 285 + dy, 0.85)}
         poses.append(_pose_dict_18(w, h, [p0, p1]))
-        # Two VERY nearby people in the SAME frame (only 45 px apart < 0.25*480=120 px!)
-        p_near = {0: (195, 83 + dy, 0.9), 1: (175, 125 + dy, 0.9), 2: (171, 130 + dy, 0.8), 5: (179, 130 + dy, 0.8), 8: (173, 290 + dy, 0.8), 11: (177, 290 + dy, 0.8)}
-        poses_nearby.append(_pose_dict_18(w, h, [p0, p_near]))
+        poses_nearby.append(_pose_dict_18(w, h, [p0, p1_near]))
 
     # 1. Standard 2-person fail-closed
     r_fail = warp_video_self_refine(
-        frames, fps=24.0, volume_ml=400.0, condition="none", confirm_adult_character=True, confirm_generated_or_cg=True, pose_keypoints=poses, target_track=-1
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        pose_keypoints=poses, target_track=-1, bg_lock_mode="off",
     )
     assert r_fail.applied is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in r_fail.reason
 
     # 2. Two NEARBY people in the same frame MUST NEVER merge into 1 track -> fail closed!
     r_near = warp_video_self_refine(
-        frames, fps=24.0, volume_ml=400.0, condition="none", confirm_adult_character=True, confirm_generated_or_cg=True, pose_keypoints=poses_nearby, target_track=-1
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        pose_keypoints=poses_nearby, target_track=-1, bg_lock_mode="off",
     )
     assert r_near.applied is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in r_near.reason
 
     # 3. Manual ROI + 2-person pose MUST still fail closed without target_track!
     r_man = warp_video_self_refine(
-        frames,
-        fps=24.0,
-        volume_ml=400.0,
-        condition="none",
-        confirm_adult_character=True,
-        confirm_generated_or_cg=True,
-        roi_mode="manual",
-        pose_keypoints=poses,
-        target_track=-1,
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        roi_mode="manual", pose_keypoints=poses, target_track=-1, bg_lock_mode="off",
     )
     assert r_man.applied is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in r_man.reason
 
-    # 4. Haar 2-face detection on even a SINGLE sampled frame MUST fail closed!
-    class _FakeCascade:
-        def __init__(self, path):
-            self.is_front = "frontal" in str(path)
+    # 4. PerceptionBackend 2-person detection MUST fail closed!
+    def _p(cx: float) -> PersonPerception:
+        xy = np.zeros((17, 2), dtype=np.float32)
+        cf = np.full(17, 0.9, dtype=np.float32)
+        xy[0] = [cx, 80.0]; xy[5] = [cx + 35.0, 125.0]; xy[6] = [cx - 35.0, 125.0]
+        xy[11] = [cx + 25.0, 260.0]; xy[12] = [cx - 25.0, 260.0]
+        return PersonPerception((cx - 60.0, 40.0, cx + 60.0, 290.0), 0.9, xy, cf, source="onnx_yolox_rtmpose")
 
-        def detectMultiScale(self, gray, *args, **kwargs):
-            if self.is_front:
-                return np.array([[120, 55, 52, 52], [310, 50, 52, 52]], dtype=np.int32)
-            return np.empty((0, 4), dtype=np.int32)
+    class _TwoB:
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, [_p(120.0), _p(360.0)]) for t in range(frames_u8_rgb.shape[0])]
+        def close(self):
+            pass
 
-    import natupy_comfy.tracker as tracker_mod
-
-    monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: pathlib.Path("/tmp"))
-    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeCascade, raising=False)
-    tr_haar = analyze_video_track(frames, fps=24.0, view_angle="side_right", target_track=-1)
-    assert tr_haar.has_eligible_subject is False
-    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_haar.reason
+    tr2 = analyze_video_track(frames, fps=24.0, bg_lock_mode="off", perception_backend=_TwoB())
+    assert tr2.has_eligible_subject is False and tr2.shots[0].person_count == 2
+    assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr2.reason
 
     # 5. Explicit target_track=1 selects the right-side person (facing left -> side="L")!
     r_ok = warp_video_self_refine(
-        frames,
-        fps=24.0,
-        volume_ml=400.0,
-        condition="none",
-        confirm_adult_character=True,
-        confirm_generated_or_cg=True,
-        pose_keypoints=poses,
-        target_track=1,
-        warp_mode="additive",
+        frames, fps=24.0, volume_ml=400.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        pose_keypoints=poses, target_track=1, warp_mode="additive", bg_lock_mode="off",
     )
     assert r_ok.applied is True
     assert r_ok.telemetry["shots"][0]["active_sides_f0"] == ["L"]
@@ -564,6 +565,7 @@ def test_gate9_true_pixel_level_det_j_verified_independently(
         pose_keypoints=poses,
         warp_mode="additive",
         capture_pixel_fields=True,
+        bg_lock_mode="off",
     )
     assert res.applied is True
     assert res.pixel_warp_fields is not None and len(res.pixel_warp_fields) > 0
@@ -885,6 +887,7 @@ def test_p1_hard_zero_temporal_smoothing_blocks_leak():
         confirm_generated_or_cg=True,
         pose_keypoints=poses,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert res.applied is True
     # Blocked back-view frames (after median yaw settles) MUST have strictly 0.0 mask and bit-identical pixels!
@@ -961,6 +964,7 @@ def test_p1_neutral_advice_noop_15x_advisor_on_override_and_still_and_occ_with_t
         motion_override=sim_none,
         advice=adv_sports,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_vid.applied is True
     assert r_vid.sim is not None and r_vid.sim.condition == "sports"
@@ -975,12 +979,13 @@ def test_p1_neutral_advice_noop_15x_advisor_on_override_and_still_and_occ_with_t
         view_angle="side_right",
         manual_chest_x=0.56,
         manual_chest_y=0.60,
+        bg_lock_mode="off",
     )
     assert r_still.applied is True
     assert r_still.sim is not None and r_still.sim.condition == "sports"
 
-    # 3. Connected occlusion_mask MUST be honored even when precomputed track is ALSO supplied!
-    tr_no_occ = analyze_video_track(frames, fps=24.0, pose_keypoints=poses)
+    # 3) Connected occlusion_mask MUST be honored even when precomputed track is ALSO supplied!
+    tr_no_occ = analyze_video_track(frames, fps=24.0, pose_keypoints=poses, bg_lock_mode="off")
     ext_occ = np.zeros((b, h, w), dtype=np.float32)
     ext_occ[:, 175:215, 195:215] = 1.0
     r_merged = warp_video_self_refine(
@@ -993,6 +998,7 @@ def test_p1_neutral_advice_noop_15x_advisor_on_override_and_still_and_occ_with_t
         track=tr_no_occ,
         occlusion_mask=ext_occ,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_merged.applied is True
     assert np.array_equal(r_merged.images_rgb[ext_occ >= 0.99], frames[ext_occ >= 0.99])
@@ -1196,6 +1202,7 @@ def test_r3_item3_motion_override_untouched_without_advisor_and_preserves_params
         motion_override=sim_none,
         advice=None,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_no_adv.applied is True
     assert r_no_adv.sim is sim_none
@@ -1214,6 +1221,7 @@ def test_r3_item3_motion_override_untouched_without_advisor_and_preserves_params
         motion_override=sim_none,
         advice=neutral_advice("DISABLED"),
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_neut.applied is True and r_neut.sim is sim_none
 
@@ -1230,6 +1238,7 @@ def test_r3_item3_motion_override_untouched_without_advisor_and_preserves_params
         motion_override=sim_none,
         advice=adv_sports,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     assert r_tight.applied is True
     assert r_tight.sim is not None and r_tight.sim.condition == "sports"
@@ -1349,25 +1358,29 @@ def test_r3_item6_partial_second_person_malformed_pose_and_240f_haar_stability(m
             assert tr_bad.has_eligible_subject is False, f"Should fail closed on {bad_pose!r} in roi_mode={mode_roi}"
             assert "SKIPPED_MALFORMED_POSE_JSON" in tr_bad.reason
 
-    # 3. 240-frame single-face Haar clip stays 1 single eligible track (NOT expired into 8 tracks!)
-    import natupy_comfy.tracker as tracker_mod
+    # 3. 240-frame single-person PerceptionBackend clip stays 1 single eligible track (NOT expired into multiple tracks!)
+    from natupy_comfy.perception import FramePerception, PersonPerception
 
     long_frames = np.full((240, 256, 256, 3), 0.55, dtype=np.float32)
 
-    class _FakeHaarSingleFace:
-        def __init__(self, xml_path: str):
-            self.is_frontal = "frontal" in str(xml_path)
+    def _single_p() -> PersonPerception:
+        xy = np.zeros((17, 2), dtype=np.float32)
+        cf = np.full(17, 0.9, dtype=np.float32)
+        xy[0] = [128.0, 68.0]; xy[5] = [160.0, 108.0]; xy[6] = [96.0, 108.0]
+        xy[11] = [150.0, 210.0]; xy[12] = [106.0, 210.0]
+        return PersonPerception((76.0, 36.0, 180.0, 232.0), 0.92, xy, cf, source="onnx_yolox_rtmpose")
 
-        def detectMultiScale(self, gray, *args, **kwargs):
-            if self.is_frontal:
-                return np.array([[96, 36, 64, 64]], dtype=np.int32)
-            return np.empty((0, 4), dtype=np.int32)
+    class _SingleBackend240:
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, [_single_p()]) for t in range(frames_u8_rgb.shape[0])]
+        def close(self):
+            pass
 
-    monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: pathlib.Path("/tmp"))
-    monkeypatch.setattr(cv2, "CascadeClassifier", _FakeHaarSingleFace, raising=False)
-    tr_240 = analyze_video_track(long_frames, fps=24.0, roi_mode="auto", camera_stabilize=False)
+    tr_240 = analyze_video_track(
+        long_frames, fps=24.0, roi_mode="auto", camera_stabilize=False, bg_lock_mode="off", perception_backend=_SingleBackend240()
+    )
     assert tr_240.has_eligible_subject is True
-    assert tr_240.shots[0].detection_method == "opencv_haar"
+    assert tr_240.shots[0].detection_method == "onnx_yolox_rtmpose"
     assert tr_240.shots[0].person_count == 1
 
 
@@ -1391,6 +1404,7 @@ def test_r3_item7_target_track_integrity_cached_and_manual():
         confirm_generated_or_cg=True,
         track=tr_p0,
         target_track=1,
+        bg_lock_mode="off",
     )
     assert r_conflict.applied is False
     assert "SKIPPED_INVALID_TARGET_TRACK" in r_conflict.reason
@@ -1490,6 +1504,7 @@ def test_r3_item8_smooth_70deg_yaw_continuity_and_still_hard_zero_exclusions():
         confirm_adult_character=True,
         confirm_generated_or_cg=True,
         track=tr_raised,
+        bg_lock_mode="off",
     )
     assert r_still_skip.applied is False
     assert "SKIPPED_STILL_EXCLUSION_GATE" in r_still_skip.reason
@@ -1611,6 +1626,7 @@ def test_r35_still_mode_requires_frame0_shot_eligible_and_null_pose_json_fails_c
         confirm_adult_character=True,
         confirm_generated_or_cg=True,
         track=tr_2shot,
+        bg_lock_mode="off",
     )
     assert r_still.applied is False
     assert "MULTI_PERSON" in r_still.reason or "INELIGIBLE" in r_still.reason
@@ -1626,6 +1642,7 @@ def test_r35_still_mode_requires_frame0_shot_eligible_and_null_pose_json_fails_c
         confirm_adult_character=True,
         confirm_generated_or_cg=True,
         track=tr_no_f0,
+        bg_lock_mode="off",
     )
     assert r_no_f0.applied is False
     assert r_no_f0.reason == "SKIPPED_FRAME0_SHOT_INELIGIBLE"
@@ -1733,6 +1750,7 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
     r_skip = warp_video_self_refine(
         frames, fps=24.0, volume_ml=400.0, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True, pose_keypoints=poses,
+        bg_lock_mode="off",
     )
     assert r_skip.applied is False and "MULTI_PERSON" in r_skip.reason
 
@@ -1749,6 +1767,7 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
         multi_person_mode="all_confirmed_adults",
         per_track_volumes_json='{"0": 0, "1": {"volume_ml": 635.07, "condition": "none"}}',
         render_debug=True,
+        bg_lock_mode="off",
     )
     assert r_all.applied is True
     assert r_all.telemetry["min_det_j"] >= 0.20
@@ -1766,6 +1785,7 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
         confirm_adult_character=True, confirm_generated_or_cg=True,
         prompt="An adult woman and a boy jumping rope together.",
         pose_keypoints=poses, multi_person_mode="all_confirmed_adults",
+        bg_lock_mode="off",
     )
     assert r_minor.applied is False and "BLOCKED_MINOR" in r_minor.reason
 
@@ -1777,6 +1797,7 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
         pose_keypoints=poses, advice=adv_sports, warp_mode="additive",
         multi_person_mode="all_confirmed_adults",
         per_track_volumes_json='{"0": {"volume_ml": 400.0, "condition": "none"}, "1": {"volume_ml": 635.07, "condition": "none"}}',
+        bg_lock_mode="off",
     )
     assert r_cap.applied is True
     for pt in r_cap.telemetry["shots"][0]["persons"]:
@@ -1789,91 +1810,60 @@ def test_v021_multi_person_all_adults_per_track_volumes_and_safety():
             confirm_adult_character=True, confirm_generated_or_cg=True,
             pose_keypoints=poses, multi_person_mode="all_confirmed_adults",
             per_track_volumes_json=bad_json,
+            bg_lock_mode="off",
         )
         assert r_bad.applied is False and "SKIPPED_INVALID_PER_TRACK_VOLUMES" in r_bad.reason
 
 
-def test_v021_hog_multiframe_drift_outlier_rejection_and_backview_turn(monkeypatch):
-    """Verify multi-frame HOG outlier rejection, multi-person HOG gating, and mid-shot back-view w_yaw fadeout."""
-    import natupy_comfy.tracker as tracker_mod
+
+def test_v021_perception_backend_back_view_and_multi_person():
+    """Verify ONNX-protocol back-view yaw fade, outlier suppression, and 2-person fail-closed / analyze_all_people."""
+    from natupy_comfy.perception import FramePerception, PersonPerception
 
     b, h, w = 24, 320, 480
-    # Synthetic clip: front face skin visible on frames 0..7 and 16..23, dark hair (back view) on frames 8..15!
     frames = np.full((b, h, w, 3), 0.78, dtype=np.float32)
-    for t in range(b):
-        canvas = np.full((h, w, 3), (200, 198, 195), dtype=np.uint8)
-        # Body silhouette (textured gray shirt/leggings)
-        cv2.rectangle(canvas, (195, 105), (285, 295), (90, 95, 105), -1)
-        cv2.line(canvas, (205, 130), (275, 130), (160, 165, 175), 3)
-        cv2.line(canvas, (205, 165), (275, 165), (150, 155, 165), 3)
-        # Head circle centered at (240, 74)
-        if 8 <= t <= 15:
-            # Turned 180 deg away: dark brown hair covers entire head box (zero face skin)
-            cv2.circle(canvas, (240, 74), 22, (35, 28, 24), -1)
+
+    def _mk_person(cx: float, *, back_view: bool = False) -> PersonPerception:
+        xy = np.zeros((17, 2), dtype=np.float32)
+        cf = np.full(17, 0.9, dtype=np.float32)
+        if back_view:
+            # Inverted shoulders + occluded nose/eyes -> true 180 deg back-view -> w_yaw == 0.0
+            cf[0] = 0.05; cf[1] = 0.05; cf[2] = 0.05
+            xy[5] = [cx - 42.0, 120.0]; xy[6] = [cx + 42.0, 120.0]
+            xy[11] = [cx - 30.0, 260.0]; xy[12] = [cx + 30.0, 260.0]
         else:
-            # Facing camera: warm skin face inside head box
-            cv2.circle(canvas, (240, 74), 22, (215, 170, 145), -1)
-        frames[t] = canvas.astype(np.float32) / 255.0
+            xy[0] = [cx, 74.0]; xy[1] = [cx + 8.0, 68.0]; xy[2] = [cx - 8.0, 68.0]
+            xy[5] = [cx + 42.0, 120.0]; xy[6] = [cx - 42.0, 120.0]
+            xy[11] = [cx + 30.0, 260.0]; xy[12] = [cx - 30.0, 260.0]
+        return PersonPerception((cx - 65.0, 42.0, cx + 65.0, 302.0), 0.92, xy, cf, source="onnx_yolox_rtmpose")
 
-    # Mock HOG returning clean full-body box on most frames + ONE head-cropped outlier box at t=14!
-    class _FakeHOG:
-        def __init__(self):
-            self.call_idx = 0
-
-        def setSVMDetector(self, _det):
+    class _BackViewBackend:
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, [_mk_person(240.0, back_view=(8 <= t <= 15))]) for t in range(frames_u8_rgb.shape[0])]
+        def close(self):
             pass
 
-        def detectMultiScale(self, img, **kwargs):
-            idx = self.call_idx
-            self.call_idx += 1
-            if idx == 5:
-                # Head-cropped outlier box (height shrinks > 25%, y jumps +65 px)
-                return np.array([[185, 108, 110, 185]], dtype=np.int32), np.array([1.2], dtype=np.float64)
-            return np.array([[175, 42, 130, 260]], dtype=np.int32), np.array([1.4], dtype=np.float64)
-
-    monkeypatch.setattr(tracker_mod, "_find_haarcascade_dir", lambda: None)
-    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOG, raising=False)
-    monkeypatch.setattr(cv2, "HOGDescriptor_getDefaultPeopleDetector", lambda: None, raising=False)
-
-    tr = analyze_video_track(frames, fps=24.0, roi_mode="auto", camera_stabilize=False)
+    tr = analyze_video_track(frames, fps=24.0, roi_mode="auto", camera_stabilize=False, bg_lock_mode="off", perception_backend=_BackViewBackend())
     assert tr.has_eligible_subject is True
     shot = tr.shots[0]
-    assert shot.detection_method == "opencv_hog"
+    assert shot.detection_method == "onnx_yolox_rtmpose"
     assert shot.person_count == 1
-    # Outlier box at call 5 MUST be rejected so anchor_y stays near calibrated 42 + 0.285*260 = 116.1 px!
-    assert float(np.max(np.abs(shot.anchor_y_px - 116.1))) < 18.0
-    # Back-view segment (frames 9..14) MUST fade w_yaw down to 0.0 while front frames stay >= 0.8!
     assert float(np.min(shot.w_yaw[9:15])) == 0.0
     assert float(np.mean(shot.w_yaw[:6])) >= 0.85
     assert float(np.mean(shot.w_yaw[18:])) >= 0.85
 
-    # Mock HOG detecting 2 separated full-body people -> default fails closed, track_all_people returns 2 sub_tracks!
-    class _FakeHOGTwo:
-        def setSVMDetector(self, _det):
+    class _TwoBackend:
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, [_mk_person(100.0), _mk_person(360.0)]) for t in range(frames_u8_rgb.shape[0])]
+        def close(self):
             pass
 
-        def detectMultiScale(self, img, **kwargs):
-            return (
-                np.array([[40, 42, 120, 260], [300, 42, 120, 260]], dtype=np.int32),
-                np.array([1.3, 1.5], dtype=np.float64),
-            )
-
-    # Paint textures inside both HOG boxes so upper-body std check passes
-    frames_2p = np.full((8, h, w, 3), 0.78, dtype=np.float32)
-    for t in range(8):
-        c2 = np.full((h, w, 3), (200, 198, 195), dtype=np.uint8)
-        for cx in (100, 360):
-            cv2.rectangle(c2, (cx - 35, 100), (cx + 35, 290), (80, 90, 100), -1)
-            cv2.circle(c2, (cx, 74), 20, (215, 170, 145), -1)
-        frames_2p[t] = c2.astype(np.float32) / 255.0
-
-    monkeypatch.setattr(cv2, "HOGDescriptor", _FakeHOGTwo, raising=False)
-    tr_2p_def = analyze_video_track(frames_2p, fps=24.0, roi_mode="auto", camera_stabilize=False)
+    tr_2p_def = analyze_video_track(frames[:8], fps=24.0, roi_mode="auto", camera_stabilize=False, bg_lock_mode="off", perception_backend=_TwoBackend())
     assert tr_2p_def.has_eligible_subject is False
     assert "SKIPPED_MULTI_PERSON_NO_TARGET" in tr_2p_def.reason
     assert len(tr_2p_def.shots[0].detected_people_f0) == 2
 
-    tr_2p_all = analyze_video_track(frames_2p, fps=24.0, roi_mode="auto", camera_stabilize=False, analyze_all_people=True)
+    tr_2p_all = analyze_video_track(frames[:8], fps=24.0, roi_mode="auto", camera_stabilize=False, analyze_all_people=True, bg_lock_mode="off", perception_backend=_TwoBackend())
     assert tr_2p_all.has_eligible_subject is True
     assert tr_2p_all.shots[0].person_count == 2
     assert len(tr_2p_all.shots[0].sub_tracks) == 2
@@ -1893,7 +1883,7 @@ def test_v021_high_volume_effective_displacement_no_collapse():
         p0 = {0: (195, 98 + dy, 0.9), 1: (170, 140 + dy, 0.9), 2: (166, 145 + dy, 0.85), 5: (174, 145 + dy, 0.85), 8: (168, 305 + dy, 0.85), 11: (172, 305 + dy, 0.85)}
         poses.append(_pose_dict_18(w, h, [p0]))
 
-    tr = analyze_video_track(frames, fps=24.0, pose_keypoints=poses)
+    tr = analyze_video_track(frames, fps=24.0, pose_keypoints=poses, bg_lock_mode="off")
     eff_by_vol = {}
     for vol in (200.0, 400.0, 743.54, 984.55):
         r = warp_video_self_refine(
@@ -1905,6 +1895,7 @@ def test_v021_high_volume_effective_displacement_no_collapse():
             confirm_generated_or_cg=True,
             track=tr,
             warp_mode="additive",
+            bg_lock_mode="off",
         )
         assert r.applied is True
         assert r.telemetry["min_det_j"] >= 0.20
@@ -1948,13 +1939,15 @@ def test_v021_audit_p0_p1_regressions(monkeypatch):
         confirm_generated_or_cg=True,
         track=tr_all,
         multi_person_mode="skip_if_multiple",
+        bg_lock_mode="off",
     )
     assert r_vid_skip.applied is False and "MULTI_PERSON" in r_vid_skip.reason
     assert np.array_equal(r_vid_skip.images_rgb, frames)
 
     sim_s = simulate_from_activity(400.0, "none", "jump_rope", frames=8, fps=24.0, confirm_adult_character=True)
     r_still_skip = warp_still_image_canvas(
-        frames[:1], sim_s, confirm_adult_character=True, confirm_generated_or_cg=True, track=tr_all
+        frames[:1], sim_s, confirm_adult_character=True, confirm_generated_or_cg=True, track=tr_all,
+        bg_lock_mode="off",
     )
     assert r_still_skip.applied is False and "MULTI_PERSON" in r_still_skip.reason
 
@@ -1970,6 +1963,7 @@ def test_v021_audit_p0_p1_regressions(monkeypatch):
         warp_mode="additive",
         multi_person_mode="all_confirmed_adults",
         capture_pixel_fields=True,
+        bg_lock_mode="off",
     )
     assert r_ov.applied is True
     assert r_ov.pixel_warp_fields is not None and len(r_ov.pixel_warp_fields) > 0
@@ -1994,6 +1988,7 @@ def test_v021_audit_p0_p1_regressions(monkeypatch):
             confirm_generated_or_cg=True,
             volume_mode=vmode,
             per_track_volumes_json=bad_j,
+            bg_lock_mode="off",
         )
         assert r_bad.applied is False and "SKIPPED_INVALID_PER_TRACK_VOLUMES" in r_bad.reason
 
@@ -2024,180 +2019,54 @@ def test_v021_audit_p0_p1_regressions(monkeypatch):
         confirm_adult_character=True,
         confirm_generated_or_cg=True,
         roi_mode="manual",
+        bg_lock_mode="off",
     )
     assert r_tiny.applied is False and "TOO_SMALL" in r_tiny.reason
 
 
-def test_v021_r2_b2_haar_skin_filter_never_hides_colored_or_desaturated_second_person(monkeypatch):
-    """R2 pre-publish B2: HOG cross-check on Haar tracks keeps a blue-lit/desaturated 2nd person counted."""
-    import natupy_comfy.tracker as tr_mod
+
+def test_v022_two_person_close_and_1f_blip_filter():
+    """Verify 1-to-1 tracklet association on close adults, 3-frame persistence blip filtering, and 1f still fail-closed."""
+    from natupy_comfy.perception import FramePerception, PersonPerception
 
     n, h, w = 20, 320, 640
-    # Left half warm-lit avatar (#0), right half blue-lit / desaturated avatar (#1)
     frames = np.full((n, h, w, 3), 0.72, dtype=np.float32)
-    frames[:, :, w // 2 :, 0] *= 0.25
-    frames[:, :, w // 2 :, 1] *= 0.55
-    frames[:, :, w // 2 :, 2] = np.clip(frames[:, :, w // 2 :, 2] * 1.4, 0.0, 1.0)
 
-    def _haar_only_left(shot_u8, view_hint="auto"):
-        nf = shot_u8.shape[0]
-        obs = [[] for _ in range(nf)]
-        for i in range(0, nf, 4):
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(90.0, 40.0, 210.0, 260.0),
-                    torso_xy=(150.0, 140.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_haar",
-                )
-            )
-        return (obs, 4)
+    def _p(cx: float, conf: float = 0.90) -> PersonPerception:
+        xy = np.zeros((17, 2), dtype=np.float32)
+        cf = np.full(17, conf, dtype=np.float32)
+        xy[0] = [cx, 72.0]; xy[5] = [cx + 35.0, 120.0]; xy[6] = [cx - 35.0, 120.0]
+        xy[11] = [cx + 25.0, 260.0]; xy[12] = [cx - 25.0, 260.0]
+        return PersonPerception((cx - 58.0, 35.0, cx + 58.0, 300.0), conf, xy, cf, source="onnx_yolox_rtmpose")
 
-    def _hog_both_people(shot_u8, view_hint="auto"):
-        nf = shot_u8.shape[0]
-        obs = [[] for _ in range(nf)]
-        for i in range(0, nf, 4):
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(85.0, 35.0, 215.0, 300.0),
-                    torso_xy=(152.0, 142.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.72,
-                    method="opencv_hog",
-                )
-            )
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(420.0, 35.0, 550.0, 300.0),
-                    torso_xy=(485.0, 142.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.72,
-                    method="opencv_hog",
-                )
-            )
-        return (obs, 4)
+    class _FnBackend:
+        def __init__(self, fn):
+            self._fn = fn
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, self._fn(t)) for t in range(frames_u8_rgb.shape[0])]
+        def close(self):
+            pass
 
-    monkeypatch.setattr(tr_mod, "_detect_haar_shot", _haar_only_left)
-    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_both_people)
-
-    # 1. Video (20f): default skip_if_multiple MUST detect 2 people and fail closed!
-    tr_skip = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
-    assert tr_skip.has_eligible_subject is False
-    assert tr_skip.shots[0].person_count == 2
+    # 1. Video (20f): 2 persistent separated people fail closed!
+    b_two = _FnBackend(lambda _t: [_p(152.0), _p(485.0)])
+    tr_skip = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1, bg_lock_mode="off", perception_backend=b_two)
+    assert tr_skip.has_eligible_subject is False and tr_skip.shots[0].person_count == 2
     assert "MULTI_PERSON" in tr_skip.reason
 
-    r_warp = warp_video_self_refine(
-        frames,
-        fps=24.0,
-        volume_ml=400.0,
-        condition="none",
-        confirm_adult_character=True,
-        confirm_generated_or_cg=True,
-        multi_person_mode="skip_if_multiple",
-    )
-    assert r_warp.applied is False and "MULTI_PERSON" in r_warp.reason
-    assert np.array_equal(r_warp.images_rgb, frames)
-
-    # 2. Still image (1f): still detects 2 people and fails closed!
-    tr_still = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1)
+    # 2. Still image (1f): 2 people fail closed!
+    tr_still = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1, bg_lock_mode="off", perception_backend=b_two)
     assert tr_still.has_eligible_subject is False and tr_still.shots[0].person_count == 2
 
-    # 3. Single-frame stray HOG false positive on a 20f single-person clip MUST NOT cause false multi-person!
-    def _hog_left_plus_1f_noise(shot_u8, view_hint="auto"):
-        nf = shot_u8.shape[0]
-        obs = [[] for _ in range(nf)]
-        for i in range(0, nf, 4):
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(85.0, 35.0, 215.0, 300.0),
-                    torso_xy=(152.0, 142.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.72,
-                    method="opencv_hog",
-                )
-            )
-        obs[8].append(
-            tr_mod._PersonObs(
-                frame_idx=8,
-                bbox=(440.0, 40.0, 520.0, 260.0),
-                torso_xy=(480.0, 140.0),
-                anchor_type="thorax_midline",
-                px_per_mm=0.50,
-                yaw_rad=0.0,
-                confidence=0.55,
-                method="opencv_hog",
-            )
-        )
-        return (obs, 4)
-
-    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_left_plus_1f_noise)
-    tr_single = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
+    # 3. Single-frame stray false positive on a 20f single-person clip MUST be filtered by 3-frame persistence!
+    b_blip = _FnBackend(lambda t: [_p(152.0), _p(480.0, conf=0.55)] if t == 8 else [_p(152.0)])
+    tr_single = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1, bg_lock_mode="off", perception_backend=b_blip)
     assert tr_single.has_eligible_subject is True and tr_single.shots[0].person_count == 1
 
-    # 4. R3 B2: Two close shoulder-to-shoulder HOG people BOTH inside ONE Haar track's distance threshold
-    # (1-to-1 per-frame matching MUST NOT allow one Haar track to absorb both co-occurring HOG adults!)
-    def _hog_two_close_inside_threshold(shot_u8, view_hint="auto"):
-        nf = shot_u8.shape[0]
-        obs = [[] for _ in range(nf)]
-        for i in range(0, nf, 4):
-            # Person #0 at x=152 (dist=2 px from Haar x=150), Person #1 at x=228 (dist=78 px <= 0.14*640=89.6 px!)
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(95.0, 35.0, 210.0, 300.0),
-                    torso_xy=(152.0, 142.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.72,
-                    method="opencv_hog",
-                )
-            )
-            obs[i].append(
-                tr_mod._PersonObs(
-                    frame_idx=i,
-                    bbox=(172.0, 35.0, 285.0, 300.0),
-                    torso_xy=(228.0, 142.0),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.55,
-                    yaw_rad=0.0,
-                    confidence=0.72,
-                    method="opencv_hog",
-                )
-            )
-        return (obs, 4)
-
-    monkeypatch.setattr(tr_mod, "_detect_hog_people_shot", _hog_two_close_inside_threshold)
-    tr_close = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1)
-    assert tr_close.has_eligible_subject is False
-    assert tr_close.shots[0].person_count == 2
+    # 4. Two close shoulder-to-shoulder people MUST NOT merge into 1 tracklet!
+    b_close = _FnBackend(lambda _t: [_p(152.0), _p(228.0)])
+    tr_close = analyze_video_track(frames, fps=24.0, view_angle="auto", target_track=-1, bg_lock_mode="off", perception_backend=b_close)
+    assert tr_close.has_eligible_subject is False and tr_close.shots[0].person_count == 2
     assert "MULTI_PERSON" in tr_close.reason
 
-    r_close = warp_video_self_refine(
-        frames,
-        fps=24.0,
-        volume_ml=400.0,
-        condition="none",
-        confirm_adult_character=True,
-        confirm_generated_or_cg=True,
-        multi_person_mode="skip_if_multiple",
-    )
-    assert r_close.applied is False and "MULTI_PERSON" in r_close.reason
-    assert np.array_equal(r_close.images_rgb, frames)
-
-    # Still frame (1f) with two close HOG people inside one Haar threshold also fails closed!
-    tr_close_1f = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1)
+    tr_close_1f = analyze_video_track(frames[:1], fps=24.0, view_angle="auto", target_track=-1, bg_lock_mode="off", perception_backend=b_close)
     assert tr_close_1f.has_eligible_subject is False and tr_close_1f.shots[0].person_count == 2

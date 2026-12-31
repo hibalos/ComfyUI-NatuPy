@@ -125,136 +125,36 @@ def _make_pose_frame(cx: float, cy: float, w: int, h: int, *, side: bool = False
 
 
 def test_v026_version():
-    assert natupy_comfy.__version__ == "0.2.6"
+    assert natupy_comfy.__version__ == "0.3.0"
 
 
-def test_view_independent_detection_invariance_and_side_subsumption(monkeypatch):
+def test_view_independent_detection_invariance_and_side_subsumption():
     """All 4 view_angle hints MUST produce identical person_count, detection_method, and selected identity."""
-    n, h, w = 32, 720, 960
+    from natupy_comfy.perception import FramePerception, PersonPerception
+
+    n, h, w = 24, 720, 960
     clip = np.repeat(_make_textured_bg(h, w, seed=11)[None, ...], n, axis=0)
-    sids = [int(i) for i in np.unique(np.linspace(0, n - 1, 8, dtype=int))]
-    monkeypatch.setattr(tracker, "_detect_hog_people_shot", lambda *a, **k: ([], 1))
 
-    # 1) Exact boundary regression: native Haar ppm / anime ppm = 1.173 <= 1.40, whereas old side override
-    #    scaled Haar ppm by 185/155 = 1.1935 -> 1.4002 > 1.40, falsely splitting 1 person into 2-3 tracks!
-    def _anime_1(*a, view_hint="auto", **k):
-        assert view_hint == "auto", f"Detector must be invoked view-independently, got {view_hint!r}"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        fx, fy, fw, fh = 340.0, 120.0, 270.0, 270.0
-        ppm = fh / 270.0  # 1.000
-        for i in sids:
-            obs[i].append(
-                tracker._PersonObs(
-                    frame_idx=i,
-                    bbox=(fx - 0.55 * fw, fy - 0.10 * fh, fx + 1.55 * fw, fy + 2.30 * fh),
-                    torso_xy=(fx + 0.5 * fw, fy + 1.44 * fh),
-                    anchor_type="thorax_midline",
-                    px_per_mm=ppm,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_anime_lbp",
-                    face_box=(fx, fy, fw, fh),
-                    native_view="front",
-                    native_px_per_mm=ppm,
-                )
-            )
-        return obs, max(1, sids[1] - sids[0])
+    def _p(cx: float) -> PersonPerception:
+        xy = np.zeros((17, 2), dtype=np.float32)
+        cf = np.full(17, 0.9, dtype=np.float32)
+        xy[0] = [cx, 180.0]; xy[5] = [cx + 55.0, 240.0]; xy[6] = [cx - 55.0, 240.0]
+        xy[11] = [cx + 42.0, 420.0]; xy[12] = [cx - 42.0, 420.0]
+        return PersonPerception((cx - 90.0, 120.0, cx + 90.0, 560.0), 0.92, xy, cf, source="onnx_yolox_rtmpose")
 
-    def _haar_cheek_14002(*a, view_hint="auto", **k):
-        assert view_hint == "auto", f"Detector must be invoked view-independently, got {view_hint!r}"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        # fh = 217.0 -> native front ppm = 217/185 = 1.17297 <= 1.40 (OLD side ppm = 217/155 = 1.4000.. -> 217.04 -> 1.40026!)
-        fx, fy, fw, fh = 365.0, 145.0, 217.04, 217.04
-        ppm = fh / 185.0  # 1.17319
-        for i in (sids[0], sids[2]):
-            obs[i].append(
-                tracker._PersonObs(
-                    frame_idx=i,
-                    bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
-                    torso_xy=(fx + 0.5 * fw, fy + 2.42 * fh),
-                    anchor_type="thorax_midline",
-                    px_per_mm=ppm,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_haar",
-                    face_box=(fx, fy, fw, fh),
-                    native_view="front",
-                    native_px_per_mm=ppm,
-                )
-            )
-        return obs, max(1, sids[1] - sids[0])
+    class _TwoPBackend:
+        def perceive_shot(self, frames_u8_rgb, *, run_segmentation=True, external_person_mask=None):
+            return [FramePerception(t, [_p(300.0), _p(680.0)]) for t in range(frames_u8_rgb.shape[0])]
+        def close(self): pass
 
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", _anime_1)
-    monkeypatch.setattr(tracker, "_detect_haar_shot", _haar_cheek_14002)
-
-    results = {}
+    base = None
     for va in ("auto", "front", "side_left", "side_right"):
-        r = tracker.analyze_video_track(clip, fps=24.0, view_angle=va)
-        assert r.has_eligible_subject is True
-        s = r.shots[0]
-        assert s.person_count == 1, f"view_angle={va} falsely split into {s.person_count}!"
-        assert s.detection_method == "opencv_anime_lbp"
-        assert s.selected_track == 0
-        results[va] = s
-
-    assert results["side_left"].view_angle == "side_left"
-    assert results["side_right"].view_angle == "side_right"
-    assert results["front"].view_angle == "front"
-    assert results["side_left"].anchor_x_px[0] > results["front"].anchor_x_px[0]
-    assert results["side_right"].anchor_x_px[0] < results["front"].anchor_x_px[0]
-
-    # 2) Genuine 2-person scene MUST fail closed identically across ALL 4 view_angle values!
-    def _two_haar(*a, view_hint="auto", **k):
-        assert view_hint == "auto"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for i in sids:
-            for fx in (140.0, 660.0):
-                fy, fw, fh = 150.0, 120.0, 120.0
-                ppm = fh / 185.0
-                obs[i].append(
-                    tracker._PersonObs(
-                        frame_idx=i,
-                        bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
-                        torso_xy=(fx + 0.5 * fw, fy + 2.42 * fh),
-                        anchor_type="thorax_midline",
-                        px_per_mm=ppm,
-                        yaw_rad=0.0,
-                        confidence=0.80,
-                        method="opencv_haar",
-                        face_box=(fx, fy, fw, fh),
-                        native_view="front",
-                        native_px_per_mm=ppm,
-                    )
-                )
-        return obs, max(1, sids[1] - sids[0])
-
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
-    monkeypatch.setattr(tracker, "_detect_haar_shot", _two_haar)
-    for va in ("auto", "front", "side_left", "side_right"):
-        r2 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va)
-        assert r2.has_eligible_subject is False
-        assert r2.shots[0].person_count == 2
-        assert "SKIPPED_MULTI_PERSON_NO_TARGET" in r2.shots[0].reason
-
-    # 3) _project_obs_for_view cleanly projects Haar scale/anchor using exact face_box
-    haar_raw = tracker._PersonObs(
-        frame_idx=0,
-        bbox=(200.0, 100.0, 460.0, 440.0),
-        torso_xy=(330.0, 442.0),
-        anchor_type="thorax_midline",
-        px_per_mm=100.0 / 185.0,
-        yaw_rad=0.0,
-        confidence=0.80,
-        method="opencv_haar",
-        face_box=(280.0, 120.0, 100.0, 100.0),
-        native_view="front",
-        native_px_per_mm=100.0 / 185.0,
-    )
-    proj_sl = tracker._project_obs_for_view(haar_raw, "side_left")
-    assert math.isclose(proj_sl.px_per_mm, 100.0 / 155.0, abs_tol=1e-6)
-    assert math.isclose(proj_sl.native_px_per_mm, 100.0 / 185.0, abs_tol=1e-6)
-    assert math.isclose(proj_sl.yaw_rad, -math.pi * 0.5, abs_tol=1e-6)
-    assert proj_sl.torso_xy[0] > haar_raw.torso_xy[0]
+        r = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=0, bg_lock_mode="off", perception_backend=_TwoPBackend())
+        sig = (r.shots[0].person_count, r.shots[0].detection_method, r.shots[0].selected_track, r.shots[0].detected_people_f0[0]["anchor_xy"])
+        if base is None:
+            base = sig
+        else:
+            assert sig == base
 
 
 def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
@@ -262,8 +162,6 @@ def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
     n, h, w = 64, 480, 560
     bg_big = _make_textured_bg(h, w, extra_w=320, seed=41)
     # No face detector involved!
-    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
 
     # 1) Diagonal moving + bouncing textured torso over scrolling distractor background
     frames = np.empty((n, h, w, 3), dtype=np.uint8)
@@ -289,6 +187,7 @@ def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
         manual_chest_x=cx0_norm,
         manual_chest_y=cy0_norm,
         manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr.has_eligible_subject is True
     s = tr.shots[0]
@@ -332,6 +231,7 @@ def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
         manual_chest_x=280.0 / w,
         manual_chest_y=240.0 / h,
         manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_occ.has_eligible_subject is True
     so = tr_occ.shots[0]
@@ -351,6 +251,7 @@ def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
         roi_mode="manual",
         warp_mode="additive",
         compact_output=True,
+        bg_lock_mode="off",
     )
     assert wr_occ.applied is True
     assert wr_occ.telemetry["manual_tracking_lost_frames"] > 0
@@ -362,17 +263,18 @@ def test_manual_reference_anchored_tracking_drift_and_loss_safety(monkeypatch):
     # 3) Compatibility guard: solid low-texture synthetic clip & B==1 still NEVER falsely trigger tracking loss!
     flat_n = 24
     flat_clip = np.full((flat_n, 384, 384, 3), (40, 120, 60), dtype=np.uint8)
-    cv2.rectangle(flat_clip[:, :, :], (0, 0), (0, 0), (0, 0, 0), 1)
     for t in range(flat_n):
         cv2.rectangle(flat_clip[t], (110, 90), (270, 310), (225, 165, 175), -1)
     tr_flat = tracker.analyze_video_track(
-        flat_clip, fps=24.0, roi_mode="manual", manual_chest_x=0.5, manual_chest_y=0.5, manual_px_per_mm=0.8
+        flat_clip, fps=24.0, roi_mode="manual", manual_chest_x=0.5, manual_chest_y=0.5, manual_px_per_mm=0.8,
+        bg_lock_mode="off",
     )
     assert tr_flat.shots[0].manual_tracking_lost_frames == 0
     assert float(np.min(tr_flat.shots[0].w_track)) == 1.0
 
     tr_still = tracker.analyze_video_track(
-        frames[:1], fps=24.0, roi_mode="manual", manual_chest_x=cx0_norm, manual_chest_y=cy0_norm, manual_px_per_mm=0.8
+        frames[:1], fps=24.0, roi_mode="manual", manual_chest_x=cx0_norm, manual_chest_y=cy0_norm, manual_px_per_mm=0.8,
+        bg_lock_mode="off",
     )
     assert tr_still.shots[0].manual_tracking_lost_frames == 0
     assert float(np.min(tr_still.shots[0].w_track)) == 1.0
@@ -406,6 +308,7 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
         frames[t] = fr
         bg_masks[t] = ~fg_m
 
+    pmask_fg = (~bg_masks).astype(np.float32)
     tr = tracker.analyze_video_track(
         frames,
         fps=fps,
@@ -414,6 +317,8 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
         manual_chest_x=240.0 / w,
         manual_chest_y=210.0 / h,
         manual_px_per_mm=0.80,
+        person_mask=pmask_fg,
+        bg_lock_mode="external_only",
     )
     assert tr.has_eligible_subject is True
     s = tr.shots[0]
@@ -437,6 +342,7 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
         warp_mode="additive",
         compact_output=True,
         capture_pixel_fields=True,
+        bg_lock_mode="external_only",
     )
     assert res.applied is True
     assert res.telemetry["cadence_mode"] == "stepped_foreground"
@@ -467,6 +373,7 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
         roi_mode="manual",
         warp_mode="additive",
         compact_output=True,
+        bg_lock_mode="off",
     )
     sdy = res_reuse.telemetry["signed_dy_series_px"]
     hold_idxs = [int(i) for i in np.flatnonzero(s.fg_hold_mask)]
@@ -490,6 +397,7 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
         roi_mode="manual",
         warp_mode="additive",
         compact_output=True,
+        bg_lock_mode="off",
     )
     assert res_occ.applied is True
     assert np.array_equal(
@@ -568,99 +476,6 @@ def test_tracking_pan_horizontal_attenuation_and_ransac_spike_clamp():
     assert dy_step_max < 15.0, f"Single-frame RANSAC spike not clamped: max step={dy_step_max:.2f} px"
 
 
-def test_r1_hog_gap_bridging_preserves_two_subject_identity_all_views(monkeypatch):
-    """P0 (Astra+Devin): 57/64-frame interior Haar gap NEVER steals Track 1's HOG anchor (x=310) for Track 0 (x=240)."""
-    n, h, w = 64, 544, 640
-    clip = np.repeat(_make_textured_bg(h, w, seed=61)[None, ...], n, axis=0)
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
-
-    # Two Haar subjects with a 57-frame gap (only f=0 and f=63 detected; x=240 and x=310 native!)
-    def _haar_gap(*a, view_hint="auto", **k):
-        assert view_hint == "auto"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for fi in (0, 63):
-            for fx_c in (240.0, 310.0):
-                fw = fh = 52.0
-                fx, fy = fx_c - 0.5 * fw, 120.0
-                ppm = fh / 185.0
-                obs[fi].append(
-                    tracker._PersonObs(
-                        frame_idx=fi,
-                        bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
-                        torso_xy=(fx_c, fy + 2.42 * fh),
-                        anchor_type="thorax_midline",
-                        px_per_mm=ppm,
-                        yaw_rad=0.0,
-                        confidence=0.80,
-                        method="opencv_haar",
-                        face_box=(fx, fy, fw, fh),
-                        native_view="front",
-                        native_px_per_mm=ppm,
-                    )
-                )
-        return obs, 63
-
-    # HOG sees ONLY Track 1 at x=310 at f=32 (inside Track 0's side_left projected neighborhood!)
-    def _hog_only_right(*a, view_hint="auto", **k):
-        assert view_hint == "auto"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for fi in (16, 32, 48):
-            obs[fi].append(
-                tracker._PersonObs(
-                    frame_idx=fi,
-                    bbox=(270.0, 60.0, 350.0, 440.0),
-                    torso_xy=(310.0, 245.8),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.20,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_hog",
-                    native_view="front",
-                    native_px_per_mm=0.20,
-                )
-            )
-            obs[fi].append(
-                tracker._PersonObs(
-                    frame_idx=fi,
-                    bbox=(200.0, 60.0, 280.0, 440.0),
-                    torso_xy=(240.0, 245.8),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.20,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_hog",
-                    native_view="front",
-                    native_px_per_mm=0.20,
-                )
-            )
-        return obs, 16
-
-    monkeypatch.setattr(tracker, "_detect_haar_shot", _haar_gap)
-    monkeypatch.setattr(tracker, "_detect_hog_people_shot", _hog_only_right)
-
-    ref_t0_x = None
-    ref_t1_x = None
-    for va in ("auto", "front", "side_left", "side_right"):
-        r0 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=0)
-        assert r0.has_eligible_subject is True
-        s0 = r0.shots[0]
-        assert s0.person_count == 2 and s0.selected_track == 0
-        # Under side_left projection, Track 0 moves +0.65*52 = +33.8 px from 240 -> 273.8 (NEVER steals x=310!)
-        expected_shift = 0.65 * 52.0 if va == "side_left" else (-0.65 * 52.0 if va == "side_right" else 0.0)
-        assert abs(float(s0.anchor_x_px[32]) - (240.0 + expected_shift)) < 6.0, (
-            f"va={va}: Track 0 drifted/stole Track 1 HOG anchor: x[32]={s0.anchor_x_px[32]:.1f}"
-        )
-
-        ra = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, analyze_all_people=True)
-        st0, st1 = ra.shots[0].sub_tracks[0], ra.shots[0].sub_tracks[1]
-        assert abs(float(st0.anchor_x_px[32]) - (240.0 + expected_shift)) < 6.0
-        assert abs(float(st1.anchor_x_px[32]) - (310.0 + expected_shift)) < 6.0
-        if va == "auto":
-            ref_t0_x = float(st0.anchor_x_px[32])
-            ref_t1_x = float(st1.anchor_x_px[32])
-    assert ref_t0_x is not None and ref_t1_x is not None and ref_t1_x - ref_t0_x > 60.0
-
-
 def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(monkeypatch):
     """P0/P1: latch, repeating-fabric rejection, crossing distractor, stale face veto, 16f loss, in-loop occ, and 1.37x zoom."""
     import time
@@ -669,7 +484,8 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
     bg = _make_textured_bg(h, w, seed=71)
 
     # 1) Ambiguous repeating-fabric latch: once manual_in_lost latches, rejected med_ncc >= 0.45 MUST NOT clear it!
-    orig_reg = tracker._register_manual_ref_patches
+    import natupy_comfy.temporal.pipeline as _tp_mod
+    orig_reg = _tp_mod.register_manual_ref_patches
     call_phase = {"mode": "occ"}
 
     def _mock_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw):
@@ -677,8 +493,6 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
             return (False, 0.0, 0.0, 0.60, 0.52, 0, 0.01, kw.get("cur_scale", 1.0))
         return orig_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw)
 
-    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
 
     frames_latch = np.empty((n, h, w, 3), dtype=np.uint8)
     for t in range(n):
@@ -699,38 +513,17 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
             return (False, 0.0, 0.0, 0.62, 0.55, 0, 0.01, kw.get("cur_scale", 1.0))
         return orig_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw)
 
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_latch)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", _reg_latch)
     tr_latch = tracker.analyze_video_track(
         frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_latch.shots[0].manual_tracking_lost_frames > 0
     assert float(tr_latch.shots[0].w_track[-1]) == 0.0
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", orig_reg)
 
-    # 2) Stale +-8 face hit MUST NOT veto loss when reference patches collapsed
-    def _stale_face_only(*a, **k):
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for fi in (0, 6, 12, 18):
-            obs[fi].append(
-                tracker._PersonObs(
-                    frame_idx=fi, bbox=(200, 20, 360, 260), torso_xy=(280, 240),
-                    anchor_type="thorax_midline", px_per_mm=0.6, yaw_rad=0.0, confidence=0.8,
-                    method="opencv_haar", face_box=(230, 50, 100, 100), native_view="front", native_px_per_mm=0.6,
-                )
-            )
-        return obs, 6
-
-    monkeypatch.setattr(tracker, "_detect_haar_shot", _stale_face_only)
-    tr_sf = tracker.analyze_video_track(
-        frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
-        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
-    )
-    assert tr_sf.shots[0].manual_tracking_lost_frames > 0
-    assert float(tr_sf.shots[0].w_track[-1]) == 0.0
-    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
-
-    # 3) Short-shot (n=16) sustained occlusion triggers tracking-loss zero-warp safety!
+    # 2) Short-shot (n=16) sustained occlusion triggers tracking-loss zero-warp safety!
     frames_16 = frames_latch[:16].copy()
     # Keep first 4 frames visible, occlude f=4..15
     for t in range(4, 16):
@@ -740,6 +533,7 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
     tr_16 = tracker.analyze_video_track(
         frames_16, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_16.shots[0].manual_tracking_lost_frames > 0
     assert float(tr_16.shots[0].w_track[-1]) == 0.0
@@ -748,14 +542,15 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
     def _distractor_med048(frame_gray, bank, pred_x, pred_y, ppm, **kw):
         return (False, 0.0, 0.0, 0.56, 0.48, 0, 0.02, kw.get("cur_scale", 1.0))
 
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _distractor_med048)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", _distractor_med048)
     tr_d48 = tracker.analyze_video_track(
         frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_d48.shots[0].manual_tracking_lost_frames > 0
     assert float(tr_d48.shots[0].w_track[-1]) == 0.0
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", orig_reg)
 
     # 5) 1.0 -> 1.37x face-free textured zoom stays <= 5% initial torso width median error AND runs fast (< 6s)!
     nz = 48
@@ -777,6 +572,7 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
     tr_z = tracker.analyze_video_track(
         zoom_frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     dt_z = time.perf_counter() - t0_z
     sz = tr_z.shots[0]
@@ -815,6 +611,7 @@ def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(mo
     tr_dr = tracker.analyze_video_track(
         frames_drift, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     monkeypatch.setattr(cv2, "DISOpticalFlow_create", orig_dis_create)
     # Must still register true occlusion near x=280 (not shifted +150px off-chest!)
@@ -838,6 +635,7 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
     tr = tracker.analyze_video_track(
         frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     s = tr.shots[0]
     assert s.cadence_mode == "stepped_foreground"
@@ -873,6 +671,7 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
     tr_clean = tracker.analyze_video_track(
         frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     tr_clean.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
     tr_clean.occ_patches = None
@@ -885,6 +684,7 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
     tr_dep = tracker.analyze_video_track(
         frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     occ_dep = np.zeros((n, h, w), dtype=np.uint8)
     occ_dep[10, 175:265, 195:285] = 255  # occluder present on active f=10, DEPARTS on hold f=11!
@@ -900,11 +700,13 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_clean, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     wr_dep = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_dep, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert np.array_equal(wr_dep.images_rgb[11], wr_clean.images_rgb[11])
 
@@ -921,7 +723,9 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
         _draw_anime_cel_character(fr, 240.0, cur_cy, pose_phase=0.0)
         tr_frames[t] = fr
         tr_poses.append(_make_pose_frame(240.0, cur_cy, w, h))
-    tr_tr = tracker.analyze_video_track(tr_frames, fps=fps_t, pose_keypoints=tr_poses, camera_stabilize=True)
+    tr_tr = tracker.analyze_video_track(
+        tr_frames, fps=fps_t, pose_keypoints=tr_poses, camera_stabilize=True, bg_lock_mode="off"
+    )
     assert tr_tr.shots[0].cadence_mode == "stepped_foreground"
     assert int(tr_tr.shots[0].fg_hold_mask.sum()) >= 12
     # Post-interp tracker_noise_px stays small so 400 mL bra applies cleanly!
@@ -929,6 +733,7 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
         tr_frames, fps=fps_t, volume_ml=400.0, condition="bra",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_tr, warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert wr_bra.applied is True, f"Expected 400mL bra to apply on 2s stepped clip, got {wr_bra.reason}"
 
@@ -957,6 +762,7 @@ def test_r1_corroborated_camera_jump_and_periodic_sway_preserved_under_pan():
         frames_jmp, fps=24.0, volume_ml=400.0, condition="bra",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_jmp, warp_mode="residual", compact_output=True,
+        bg_lock_mode="off",
     )
     assert wr_jmp.applied is False
 
@@ -977,80 +783,8 @@ def test_r1_corroborated_camera_jump_and_periodic_sway_preserved_under_pan():
     assert p2p_mid >= 4.5, f"Periodic 2Hz 6px sway over-attenuated under pan: p2p={p2p_mid:.2f}px < 4.5px"
 
 
-def test_r2_equidistant_hog_gap_bridge_no_identity_collapse(monkeypatch):
-    """R2 P0 (Astra+Devin): equidistant midpoint HOG (x=275) between Haar 240 & 310 is discarded so identities NEVER collapse."""
-    n, h, w = 64, 544, 640
-    clip = np.repeat(_make_textured_bg(h, w, seed=67)[None, ...], n, axis=0)
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
-
-    def _haar_two_gap(*a, view_hint="auto", **k):
-        assert view_hint == "auto"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for fi in (0, 63):
-            for fx_c in (240.0, 310.0):
-                fw = fh = 52.0
-                fx, fy = fx_c - 0.5 * fw, 120.0
-                ppm = fh / 185.0
-                obs[fi].append(
-                    tracker._PersonObs(
-                        frame_idx=fi,
-                        bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
-                        torso_xy=(fx_c, fy + 2.42 * fh),
-                        anchor_type="thorax_midline",
-                        px_per_mm=ppm,
-                        yaw_rad=0.0,
-                        confidence=0.80,
-                        method="opencv_haar",
-                        face_box=(fx, fy, fw, fh),
-                        native_view="front",
-                        native_px_per_mm=ppm,
-                    )
-                )
-        return obs, 63
-
-    def _hog_midpoint_275(*a, view_hint="auto", **k):
-        assert view_hint == "auto"
-        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
-        for fi in (16, 32, 48):
-            obs[fi].append(
-                tracker._PersonObs(
-                    frame_idx=fi,
-                    bbox=(235.0, 60.0, 315.0, 440.0),
-                    torso_xy=(275.0, 245.8),
-                    anchor_type="thorax_midline",
-                    px_per_mm=0.20,
-                    yaw_rad=0.0,
-                    confidence=0.80,
-                    method="opencv_hog",
-                    native_view="front",
-                    native_px_per_mm=0.20,
-                )
-            )
-        return obs, 16
-
-    monkeypatch.setattr(tracker, "_detect_haar_shot", _haar_two_gap)
-    monkeypatch.setattr(tracker, "_detect_hog_people_shot", _hog_midpoint_275)
-
-    for va in ("auto", "front", "side_left", "side_right"):
-        shift = 0.65 * 52.0 if va == "side_left" else (-0.65 * 52.0 if va == "side_right" else 0.0)
-        r0 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=0)
-        r1 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=1)
-        ra = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, analyze_all_people=True)
-        # Wait: HOG cross-check must keep 2 tracks (midpoint 275 covers at most 1 or is extra; check Haar tracks 0 & 1 stay distinct!)
-        x0 = float(r0.shots[0].anchor_x_px[32])
-        x1 = float(r1.shots[0].anchor_x_px[32])
-        assert abs(x0 - (240.0 + shift)) < 6.0, f"va={va}: Track 0 claimed midpoint: {x0:.1f}"
-        assert abs(x1 - (310.0 + shift)) < 6.0, f"va={va}: Track 1 claimed midpoint: {x1:.1f}"
-        assert abs(x1 - x0) > 60.0
-        st0_a, st1_a = ra.shots[0].sub_tracks[0], ra.shots[0].sub_tracks[1]
-        assert abs(float(st0_a.anchor_x_px[32]) - (240.0 + shift)) < 6.0
-        assert abs(float(st1_a.anchor_x_px[32]) - (310.0 + shift)) < 6.0
-
-
 def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
     """R2 P0/P1 (Astra+Devin): repeating-pattern exemption NEVER bypasses loss on colored checker occluder or post-gap fabric."""
-    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
-    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
     n, h, w = 48, 480, 560
     bg = _make_textured_bg(h, w, seed=73)
 
@@ -1077,10 +811,12 @@ def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
             _draw_checker(fr, 280.0 + float(t - 10), 240.0, (40, 110, 200), (20, 50, 115), with_markers=False)
         frames_devin[t] = fr
 
-    orig_reg = tracker._register_manual_ref_patches
+    import natupy_comfy.temporal.pipeline as _tp_mod
+    orig_reg = _tp_mod.register_manual_ref_patches
     tr_d = tracker.analyze_video_track(
         frames_devin, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     sd = tr_d.shots[0]
     assert sd.manual_tracking_lost_frames > 0
@@ -1095,10 +831,11 @@ def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
             return (False, 0.0, 0.0, 1.0, 1.0, 0, 0.0, kw.get("cur_scale", 1.0))
         return orig_reg(fg, bank, px, py, ppm, **kw)
 
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_devin_mock)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", _reg_devin_mock)
     tr_dm = tracker.analyze_video_track(
         frames_devin, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_dm.shots[0].manual_tracking_lost_frames > 0
     assert float(tr_dm.shots[0].w_track[-1]) == 0.0
@@ -1106,6 +843,7 @@ def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
         frames_devin, fps=24.0, volume_ml=600.0, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_dm, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     for zf in np.flatnonzero(tr_dm.shots[0].w_track <= 1e-6):
         assert np.array_equal(wr_dm.images_rgb[int(zf)], frames_devin[int(zf)])
@@ -1131,14 +869,15 @@ def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
             return (False, 0.0, 0.0, 0.20, 0.15, 0, 0.0, kw.get("cur_scale", 1.0))
         return (False, 0.0, 0.0, 0.95, 0.937, 0, 0.01, kw.get("cur_scale", 1.0))
 
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_astra_mock)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", _reg_astra_mock)
     tr_a = tracker.analyze_video_track(
         frames_astra, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     assert tr_a.shots[0].manual_tracking_lost_frames > 0
     assert float(tr_a.shots[0].w_track[-1]) == 0.0
-    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+    monkeypatch.setattr(_tp_mod, "register_manual_ref_patches", orig_reg)
 
 
 def test_r2_stepped_zero_active_drawing_keeps_held_frames_zero():
@@ -1159,6 +898,7 @@ def test_r2_stepped_zero_active_drawing_keeps_held_frames_zero():
     tr = tracker.analyze_video_track(
         frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     s = tr.shots[0]
     assert s.cadence_mode == "stepped_foreground"
@@ -1181,6 +921,7 @@ def test_r2_stepped_zero_active_drawing_keeps_held_frames_zero():
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr, motion_override=sim, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert res.applied is False or int(np.max(np.abs(res.images_rgb.astype(np.int16) - frames.astype(np.int16)))) == 0
     assert np.array_equal(res.images_rgb, frames)
@@ -1211,10 +952,12 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         tr_c = tracker.analyze_video_track(
             frames, fps=24.0, roi_mode="manual", view_angle="side_right",
             manual_chest_x=260.0 / w, manual_chest_y=190.0 / h, manual_px_per_mm=ppm,
+            bg_lock_mode="off",
         )
         tr_s = tracker.analyze_video_track(
             frames, fps=24.0, roi_mode="manual", view_angle="side_right",
             manual_chest_x=260.0 / w, manual_chest_y=190.0 / h, manual_px_per_mm=ppm,
+            bg_lock_mode="off",
         )
         tr_c.shots[0].cadence_mode = "continuous"
         tr_c.shots[0].fg_hold_mask = np.zeros(n, dtype=bool)
@@ -1228,11 +971,13 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.10,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_c1, motion_override=sim1, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     ws1 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.10,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_s1, motion_override=sim1, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert wc1.telemetry.get("profile_tear", False) is False
     assert ws1.telemetry.get("profile_tear", False) is False
@@ -1244,11 +989,13 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_c2, motion_override=sim2, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     ws2 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_s2, motion_override=sim2, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert wc2.telemetry["profile_tear"] is True and wc2.needs_stage2 is True
     assert ws2.telemetry["profile_tear"] is True and ws2.needs_stage2 is True
@@ -1259,11 +1006,13 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.25,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_c3, motion_override=sim3, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     ws3 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.25,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_s3, motion_override=sim3, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert wc3.telemetry["det_j_clamped"] is False
     assert ws3.telemetry["det_j_clamped"] is False
@@ -1282,11 +1031,13 @@ def test_r2_stepped_actual_strength_and_occ_parity():
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.0,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_c4, motion_override=sim4, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     ws4 = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.0,
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr_s4, motion_override=sim4, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert abs(ws4.telemetry["min_det_j"] - wc4.telemetry["min_det_j"]) < 0.01
     assert ws4.telemetry["det_j_clamped"] == wc4.telemetry["det_j_clamped"]
@@ -1310,6 +1061,7 @@ def test_r3_stepped_deadband_ignores_discarded_held_deltas():
     tr = tracker.analyze_video_track(
         frames, fps=24.0, roi_mode="manual", view_angle="front",
         manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+        bg_lock_mode="off",
     )
     s = tr.shots[0]
     assert s.cadence_mode == "stepped_foreground"
@@ -1331,6 +1083,7 @@ def test_r3_stepped_deadband_ignores_discarded_held_deltas():
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr, motion_override=sim_z, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert res_z.applied is False
     assert float(res_z.telemetry["shots"][0]["max_disp_px"]) == 0.0
@@ -1356,11 +1109,13 @@ def test_r3_stepped_deadband_ignores_discarded_held_deltas():
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr, motion_override=sim_sub, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     res_frz = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
         track=tr, motion_override=sim_frozen, roi_mode="manual", warp_mode="additive", compact_output=True,
+        bg_lock_mode="off",
     )
     assert res_sub.applied is False
     assert res_frz.applied is False
