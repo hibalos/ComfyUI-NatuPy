@@ -14,9 +14,10 @@ from ..physics import MOVING_CONTROL_POINTS, MotionSimulationResult
 from ..prompt_gate import check_minor_guard
 from ..temporal.fail_closed import evaluate_matte_health
 from ..temporal.occlusion import compute_chest_occ_coverage_fast, normalize_external_occlusion_mask
-from ..temporal.pipeline import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
-from .bg_lock import alpha_roi_to_full_mask
+from ..temporal.pipeline import TrackAnalysisResult, analyze_video_track
+from .bg_lock import alpha_roi_to_full_mask, compute_bg_lock_from_alpha_roi
 from .pipeline import (
+    BG_LOCK_MODES,
     WarpResult,
     _check_strict_advisor_coverage,
     _enforce_advisor_on_sim,
@@ -25,6 +26,7 @@ from .pipeline import (
     _passthrough_result,
     _pose_dict_to_coco17,
     _raw_person_mask_has_non_finite,
+    _tilt_rad_for_yaw,
     _validate_or_retrack_target,
 )
 from .render import (
@@ -42,6 +44,7 @@ from .tps import (
     _project_n3_apex_xy,
     _side_visibility_weights_for_yaw,
     _thorax_origin_from_anchor,
+    get_canonical_rest,
 )
 
 
@@ -72,7 +75,7 @@ def warp_still_image_canvas(
     manual_chest_x: float = 0.56,
     manual_chest_y: float = 0.74,
     manual_px_per_mm: float = 0.0,
-    chest_tilt_deg: float = -12.0,
+    chest_tilt_deg: float = 0.0,
     render_debug: bool = False,
 ) -> WarpResult:
     """Build an N-frame physics-warped canvas video from a single still image + NATUPY_MOTION (ZERO GrabCut!)."""
@@ -272,6 +275,15 @@ def warp_still_image_canvas(
         fg_bin = ext_raw
         ext_full_hw = ext_raw
         matte_source = "external_person_mask"
+    elif bg_lock_mode == "external_only":
+        if matte0 is None or not bool(getattr(matte0, "is_external", False)):
+            return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: external_only_missing_person_mask")
+        ok_m, m_reason, _ = evaluate_matte_health(matte0, k_xy0, k_cf0)
+        if not ok_m:
+            return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
+        ext_full_hw = _extract_external_alpha_roi(matte0, 0, 0, w, h)
+        fg_bin = ext_full_hw if ext_full_hw is not None else alpha_roi_to_full_mask(matte0, h, w)
+        matte_source = "alpha_roi"
     elif matte0 is not None:
         ok_m, m_reason, _ = evaluate_matte_health(matte0, k_xy0, k_cf0)
         if not ok_m:
@@ -294,11 +306,11 @@ def warp_still_image_canvas(
         ok_m, m_reason, _ = evaluate_matte_health(matte_s, k_xy0, k_cf0)
         if not ok_m:
             return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
+        matte0 = matte_s
         fg_bin = alpha_roi_to_full_mask(matte_s, h, w)
         matte_source = "pphumanseg_v2_lite"
     else:
-        fg_bin = np.ones((h, w), dtype=np.float32)
-        matte_source = "off"
+        return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: cached_track_missing_mattes")
 
     ext_zero_hw: np.ndarray | None = (ext_full_hw <= np.float32(0.0)) if ext_full_hw is not None else None
     if ext_zero_hw is not None:
@@ -310,26 +322,27 @@ def warp_still_image_canvas(
     inpaint_m = cv2.dilate((fg_bin > 0.5).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
     bg_plate_f32 = cv2.inpaint(ref_u8, inpaint_m * 255, 14, cv2.INPAINT_TELEA).astype(np.float32) / 255.0
 
-    tilt_rad = math.radians(shot.chest_tilt_deg)
+    canon_rest_L, canon_rest_R = get_canonical_rest()
+    tilt_rad = _tilt_rad_for_yaw(shot.chest_tilt_deg, yaw0)
     sw_map = _side_visibility_weights_for_yaw(yaw0)
     side_bases: dict[str, _SingleSideTPSBasis] = {}
     for sd in ("L", "R"):
         if sw_map[sd] > 1e-6:
-            rest_s = sim.rest_L if sd == "L" else sim.rest_R
+            rest_s = canon_rest_L if sd == "L" else canon_rest_R
             side_bases[sd] = _build_single_side_tps_basis(sd, rest_s, yaw0, tilt_rad)
 
     ox, oy = _thorax_origin_from_anchor(
         float(shot.anchor_x_px[0]),
         float(shot.anchor_y_px[0]),
         shot.anchor_type,
-        sim.rest_L,
-        sim.rest_R,
+        canon_rest_L,
+        canon_rest_R,
         sw_map,
         yaw0,
         tilt_rad,
         ppm,
     )
-    apx0, apy0 = _project_n3_apex_xy(ox, oy, sim.rest_L, sim.rest_R, sw_map, yaw0, tilt_rad, ppm)
+    apx0, apy0 = _project_n3_apex_xy(ox, oy, canon_rest_L, canon_rest_R, sw_map, yaw0, tilt_rad, ppm)
 
     th_max = float(np.max(sim.thorax_y_mm))
     ty_px = (th_max - sim.thorax_y_mm) * ppm * float(thorax_scale)
@@ -362,7 +375,11 @@ def warp_still_image_canvas(
 
         warped_subj = ref_batch[0].copy()
         sdy_f: list[float] = []
-        if ext_full_hw is not None:
+        use_bg_lock_still = bool(
+            ext_full_hw is not None
+            or (bg_lock_mode in ("external_only", "strict_interior") and matte0 is not None)
+        )
+        if use_bg_lock_still:
             built_f = _build_person_field_roi(
                 ref_batch[0],
                 side_bases,
@@ -383,6 +400,22 @@ def warp_still_image_canvas(
                 min_j_f = 1.0
             else:
                 bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built_f
+                if matte0 is not None:
+                    nat_roi_s = ext_full_hw[by0:by1, bx0:bx1] if ext_full_hw is not None else None
+                    keep_fg_s = compute_bg_lock_from_alpha_roi(
+                        matte0,
+                        bx0,
+                        by0,
+                        bx1,
+                        by1,
+                        yaw0,
+                        dx_roi=bdx,
+                        dy_roi=bdy,
+                        native_mask_roi=nat_roi_s,
+                        px_per_mm=ppm,
+                    )
+                    bdx *= keep_fg_s
+                    bdy *= keep_fg_s
                 cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _finalize_and_remap_roi(
                     ref_batch[0],
                     warped_subj,
@@ -399,11 +432,12 @@ def warp_still_image_canvas(
                     det_j_clamped=bcl,
                     profile_tear=btear,
                     signed_dy_out=sdy_f,
-                    ext_person_roi=ext_full_hw[by0:by1, bx0:bx1],
+                    ext_person_roi=(ext_full_hw[by0:by1, bx0:bx1] if ext_full_hw is not None else None),
+                    tear_ctx=(side_bases, ox, oy, ppm, yaw0),
                 )
-            assert ext_zero_hw is not None
-            warped_subj[ext_zero_hw] = ref_batch[0][ext_zero_hw]
-            cm_f[ext_zero_hw] = np.float32(0.0)
+            if ext_zero_hw is not None:
+                warped_subj[ext_zero_hw] = ref_batch[0][ext_zero_hw]
+                cm_f[ext_zero_hw] = np.float32(0.0)
         else:
             cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _warp_single_frame_float32(
                 ref_batch[0],
@@ -440,11 +474,24 @@ def warp_still_image_canvas(
             hopped_lm = cv2.warpAffine(lm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
         comp = np.clip(hopped_subj * hopped_alpha + bg_plate_f32 * (1.0 - hopped_alpha), 0.0, 1.0)
+        hopped_alpha_2d = hopped_alpha[..., 0]
+        if no_rigid_shift:
+            write_support = (hopped_cm > np.float32(1e-4)) | (np.abs(hopped_alpha_2d - fg_alpha) > np.float32(1e-4))
+            mask_val = np.maximum(hopped_cm, hopped_alpha_2d)
+        else:
+            write_support = (
+                (fg_alpha > np.float32(1e-4)) | (hopped_alpha_2d > np.float32(1e-4)) | (hopped_cm > np.float32(1e-4))
+            )
+            mask_val = np.maximum(np.maximum(hopped_cm, hopped_alpha_2d), fg_alpha)
+        if ext_zero_hw is not None and float(thorax_scale) == 0.0:
+            write_support = write_support & (~ext_zero_hw)
+        comp = np.where(write_support[..., None], comp, ref_batch[0])
+        comp_mask_f = np.where(write_support, np.clip(mask_val, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
         if ext_zero_hw is not None and float(thorax_scale) == 0.0:
             comp[ext_zero_hw] = ref_batch[0][ext_zero_hw]
-            hopped_cm[ext_zero_hw] = np.float32(0.0)
+            comp_mask_f[ext_zero_hw] = np.float32(0.0)
         out_f32[f] = comp
-        comp_masks[f] = hopped_cm
+        comp_masks[f] = comp_mask_f
         latent_masks[f] = hopped_lm
 
         if render_debug:

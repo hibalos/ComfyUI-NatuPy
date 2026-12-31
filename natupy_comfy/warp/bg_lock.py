@@ -27,6 +27,7 @@ def _compute_bg_lock_keep_roi(
     dy_roi: np.ndarray | None = None,
     is_external: bool = False,
     native_mask_roi: np.ndarray | None = None,
+    px_per_mm: float | None = None,
 ) -> np.ndarray:
     """Build smooth distance-transform foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside matte)."""
     rh, rw = y1 - y0, x1 - x0
@@ -68,25 +69,29 @@ def _compute_bg_lock_keep_roi(
             float(gc_y1 - gc_y0) / max(float(sh_g), 1.0),
         )
 
-    bg_bin_u8 = (fg_roi < 0.80).astype(np.uint8)
-    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-    if yaw_deg >= 60.0:
-        k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.7)) + 1))
+    if exact_external:
+        bg_bin_u8 = (fg_roi < 0.80).astype(np.uint8)
+        yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
+        if yaw_deg >= 60.0:
+            k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.7)) + 1))
+        else:
+            k_sz = max(7, min(11, 2 * int(math.ceil(px_step)) + 1))
+        bg_dil_u8 = cv2.dilate(bg_bin_u8, _get_ellipse_kernel(k_sz))
+        dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
     else:
-        k_sz = max(7, min(11, 2 * int(math.ceil(px_step)) + 1))
-    bg_dil_u8 = cv2.dilate(bg_bin_u8, _get_ellipse_kernel(k_sz))
-    dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
-    if dx_roi is not None and dy_roi is not None and dx_roi.size and dy_roi.size:
-        max_dx = float(np.max(np.abs(dx_roi)))
-        max_dy = float(np.max(np.abs(dy_roi)))
-        max_d = max(max_dx, max_dy, 1.0) if (math.isfinite(max_dx) and math.isfinite(max_dy)) else 4.0
+        fg_bin_u8 = (fg_roi >= 0.50).astype(np.uint8)
+        dist = cv2.distanceTransform(fg_bin_u8, cv2.DIST_L2, 5)
+
+    if px_per_mm is not None and math.isfinite(float(px_per_mm)) and float(px_per_mm) > 0.0:
+        ramp_px = float(np.clip(18.0 * float(px_per_mm), 5.0, 18.0))
     else:
-        max_d = 4.0
-    ramp_px = float(np.clip(2.2 * max_d + 8.0, 14.0, 34.0))
+        ramp_px = 14.0
     t = np.clip(dist * np.float32(1.0 / max(ramp_px, 1e-6)), np.float32(0.0), np.float32(1.0))
     keep = t * t * (np.float32(3.0) - np.float32(2.0) * t)
     if exact_external:
         keep[fg_roi <= np.float32(0.0)] = np.float32(0.0)
+    else:
+        keep[fg_roi < np.float32(0.50)] = np.float32(0.0)
     return keep
 
 
@@ -101,6 +106,7 @@ def compute_bg_lock_from_alpha_roi(
     dx_roi: np.ndarray | None = None,
     dy_roi: np.ndarray | None = None,
     native_mask_roi: np.ndarray | None = None,
+    px_per_mm: float | None = None,
 ) -> np.ndarray:
     """Compute smooth distance-transform bg_lock weight directly from a Layer-1 AlphaROI."""
     return _compute_bg_lock_keep_roi(
@@ -118,6 +124,7 @@ def compute_bg_lock_from_alpha_roi(
         dy_roi=dy_roi,
         is_external=bool(getattr(matte, "is_external", False)),
         native_mask_roi=native_mask_roi,
+        px_per_mm=px_per_mm,
     )
 
 

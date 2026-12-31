@@ -109,9 +109,15 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
         nx, ny, sh_conf = 0.5 * (bx0 + bx1), by0 + 0.22 * (by1 - by0), 0.0
 
     # ---- Boundary-safe ppm(t) ----
-    # ONLY trust spine_h = hip_y - neck_y when hip_conf >= 0.45 AND hip_y <= 0.92 * img_h
-    # so close-ups (O1_side) and zooms (final.mp4) never snap to clipped frame bottom!
-    hip_ys = [q[1] for q in (l_hip, r_hip) if q[2] >= 0.45 and q[1] <= 0.92 * float(img_h)]
+    # Trust spine_h = hip_y - neck_y when (hip_conf >= 0.45 and hip_y <= 0.92 * img_h)
+    # OR high-confidence visible hips near frame bottom (hip_conf >= 0.65 and hip_y <= 0.985 * img_h),
+    # so S1/final keep valid spine scale while low-conf clipped close-ups (O1_side) still reject!
+    hip_ys = [
+        q[1]
+        for q in (l_hip, r_hip)
+        if (q[2] >= 0.45 and q[1] <= 0.92 * float(img_h))
+        or (q[2] >= 0.65 and q[1] <= 0.985 * float(img_h))
+    ]
     spine_h = (float(np.mean(hip_ys)) - ny) if hip_ys else 0.0
     ear_ys = [q[1] for q in (l_ear, r_ear) if q[2] >= 0.25]
     head_y = nose[1] if nose[2] >= 0.25 else (float(np.mean(ear_ys)) if ear_ys else ny)
@@ -132,15 +138,28 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
     # Back-facing : subject's anatomical LEFT shoulder appears on image LEFT  -> (l_sh.x - r_sh.x) < 0
     c_yaw = 0.0
     if has_l_sh and has_r_sh:
-        c_yaw = float(np.clip((l_sh[0] - r_sh[0]) / max(320.0 * ppm, 1.0), -1.25, 1.25))
+        # Calibrated female COCO shoulder-joint span ~280 mm (not 320 mm).
+        c_yaw = float(np.clip((l_sh[0] - r_sh[0]) / max(280.0 * ppm, 1.0), -1.25, 1.25))
 
     face_front_conf = max(nose[2], l_eye[2], r_eye[2])
     s_yaw = 0.0
     nose_thr = 0.30 if person.source == "onnx_yolox_rtmpose" else 0.15
     if nose[2] >= nose_thr:
         s_yaw = float(np.clip((nose[0] - nx) / max(95.0 * ppm, 1.0), -1.25, 1.25))
-        if abs(c_yaw) < 0.22 and abs(s_yaw) > 0.15:
-            s_yaw = math.copysign(max(abs(s_yaw), 0.75), s_yaw)
+        # C1 smoothstep profile boost (replaces discontinuous 39.4° jump at |c_yaw|=0.22 / |s_yaw|=0.15).
+        w_side_boost = float(
+            (1.0 - smoothstep(abs(c_yaw), 0.15, 0.35)) * smoothstep(abs(s_yaw), 0.10, 0.25)
+        )
+        if w_side_boost > 0.0 and abs(s_yaw) > 1e-6:
+            s_boosted = math.copysign(max(abs(s_yaw), 0.75), s_yaw)
+            s_yaw = (1.0 - w_side_boost) * s_yaw + w_side_boost * s_boosted
+        # Head-turn-resistant bound: when both shoulders are visible and clearly front-facing,
+        # constrain nose-derived |s_yaw| using torso geometry and damp nose weight as c_yaw -> 1.0.
+        if has_l_sh and has_r_sh and c_yaw > 0.55:
+            s_cap = math.sqrt(max(0.0, 1.0 - min(c_yaw, 1.0) ** 2)) + 0.18
+            w_front = float(smoothstep(c_yaw, 0.55, 1.0))
+            s_bounded = math.copysign(min(abs(s_yaw), s_cap), s_yaw) if abs(s_yaw) > 1e-6 else 0.0
+            s_yaw = (1.0 - w_front) * s_yaw + w_front * (s_bounded * (1.0 - 0.55 * w_front))
     else:
         if face_front_conf < 0.30 and c_yaw < -0.15:
             c_yaw = min(c_yaw, -0.90)
@@ -174,9 +193,9 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
                 w_pose = min(w_pose, float(1.0 - smoothstep(rise_px, 0.0, 16.0 * ppm)))
 
     ax = nx
-    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~134 mm below shoulders, so N3 bust apex
-    # at ym=+14 mm lands at ny + 120 mm across photo/anime front, 3/4, side, and wide shots).
-    ay = ny + 134.0 * ppm
+    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~120 mm below shoulders;
+    # actual NatuPy model.rest["N3"].y is ~0.0 mm, ranging -1.4..+1.2 mm across 100..985 mL).
+    ay = ny + 120.0 * ppm
 
     return {
         "has_torso": has_torso,

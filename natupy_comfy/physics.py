@@ -1122,17 +1122,24 @@ def simulate_from_activity(
 
 
 def _c1_preroll_pad(arr: np.ndarray, pad_frames: int) -> np.ndarray:
-    """C1-smooth warmup pre-roll from rest into frame 0 (odd reflection + cosine ramp)."""
+    """C2-smooth warmup pre-roll from rest into frame 0 (damped linear tangent + quintic ramp).
+
+    Matches position and initial velocity at t=0 with zero reflected curvature (a(0-) = 0),
+    preventing fake reflected acceleration peaks from whipping the breast at frame 0.
+    """
     n = len(arr)
-    ramp = 0.5 * (1.0 - np.cos(np.linspace(0.0, math.pi, pad_frames)))
-    ref_n = min(n - 1, pad_frames)
-    if ref_n >= 2:
-        r_raw = 2.0 * arr[0] - arr[ref_n:0:-1]
-        if len(r_raw) < pad_frames:
-            extra = pad_frames - len(r_raw)
-            r_raw = np.concatenate([np.full(extra, r_raw[0]), r_raw])
-        return np.concatenate([arr[0] + ramp * (r_raw - arr[0]), arr])
-    return np.concatenate([np.full(pad_frames, arr[0]), arr])
+    if n < 2 or pad_frames <= 0:
+        return np.concatenate([np.full(max(0, pad_frames), arr[0], dtype=np.float64), arr])
+    if n >= 3:
+        v0 = -1.5 * float(arr[0]) + 2.0 * float(arr[1]) - 0.5 * float(arr[2])
+    else:
+        v0 = float(arr[1] - arr[0])
+    dt_back = np.arange(pad_frames, 0, -1, dtype=np.float64)
+    u = np.linspace(0.0, 1.0, pad_frames, dtype=np.float64)
+    ramp = u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+    tau = max(3.0, 0.35 * float(pad_frames))
+    pre = float(arr[0]) - v0 * dt_back * np.exp(-0.5 * (dt_back / tau) ** 2) * ramp
+    return np.concatenate([pre, arr])
 
 
 def simulate_dual_from_thorax_drives(

@@ -656,7 +656,7 @@ def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_inter
     wr = warp.warp_video_self_refine(
         frames, fps=24.0, volume_ml=743.54, condition="none",
         confirm_adult_character=True, confirm_generated_or_cg=True,
-        track=tr, roi_mode="manual", warp_mode="additive", compact_output=True, render_debug=True,
+        track=tr, roi_mode="manual", warp_mode="additive", bg_lock_mode="off", compact_output=True, render_debug=True,
     )
     assert wr.applied is True
     sdy = wr.telemetry["signed_dy_series_px"]

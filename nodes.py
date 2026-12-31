@@ -68,6 +68,10 @@ try:
 except ImportError:
     torch = None  # Allows CPU-only unit tests without torch
 
+_BG_LOCK_CHOICES: tuple[str, ...] = tuple(
+    dict.fromkeys(("auto", "external_only", "strict_interior", "off", *BG_LOCK_MODES))
+)
+
 # Sentinel distinguishing an UNCONNECTED optional lazy input from a LINKED pending input (None)
 _UNCONNECTED = object()
 
@@ -309,11 +313,11 @@ class NatuPyTrackAndAnalyze:
                 "manual_chest_x": ("FLOAT", {"default": 0.56, "min": 0.05, "max": 0.95, "step": 0.01}),
                 "manual_chest_y": ("FLOAT", {"default": 0.74, "min": 0.05, "max": 0.95, "step": 0.01}),
                 "manual_px_per_mm": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
-                "chest_tilt_deg": ("FLOAT", {"default": -12.0, "min": -35.0, "max": 35.0, "step": 1.0}),
+                "chest_tilt_deg": ("FLOAT", {"default": 0.0, "min": -35.0, "max": 35.0, "step": 1.0}),
                 "render_debug": ("BOOLEAN", {"default": False}),
                 "track_all_people": ("BOOLEAN", {"default": False}),
                 "person_mask": ("MASK",),
-                "bg_lock_mode": (list(BG_LOCK_MODES), {"default": "auto"}),
+                "bg_lock_mode": (list(_BG_LOCK_CHOICES), {"default": "auto"}),
             },
         }
 
@@ -331,7 +335,7 @@ class NatuPyTrackAndAnalyze:
         manual_chest_x: float = 0.56,
         manual_chest_y: float = 0.74,
         manual_px_per_mm: float = 0.0,
-        chest_tilt_deg: float = -12.0,
+        chest_tilt_deg: float = 0.0,
         render_debug: bool = False,
         track_all_people: bool = False,
         person_mask: Any = None,
@@ -608,12 +612,12 @@ class NatuPyPhysicsWarpV2V:
                 "manual_chest_x": ("FLOAT", {"default": 0.56, "min": 0.05, "max": 0.95, "step": 0.01}),
                 "manual_chest_y": ("FLOAT", {"default": 0.74, "min": 0.05, "max": 0.95, "step": 0.01}),
                 "manual_px_per_mm": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 4.0, "step": 0.05}),
-                "chest_tilt_deg": ("FLOAT", {"default": -12.0, "min": -35.0, "max": 35.0, "step": 1.0}),
+                "chest_tilt_deg": ("FLOAT", {"default": 0.0, "min": -35.0, "max": 35.0, "step": 1.0}),
                 "render_debug": ("BOOLEAN", {"default": False}),
                 "multi_person_mode": (list(MULTI_PERSON_MODES), {"default": "skip_if_multiple"}),
                 "per_track_volumes_json": ("STRING", {"default": "", "multiline": False}),
                 "person_mask": ("MASK",),
-                "bg_lock_mode": (list(BG_LOCK_MODES), {"default": "auto"}),
+                "bg_lock_mode": (list(_BG_LOCK_CHOICES), {"default": "auto"}),
             },
         }
 
@@ -648,7 +652,7 @@ class NatuPyPhysicsWarpV2V:
         manual_chest_x: float = 0.56,
         manual_chest_y: float = 0.74,
         manual_px_per_mm: float = 0.0,
-        chest_tilt_deg: float = -12.0,
+        chest_tilt_deg: float = 0.0,
         render_debug: bool = False,
         multi_person_mode: str = "skip_if_multiple",
         per_track_volumes_json: str = "",

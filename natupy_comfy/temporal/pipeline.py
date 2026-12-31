@@ -74,7 +74,7 @@ def _trim_process_heap() -> None:
 
 _ELLIPSE_3X3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-BG_LOCK_MODES: tuple[str, ...] = ("auto", "external_only", "off")
+BG_LOCK_MODES: tuple[str, ...] = ("auto", "external_only", "strict_interior", "off")
 
 
 @dataclass
@@ -402,12 +402,23 @@ def _build_track_from_obs(
         med_yaw = float(np.median(np.unwrap(yaw_rad)))
         rep_view = yaw_to_view_label(med_yaw)
 
-    tilt_deg = float(chest_tilt_deg) if abs(math.degrees(float(np.median(yaw_rad)))) >= 55.0 else 0.0
+    tilt_deg = float(chest_tilt_deg)
+
+    # Re-anchor thorax_midline observations with shot-consistent median px_per_mm (ny_t + 120.0 * ppm_shot)
+    # so per-frame ppm(t) flicker never causes vertical origin bobbing.
+    def _obs_anchor_xy(obs: PersonObs) -> tuple[float, float]:
+        ax_o, ay_o = float(obs.torso_xy[0]), float(obs.torso_xy[1])
+        if obs.anchor_type == "thorax_midline":
+            obs_ppm = float(obs.native_px_per_mm if obs.native_px_per_mm > 0.0 else obs.px_per_mm)
+            ny_o = ay_o - 120.0 * obs_ppm
+            ay_o = ny_o + 120.0 * px_per_mm
+        return (ax_o, ay_o)
 
     # Seed anchor coordinates
     first_obs = valid_obs[0]
-    anchor_x = np.full(n, float(first_obs.torso_xy[0]), dtype=np.float64)
-    anchor_y = np.full(n, float(first_obs.torso_xy[1]), dtype=np.float64)
+    first_ax, first_ay = _obs_anchor_xy(first_obs)
+    anchor_x = np.full(n, first_ax, dtype=np.float64)
+    anchor_y = np.full(n, first_ay, dtype=np.float64)
     subj_vx = np.zeros(n, dtype=np.float64)
     subj_vy = np.zeros(n, dtype=np.float64)
     cam_dx = np.zeros(n, dtype=np.float64)
@@ -418,9 +429,10 @@ def _build_track_from_obs(
 
     def _upper_sternum_box_px(ax: float, ay: float, yt: float) -> tuple[int, int, int, int]:
         cx = ax + (35.0 * math.sin(yt) * px_per_mm if anchor_type == "thorax_midline" else 0.0)
-        cy = ay - 45.0 * px_per_mm
+        # Span strictly [ny - 15*ppm, ny + 85*ppm] (above N3 at ny + 120*ppm) to avoid double-counting bust motion.
+        cy = ay - 85.0 * px_per_mm
         rx = max(24.0, 120.0 * px_per_mm)
-        ry = max(24.0, 100.0 * px_per_mm)
+        ry = max(12.0, 50.0 * px_per_mm)
         x0 = max(0, min(w - 1, int(round(cx - rx))))
         y0 = max(0, min(h - 1, int(round(cy - ry))))
         x1 = max(x0 + 4, min(w, int(round(cx + rx))))
@@ -433,7 +445,7 @@ def _build_track_from_obs(
             y1 = min(h, y0 + 24)
         return (x0, y0, x1, y1)
 
-    thorax_roi_f0 = _upper_sternum_box_px(first_obs.torso_xy[0], first_obs.torso_xy[1], float(yaw_rad[0]))
+    thorax_roi_f0 = _upper_sternum_box_px(first_ax, first_ay, float(yaw_rad[0]))
 
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
 
@@ -567,11 +579,11 @@ def _build_track_from_obs(
 
         # Use direct pose observation whenever present on non-manual tracks; DIS bridges 1f blips / single-frame pose
         if selected_obs[t] is not None and det_method != "manual":
-            cur_x = float(selected_obs[t].torso_xy[0])
-            cur_y = float(selected_obs[t].torso_xy[1])
+            cur_x, cur_y = _obs_anchor_xy(selected_obs[t])
             if selected_obs[t - 1] is not None and strong_count < 12:
-                subj_vx[t] = cur_x - float(selected_obs[t - 1].torso_xy[0])
-                subj_vy[t] = cur_y - float(selected_obs[t - 1].torso_xy[1])
+                prev_ax, prev_ay = _obs_anchor_xy(selected_obs[t - 1])
+                subj_vx[t] = cur_x - prev_ax
+                subj_vy[t] = cur_y - prev_ay
         else:
             cur_x += vx
             cur_y += vy
@@ -989,10 +1001,10 @@ def _build_track_from_obs(
                 last_valid_matte = (obs_t.person_matte, float(anchor_x[t]), float(anchor_y[t]))
             elif seg_provider is not None and (det_method == "manual" or is_single_frame_pose):
                 bb = manual_chest_bbox(anchor_x[t], anchor_y[t], px_per_mm, w, h) if det_method == "manual" else (
-                    first_obs.bbox[0] + (anchor_x[t] - first_obs.torso_xy[0]),
-                    first_obs.bbox[1] + (anchor_y[t] - first_obs.torso_xy[1]),
-                    first_obs.bbox[2] + (anchor_x[t] - first_obs.torso_xy[0]),
-                    first_obs.bbox[3] + (anchor_y[t] - first_obs.torso_xy[1]),
+                    first_obs.bbox[0] + (anchor_x[t] - first_ax),
+                    first_obs.bbox[1] + (anchor_y[t] - first_ay),
+                    first_obs.bbox[2] + (anchor_x[t] - first_ax),
+                    first_obs.bbox[3] + (anchor_y[t] - first_ay),
                 )
                 bb_c = (
                     max(0.0, float(bb[0])),
@@ -1008,10 +1020,18 @@ def _build_track_from_obs(
                 prev_m, pax, pay = last_valid_matte
                 person_mattes[t] = prev_m.shifted(int(round(anchor_x[t] - pax)), int(round(anchor_y[t] - pay)))
 
+    # Initialize frame-0 flow cleanly (no artificial 0 -> v[1] startup step kink before cumsum/cadence)
+    if n >= 2:
+        subj_vx[0] = subj_vx[1]
+        subj_vy[0] = subj_vy[1]
+
     # Camera compensation + corroborated RANSAC spike/gap repair
     use_ransac_comp = bool(camera_stabilize and (float(np.mean(ransac_valid)) if n > 1 else 0.0) >= 0.60 and n > 1)
     if use_ransac_comp:
         repair_camera_steps(cam_dx, cam_dy, subj_vx, subj_vy, ransac_valid)
+        if n >= 2:
+            cam_dx[0] = cam_dx[1]
+            cam_dy[0] = cam_dy[1]
 
     # Foreground stepped animation cadence detection & continuous drive reconstruction
     step_px_cad = np.hypot(subj_vx - cam_dx, subj_vy - cam_dy) if use_ransac_comp else np.hypot(subj_vx, subj_vy)
@@ -1027,6 +1047,8 @@ def _build_track_from_obs(
         comp_method = "disabled"
         drive_x_px = np.cumsum(subj_vx)
         drive_y_px = np.cumsum(subj_vy)
+        drive_x_px = drive_x_px - drive_x_px[0]
+        drive_y_px = drive_y_px - drive_y_px[0]
         if has_stepped_interp:
             drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
             drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
@@ -1035,6 +1057,8 @@ def _build_track_from_obs(
         comp_method = "ransac_similarity"
         drive_x_px = np.cumsum(subj_vx - cam_dx)
         drive_y_px = np.cumsum(subj_vy - cam_dy)
+        drive_x_px = drive_x_px - drive_x_px[0]
+        drive_y_px = drive_y_px - drive_y_px[0]
         if has_stepped_interp:
             drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
             drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
@@ -1054,6 +1078,8 @@ def _build_track_from_obs(
         comp_method = "bandpass_fallback"
         raw_x = np.cumsum(subj_vx)
         raw_y = np.cumsum(subj_vy)
+        raw_x = raw_x - raw_x[0]
+        raw_y = raw_y - raw_y[0]
         if has_stepped_interp:
             raw_x = np.interp(all_t_c, act_f, raw_x[active_idx])
             raw_y = np.interp(all_t_c, act_f, raw_y[active_idx])
@@ -1069,6 +1095,126 @@ def _build_track_from_obs(
     drive_y_m = (-drive_y_px / max(px_per_mm, 1e-4)) * 0.001
     drive_z_m = np.zeros(n, dtype=np.float64)
     observed_rel_y_px = zero_phase_bandpass(obs_rel_y_cum, fps, 0.8, 4.5) if n >= 6 else obs_rel_y_cum
+
+    # Bounded, temporally smoothed, volume-independent anterior contour registration on side / 3-4 views.
+    # Strictly runs AFTER rigid upper-thorax drive_x_m/drive_y_m computation so bust bounce never enters thorax drive!
+    if anchor_type == "thorax_midline" and n >= 1:
+        w_ant_arr = np.zeros(n, dtype=np.float64)
+        dx_ant_raw = np.full(n, np.nan, dtype=np.float64)
+        dy_ant_raw = np.full(n, np.nan, dtype=np.float64)
+        for lt in range(n):
+            m_roi = person_mattes[lt]
+            if m_roi is None or m_roi.mask_f32.size == 0 or not bool(np.all(np.isfinite(m_roi.mask_f32))):
+                continue
+            yt = float(yaw_rad[lt])
+            abs_yaw_deg = abs(math.degrees(math.atan2(math.sin(yt), math.cos(yt))))
+            if not (40.0 < abs_yaw_deg < 105.0):
+                continue
+            w_ant = float(smoothstep(abs_yaw_deg, 40.0, 65.0) * (1.0 - smoothstep(abs_yaw_deg, 95.0, 105.0)))
+            if w_ant <= 1e-4:
+                continue
+            ax_base = float(anchor_x[lt])
+            ay_base = float(anchor_y[lt])
+            ny_t = ay_base - 120.0 * px_per_mm
+            by0 = max(0, int(round(ny_t + 70.0 * px_per_mm)))
+            by1 = min(h, int(round(ny_t + 165.0 * px_per_mm)))
+            if by1 - by0 < 4:
+                continue
+            mx0 = max(0, min(w, int(m_roi.x0)))
+            my0 = max(0, min(h, int(m_roi.y0)))
+            mx1 = max(mx0, min(w, int(m_roi.x1)))
+            my1 = max(my0, min(h, int(m_roi.y1)))
+            iy0 = max(by0, my0)
+            iy1 = min(by1, my1)
+            if iy1 - iy0 < 4 or mx1 - mx0 < 4:
+                continue
+            # Sample the vertical chest band from m_roi.mask_f32 into full-frame pixel coords
+            mh, mw = m_roi.mask_f32.shape[:2]
+            roi_h = max(1.0, float(m_roi.y1 - m_roi.y0))
+            roi_w = max(1.0, float(m_roi.x1 - m_roi.x0))
+            src_y0 = max(0, min(mh - 1, int(math.floor((iy0 - m_roi.y0) * mh / roi_h))))
+            src_y1 = max(src_y0 + 1, min(mh, int(math.ceil((iy1 - m_roi.y0) * mh / roi_h))))
+            src_x0 = max(0, min(mw - 1, int(math.floor((mx0 - m_roi.x0) * mw / roi_w))))
+            src_x1 = max(src_x0 + 1, min(mw, int(math.ceil((mx1 - m_roi.x0) * mw / roi_w))))
+            sub_m = m_roi.mask_f32[src_y0:src_y1, src_x0:src_x1]
+            if sub_m.size == 0:
+                continue
+            band_alpha = cv2.resize(sub_m, (mx1 - mx0, iy1 - iy0), interpolation=cv2.INTER_LINEAR)
+            fg_band = band_alpha > 0.50
+            # Subtract occlusion mask (occ > 0.35) so raised arms/hands are ignored
+            if has_occ_frame[lt]:
+                if use_sparse_occ:
+                    p_occ = shot_occ_patches[lt]
+                    if p_occ is not None:
+                        px0, py0, px1, py1, p_arr = p_occ
+                        ox0, oy0 = max(mx0, px0), max(iy0, py0)
+                        ox1, oy1 = min(mx1, px1), min(iy1, py1)
+                        if ox1 > ox0 and oy1 > oy0:
+                            occ_sub = p_arr[oy0 - py0 : oy1 - py0, ox0 - px0 : ox1 - px0]
+                            occ_thr = 90 if occ_sub.dtype == np.uint8 else 0.35
+                            fg_band[oy0 - iy0 : oy1 - iy0, ox0 - mx0 : ox1 - mx0] &= occ_sub <= occ_thr
+                elif shot_occ.size > 0:
+                    occ_sub = shot_occ[lt, iy0:iy1, mx0:mx1]
+                    occ_thr = 90 if (compact_occ and occ_sub.dtype == np.uint8) else 0.35
+                    fg_band &= occ_sub <= occ_thr
+            if not bool(fg_band.any()):
+                continue
+            dir_x = 1.0 if math.sin(yt) >= 0.0 else -1.0
+            row_xs: list[float] = []
+            row_ys: list[float] = []
+            for r_idx in range(fg_band.shape[0]):
+                nz = np.flatnonzero(fg_band[r_idx])
+                if nz.size == 0:
+                    continue
+                x_ext = float(mx0 + (int(nz[-1]) if dir_x > 0.0 else int(nz[0])))
+                row_xs.append(x_ext)
+                row_ys.append(float(iy0 + r_idx))
+            if len(row_xs) < 4:
+                continue
+            rx_arr = np.asarray(row_xs, dtype=np.float64)
+            ry_arr = np.asarray(row_ys, dtype=np.float64)
+            x_sil = dir_x * float(np.percentile(dir_x * rx_arr, 95))
+            apex_mask = np.abs(rx_arr - x_sil) <= 3.0
+            if bool(apex_mask.any()):
+                y_sil_apex = float(np.mean(ry_arr[apex_mask]))
+            else:
+                y_sil_apex = float(ry_arr[int(np.argmin(np.abs(rx_arr - x_sil)))])
+            # Canonical volume-independent N3 reference (534.21 mL none: |x|=104.0 mm, z=118.4 mm)
+            x_n3 = -dir_x * 104.0
+            z_n3 = 118.4
+            u_n3_canon = x_n3 * math.cos(yt) + z_n3 * math.sin(yt)
+            raw_dx = (x_sil - (u_n3_canon + dir_x * 4.0) * px_per_mm) - ax_base
+            clamped_fwd = float(np.clip(dir_x * raw_dx, 20.0 * px_per_mm, 115.0 * px_per_mm))
+            dx_ant_raw[lt] = dir_x * clamped_fwd
+            dy_ant_raw[lt] = float(np.clip(y_sil_apex - ay_base, -35.0 * px_per_mm, 35.0 * px_per_mm))
+            w_ant_arr[lt] = w_ant
+
+        valid_ant = np.flatnonzero(np.isfinite(dx_ant_raw))
+        if valid_ant.size > 0:
+            v_dx = dx_ant_raw[valid_ant]
+            v_dy = dy_ant_raw[valid_ant]
+            if valid_ant.size >= 3:
+                # Temporal median smoothing (window up to 11 valid frames) -> zero jitter, preserves real lean
+                win_ant = min(11, int(valid_ant.size) if valid_ant.size % 2 == 1 else int(valid_ant.size) - 1)
+                half_ant = win_ant // 2
+                pad_dx = np.pad(v_dx, half_ant, mode="edge")
+                pad_dy = np.pad(v_dy, half_ant, mode="edge")
+                sm_dx = np.array([float(np.median(pad_dx[i : i + win_ant])) for i in range(valid_ant.size)], dtype=np.float64)
+                sm_dy = np.array([float(np.median(pad_dy[i : i + win_ant])) for i in range(valid_ant.size)], dtype=np.float64)
+            else:
+                med_dx = float(np.median(v_dx))
+                med_dy = float(np.median(v_dy))
+                sm_dx = np.full(valid_ant.size, med_dx, dtype=np.float64)
+                sm_dy = np.full(valid_ant.size, med_dy, dtype=np.float64)
+            # Interpolate smoothly across short masked/occluded gaps for frames with w_ant > 0
+            all_t_ant = np.arange(n, dtype=np.float64)
+            va_f = valid_ant.astype(np.float64)
+            dx_ant_all = np.interp(all_t_ant, va_f, sm_dx)
+            dy_ant_all = np.interp(all_t_ant, va_f, sm_dy)
+            for lt in range(n):
+                if w_ant_arr[lt] > 0.0:
+                    anchor_x[lt] += w_ant_arr[lt] * dx_ant_all[lt]
+                    anchor_y[lt] += w_ant_arr[lt] * dy_ant_all[lt]
 
     occ_coverage, is_quasi_static = compute_occ_metrics_for_shot(
         shot_occ,
@@ -1679,7 +1825,7 @@ def analyze_video_track(
     manual_chest_x: float = 0.56,
     manual_chest_y: float = 0.74,
     manual_px_per_mm: float = 0.0,
-    chest_tilt_deg: float = -12.0,
+    chest_tilt_deg: float = 0.0,
     render_debug: bool = False,
     analyze_all_people: bool = False,
     compact_output: bool = False,
@@ -1789,8 +1935,8 @@ def analyze_video_track(
             frames_u8[fi] = np.clip(np.rint(np.clip(raw[fi, ..., :3], 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
 
     shot_bounds = detect_shot_cuts(frames_u8)
-    want_onnx_seg = bool(ext_person is None and bg_lock_mode == "auto")
-    matte_required = bool(bg_lock_mode != "off" and (ext_person is not None or bg_lock_mode == "auto"))
+    want_onnx_seg = bool(ext_person is None and bg_lock_mode in ("auto", "strict_interior"))
+    matte_required = bool(bg_lock_mode != "off" and (ext_person is not None or bg_lock_mode in ("auto", "strict_interior")))
 
     def _lazy_seg_factory() -> Any:
         from ..perception.onnx_cpu import PPHumanSegRoi
@@ -1920,7 +2066,7 @@ def analyze_video_track(
                 assert shared_backend is not None
                 perceptions = shared_backend.perceive_shot(
                     shot_u8,
-                    run_segmentation=(bg_lock_mode == "auto" and ext_p_shot is None),
+                    run_segmentation=(bg_lock_mode in ("auto", "strict_interior") and ext_p_shot is None),
                     external_person_mask=ext_p_shot,
                 )
                 is_single_f = False

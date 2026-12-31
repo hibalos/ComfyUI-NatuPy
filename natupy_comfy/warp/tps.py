@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from dataclasses import dataclass, field
 
 import cv2
@@ -14,6 +15,122 @@ _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _ELLIPSE_7X7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 _ELLIPSE_9X9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 _ELLIPSE_CACHE: dict[int, np.ndarray] = {5: _ELLIPSE_5X5, 7: _ELLIPSE_7X7, 9: _ELLIPSE_9X9}
+_CANONICAL_REST_LOCK = threading.Lock()
+_CANONICAL_REST_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
+
+
+def get_canonical_rest() -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]:
+    """Return cached volume- & condition-independent canonical rest geometry (534.21 mL, condition='none')."""
+    with _CANONICAL_REST_LOCK:
+        if "L" not in _CANONICAL_REST_CACHE or "R" not in _CANONICAL_REST_CACHE:
+            from ..physics import _import_natupy
+
+            natupy = _import_natupy()
+            for sd in ("L", "R"):
+                m = natupy.SwayModel(534.21, "none", adult=True, side=sd, softness=1.0, damping=1.0)
+                _CANONICAL_REST_CACHE[sd] = {
+                    pt: (float(m.rest[pt][0]), float(m.rest[pt][1]), float(m.rest[pt][2]))
+                    for pt in MOVING_CONTROL_POINTS
+                }
+        return (dict(_CANONICAL_REST_CACHE["L"]), dict(_CANONICAL_REST_CACHE["R"]))
+
+
+def _bilinear_sample_2d(arr: np.ndarray, lx: float, ly: float) -> float:
+    h, w = arr.shape[:2]
+    if h == 0 or w == 0:
+        return 0.0
+    cx = max(0.0, min(float(w - 1), lx))
+    cy = max(0.0, min(float(h - 1), ly))
+    x0 = int(math.floor(cx))
+    y0 = int(math.floor(cy))
+    x1 = min(w - 1, x0 + 1)
+    y1 = min(h - 1, y0 + 1)
+    fx = cx - x0
+    fy = cy - y0
+    v00 = float(arr[y0, x0])
+    v10 = float(arr[y0, x1])
+    v01 = float(arr[y1, x0])
+    v11 = float(arr[y1, x1])
+    return (v00 * (1.0 - fx) + v10 * fx) * (1.0 - fy) + (v01 * (1.0 - fx) + v11 * fx) * fy
+
+
+def solve_rendered_n3_displacement(
+    ref_x: float,
+    ref_y: float,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    dx_roi: np.ndarray,
+    dy_roi: np.ndarray,
+) -> tuple[float, float, bool]:
+    """Solve q = ref + D_inv(q) via 16 damped steps to recover rendered forward (dx_n3, dy_n3, valid)."""
+    rh, rw = y1 - y0, x1 - x0
+    if rh <= 0 or rw <= 0 or dx_roi.shape != (rh, rw) or dy_roi.shape != (rh, rw):
+        return (0.0, 0.0, False)
+    rx = float(ref_x) - float(x0)
+    ry = float(ref_y) - float(y0)
+    if not (0.0 <= rx <= float(rw - 1) and 0.0 <= ry <= float(rh - 1)):
+        return (0.0, 0.0, False)
+    qx, qy = rx, ry
+    for _ in range(16):
+        d_x = _bilinear_sample_2d(dx_roi, qx, qy)
+        d_y = _bilinear_sample_2d(dy_roi, qx, qy)
+        if not (math.isfinite(d_x) and math.isfinite(d_y)):
+            return (0.0, 0.0, False)
+        tx = max(0.0, min(float(rw - 1), rx + d_x))
+        ty = max(0.0, min(float(rh - 1), ry + d_y))
+        nx = 0.5 * qx + 0.5 * tx
+        ny = 0.5 * qy + 0.5 * ty
+        if max(abs(nx - qx), abs(ny - qy)) < 0.01:
+            qx, qy = nx, ny
+            break
+        qx, qy = nx, ny
+    dx_n3 = qx - rx
+    dy_n3 = qy - ry
+    return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
+
+
+def evaluate_rendered_n3_lobes(
+    ox: float,
+    oy: float,
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    side_weights: dict[str, float],
+    yaw_rad: float,
+    tilt_rad: float,
+    px_per_mm: float,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    dx_roi: np.ndarray,
+    dy_roi: np.ndarray,
+    *,
+    x_scale: float = 1.0,
+) -> tuple[float, float, float, float, bool]:
+    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking dominant lobe on front views."""
+    w_L = float(side_weights.get("L", 0.0))
+    w_R = float(side_weights.get("R", 0.0))
+    if w_L > 0.25 and w_R > 0.25:
+        lx, ly = _project_n3_apex_xy(ox, oy, rest_L, rest_R, {"L": 1.0, "R": 0.0}, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+        rx, ry = _project_n3_apex_xy(ox, oy, rest_L, rest_R, {"L": 0.0, "R": 1.0}, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+        ldx, ldy, l_ok = solve_rendered_n3_displacement(lx, ly, x0, y0, x1, y1, dx_roi, dy_roi)
+        rdx, rdy, r_ok = solve_rendered_n3_displacement(rx, ry, x0, y0, x1, y1, dx_roi, dy_roi)
+        if l_ok and r_ok:
+            lmag = math.hypot(ldx, ldy)
+            rmag = math.hypot(rdx, rdy)
+            if lmag >= rmag:
+                return (lx, ly, ldx, ldy, True)
+            return (rx, ry, rdx, rdy, True)
+        if l_ok:
+            return (lx, ly, ldx, ldy, True)
+        if r_ok:
+            return (rx, ry, rdx, rdy, True)
+        return (0.5 * (lx + rx), 0.5 * (ly + ry), 0.0, 0.0, False)
+    ax, ay = _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+    dx_n3, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx_roi, dy_roi)
+    return (ax, ay, dx_n3, dy_n3, ok)
 
 
 def _get_ellipse_kernel(k_sz: int) -> np.ndarray:

@@ -48,6 +48,12 @@ def estimate_high_freq_noise_px(
             return float(math.hypot(float(np.std(hx[sl])), float(np.std(hy[sl]))))
         except ValueError:
             pass
+    if n >= 6:
+        d3x = np.diff(dx, n=3)
+        d3y = np.diff(dy, n=3)
+        sx = float(np.median(np.abs(d3x))) / (0.6745 * math.sqrt(20.0)) if len(d3x) else 0.0
+        sy = float(np.median(np.abs(d3y))) / (0.6745 * math.sqrt(20.0)) if len(d3y) else 0.0
+        return float(math.hypot(sx, sy))
     d2x = np.diff(dx, n=2)
     d2y = np.diff(dy, n=2)
     sx = float(np.median(np.abs(d2x))) / (0.6745 * math.sqrt(6.0)) if len(d2x) else 0.0

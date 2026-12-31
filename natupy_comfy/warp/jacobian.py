@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 
+import cv2
 import numpy as np
+
+_ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
 
 def _fast_grad_1px(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -96,20 +99,105 @@ def compute_pixel_det_j_min(dx_roi: np.ndarray, dy_roi: np.ndarray) -> float:
     return _finite_min(m_4, m_cen)
 
 
-def _clamp_pixel_det_j_roi(
+def _try_localized_border_damping(
+    dx: np.ndarray,
+    dy: np.ndarray,
+    *,
+    floor: float = 0.20,
+    target: float = 0.205,
+) -> tuple[np.ndarray, np.ndarray, bool, float]:
+    """Damp localized det J violations (<= 12% of active ROI pixels) with up to 4 smooth passes."""
+    h, w = dx.shape[:2]
+    active_mask = (dx * dx + dy * dy) > np.float32(1e-6)
+    active_cnt = int(active_mask.sum())
+    if active_cnt == 0 or h < 3 or w < 3:
+        return (dx, dy, False, float("nan"))
+
+    orig_zero = (dx == np.float32(0.0)) & (dy == np.float32(0.0))
+    dx_cur = dx.copy()
+    dy_cur = dy.copy()
+    one = np.float32(1.0)
+    chk_thr = np.float32(target + 0.005)
+    g_mins = (0.60, 0.48, 0.40, 0.35)
+    ramps = (14.0, 15.0, 16.0, 18.0)
+    any_modified = False
+
+    for p in range(4):
+        ux_all = dx_cur[:, 1:] - dx_cur[:, :-1]
+        uy_all = dx_cur[1:, :] - dx_cur[:-1, :]
+        vx_all = dy_cur[:, 1:] - dy_cur[:, :-1]
+        vy_all = dy_cur[1:, :] - dy_cur[:-1, :]
+        uy_c, ux_c = _fast_grad_1px(dx_cur)
+        vy_c, vx_c = _fast_grad_1px(dy_cur)
+
+        om_x = one - ux_all
+        om_y = one - vy_all
+        bad_cell = (
+            ((om_x[:-1, :] * om_y[:, :-1] - uy_all[:, :-1] * vx_all[:-1, :]) < chk_thr)
+            | ((om_x[:-1, :] * om_y[:, 1:] - uy_all[:, 1:] * vx_all[:-1, :]) < chk_thr)
+            | ((om_x[1:, :] * om_y[:, :-1] - uy_all[:, :-1] * vx_all[1:, :]) < chk_thr)
+            | ((om_x[1:, :] * om_y[:, 1:] - uy_all[:, 1:] * vx_all[1:, :]) < chk_thr)
+        )
+        det_c = (one - ux_c) * (one - vy_c) - uy_c * vx_c
+        bad_px = det_c < chk_thr
+        bad_px[:-1, :-1] |= bad_cell
+        bad_px[:-1, 1:] |= bad_cell
+        bad_px[1:, :-1] |= bad_cell
+        bad_px[1:, 1:] |= bad_cell
+
+        bad_cnt = int(bad_px.sum())
+        if bad_cnt == 0:
+            break
+        if p == 0 and (float(bad_cnt) / float(active_cnt)) > 0.12:
+            return (dx, dy, False, float("nan"))
+
+        bad_dil = cv2.dilate(bad_px.astype(np.uint8), _ELLIPSE_5X5)
+        if not (bad_dil == 0).any():
+            return (dx, dy, False, float("nan"))
+        dist = cv2.distanceTransform((bad_dil == 0).astype(np.uint8), cv2.DIST_L2, 5)
+        t = np.clip(dist * np.float32(1.0 / ramps[p]), np.float32(0.0), np.float32(1.0))
+        s = t * t * (np.float32(3.0) - np.float32(2.0) * t)
+        g_min = np.float32(g_mins[p])
+        g = g_min + (one - g_min) * s
+        band_w = (one - s) * np.float32(0.5)
+
+        dx_loc = dx_cur * g
+        dy_loc = dy_cur * g
+        dx_sm = cv2.GaussianBlur(dx_loc, (0, 0), sigmaX=1.2, sigmaY=1.2)
+        dy_sm = cv2.GaussianBlur(dy_loc, (0, 0), sigmaX=1.2, sigmaY=1.2)
+        dx_cur = np.where(orig_zero, np.float32(0.0), dx_loc * (one - band_w) + dx_sm * band_w).astype(np.float32)
+        dy_cur = np.where(orig_zero, np.float32(0.0), dy_loc * (one - band_w) + dy_sm * band_w).astype(np.float32)
+        any_modified = True
+
+        min_j_32 = compute_pixel_det_j_min(dx_cur, dy_cur)
+        if math.isfinite(min_j_32) and min_j_32 >= floor:
+            min_j_64 = compute_pixel_det_j_min(dx_cur.astype(np.float64), dy_cur.astype(np.float64))
+            if math.isfinite(min_j_64) and min_j_64 >= floor:
+                return (dx_cur, dy_cur, True, _finite_min(min_j_32, min_j_64))
+
+    if any_modified:
+        min_j_32 = compute_pixel_det_j_min(dx_cur, dy_cur)
+        if math.isfinite(min_j_32) and min_j_32 >= floor:
+            min_j_64 = compute_pixel_det_j_min(dx_cur.astype(np.float64), dy_cur.astype(np.float64))
+            if math.isfinite(min_j_64) and min_j_64 >= floor:
+                return (dx_cur, dy_cur, True, _finite_min(min_j_32, min_j_64))
+    return (dx, dy, False, float("nan"))
+
+
+def _clamp_pixel_det_j_roi_with_status(
     dx_roi: np.ndarray,
     dy_roi: np.ndarray,
     *,
     floor: float = 0.20,
     target: float = 0.205,
-) -> tuple[np.ndarray, np.ndarray, bool, float]:
-    """Single-pass 4-corner + central det J check with exact closed-form quadratic clamper & float32/64 verification."""
+) -> tuple[np.ndarray, np.ndarray, bool, float, bool]:
+    """Single-pass 4-corner + central det J check with localized border damping, quadratic s_best & zero-fallback flag."""
     if not (np.isfinite(dx_roi).all() and np.isfinite(dy_roi).all()):
         z = np.zeros(dx_roi.shape, dtype=np.float32)
-        return (z, z.copy(), True, 1.0)
+        return (z, z.copy(), True, 1.0, True)
     h, w = dx_roi.shape[:2]
     if h < 3 or w < 3:
-        return (dx_roi, dy_roi, False, 1.0)
+        return (dx_roi, dy_roi, False, 1.0, False)
     dx = dx_roi.astype(np.float32, copy=False)
     dy = dy_roi.astype(np.float32, copy=False)
 
@@ -156,10 +244,16 @@ def _clamp_pixel_det_j_roi(
         max_abs_disp = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
         err_bound = (128.0 * (2.0**-24)) * ((1.0 + max_abs_disp) ** 2) if max_abs_disp < 1e6 else float("inf")
         if math.isfinite(err_bound) and (min_j - err_bound) >= floor:
-            return (dx_roi, dy_roi, False, min_j)
+            return (dx_roi, dy_roi, False, min_j, False)
         min_j_64 = compute_pixel_det_j_min(dx.astype(np.float64), dy.astype(np.float64))
         if math.isfinite(min_j_64) and min_j_64 >= floor:
-            return (dx_roi, dy_roi, False, _finite_min(min_j, min_j_64))
+            return (dx_roi, dy_roi, False, _finite_min(min_j, min_j_64), False)
+
+    # Fast localized border damping BEFORE falling back to global s_best scaling
+    if math.isfinite(min_j):
+        dx_loc, dy_loc, loc_ok, loc_min_j = _try_localized_border_damping(dx, dy, floor=floor, target=target)
+        if loc_ok and math.isfinite(loc_min_j) and loc_min_j >= floor:
+            return (dx_loc, dy_loc, True, loc_min_j, False)
 
     c = 1.0 - float(target)
     s_best = 1.0
@@ -221,8 +315,22 @@ def _clamp_pixel_det_j_roi(
     if not (math.isfinite(min_j_after) and min_j_after >= floor):
         dx_s = np.zeros_like(dx)
         dy_s = np.zeros_like(dy)
-        min_j_after = 1.0
-    return (dx_s, dy_s, True, min_j_after)
+        return (dx_s, dy_s, True, 1.0, True)
+    return (dx_s, dy_s, True, min_j_after, False)
+
+
+def _clamp_pixel_det_j_roi(
+    dx_roi: np.ndarray,
+    dy_roi: np.ndarray,
+    *,
+    floor: float = 0.20,
+    target: float = 0.205,
+) -> tuple[np.ndarray, np.ndarray, bool, float]:
+    """Single-pass 4-corner + central det J check with exact closed-form quadratic clamper & float32/64 verification."""
+    dx_out, dy_out, clamped, min_j, _ = _clamp_pixel_det_j_roi_with_status(
+        dx_roi, dy_roi, floor=floor, target=target
+    )
+    return (dx_out, dy_out, clamped, min_j)
 
 
 def _min_inv_jacobian_coarse(du: np.ndarray, dv: np.ndarray, step_u: float, step_v: float) -> tuple[float, np.ndarray]:
@@ -253,7 +361,27 @@ def _min_inv_jacobian_coarse(du: np.ndarray, dv: np.ndarray, step_u: float, step
 
 
 def _min_fwd_jacobian_coarse(du: np.ndarray, dv: np.ndarray, step_u: float, step_v: float) -> float:
-    ddu_dv, ddu_du = _fast_grad_step(du, step_v, step_u)
-    ddv_dv, ddv_du = _fast_grad_step(dv, step_v, step_u)
-    det_j = (1.0 + ddu_du) * (1.0 + ddv_dv) - ddu_dv * ddv_du
-    return float(np.min(det_j))
+    """Coarse-grid forward Jacobian checking all 4 corners + central differences."""
+    inv_u = 1.0 / max(step_u, 1e-6)
+    inv_v = 1.0 / max(step_v, 1e-6)
+    ddu_dv_c, ddu_du_c = _fast_grad_step(du, step_v, step_u)
+    ddv_dv_c, ddv_du_c = _fast_grad_step(dv, step_v, step_u)
+    det_c = (1.0 + ddu_du_c) * (1.0 + ddv_dv_c) - ddu_dv_c * ddv_du_c
+
+    du_t = (du[:-1, 1:] - du[:-1, :-1]) * inv_u
+    du_b = (du[1:, 1:] - du[1:, :-1]) * inv_u
+    du_l = (du[1:, :-1] - du[:-1, :-1]) * inv_v
+    du_r = (du[1:, 1:] - du[:-1, 1:]) * inv_v
+
+    dv_t = (dv[:-1, 1:] - dv[:-1, :-1]) * inv_u
+    dv_b = (dv[1:, 1:] - dv[1:, :-1]) * inv_u
+    dv_l = (dv[1:, :-1] - dv[:-1, :-1]) * inv_v
+    dv_r = (dv[1:, 1:] - dv[:-1, 1:]) * inv_v
+
+    min_4 = min(
+        float(np.min((1.0 + du_t) * (1.0 + dv_l) - du_l * dv_t)),
+        float(np.min((1.0 + du_t) * (1.0 + dv_r) - du_r * dv_t)),
+        float(np.min((1.0 + du_b) * (1.0 + dv_l) - du_l * dv_b)),
+        float(np.min((1.0 + du_b) * (1.0 + dv_r) - du_r * dv_b)),
+    )
+    return float(min(float(np.min(det_c)), min_4))
