@@ -58,6 +58,8 @@ class ShotAdvice:
     person_count: int = 0
     inspected_track_ids: tuple[int, ...] = ()
     inspected_anchors: tuple[tuple[int, float, float], ...] = ()
+    inspected_frames: tuple[int, ...] = ()
+    inspected_subject_frames: tuple[tuple[int, tuple[int, ...]], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -70,6 +72,10 @@ class ShotAdvice:
             "inspected_track_ids": [int(t) for t in self.inspected_track_ids],
             "inspected_anchors": [
                 [int(cid), float(ax), float(ay)] for cid, ax, ay in self.inspected_anchors
+            ],
+            "inspected_frames": [int(f) for f in self.inspected_frames],
+            "inspected_subject_frames": [
+                [int(cid), [int(f) for f in fids]] for cid, fids in self.inspected_subject_frames
             ],
             "available": bool(self.available),
             "status": self.status,
@@ -380,6 +386,29 @@ def _inspected_anchors_for_shot(
     """Return `(canonical_track_id, median_anchor_x, median_anchor_y)` for genuinely observed subjects."""
     _, anchors, _ = _subject_observation_coverage(shot, sampled_frames)
     return anchors
+
+
+def _subject_observed_frames_for_shot(
+    shot: ShotTrack | None,
+    sampled_frames: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[tuple[int, tuple[int, ...]], ...]:
+    """Return `(canonical_track_id, sorted_global_sampled_obs_frames)` for every observed canonical subject."""
+    if shot is None:
+        return ()
+    sampled_set = {int(f) for f in sampled_frames} if sampled_frames is not None else None
+    elig_tracks = _eligible_tracks_for_shot(shot)
+    if not elig_tracks:
+        return ()
+    per_cid: dict[int, set[int]] = {}
+    for tr_obj in elig_tracks:
+        cid = _canonical_track_id(tr_obj)
+        if cid < 0:
+            continue
+        obs = _observed_frames_for_track(tr_obj, shot)
+        cov = (obs & sampled_set) if sampled_set is not None else obs
+        if cov:
+            per_cid.setdefault(cid, set()).update(int(f) for f in cov)
+    return tuple((cid, tuple(sorted(per_cid[cid]))) for cid in sorted(per_cid))
 
 
 def apply_monotonic_advice(
@@ -1386,7 +1415,9 @@ def query_semantic_advisor(
         st = int(shot.start) if shot is not None else 0
         en = int(shot.end) if shot is not None else (max(mid_id, max(crop_ids)) + 1)
         shot_person_count = int(getattr(shot, "person_count", 0) or 0) if shot is not None else 0
-        shot_tids, shot_anchors, _ = _subject_observation_coverage(shot, (*crop_ids, mid_id))
+        shot_inspected_frames = tuple(sorted({int(f) for f in (*crop_ids, mid_id)}))
+        shot_tids, shot_anchors, _ = _subject_observation_coverage(shot, shot_inspected_frames)
+        shot_subj_frames = _subject_observed_frames_for_shot(shot, shot_inspected_frames)
 
         missing_fids = [fid for fid in (*crop_ids, mid_id) if fid not in sampled_map]
         if missing_fids:
@@ -1402,6 +1433,8 @@ def query_semantic_advisor(
                 person_count=shot_person_count,
                 inspected_track_ids=(),
                 inspected_anchors=(),
+                inspected_frames=(),
+                inspected_subject_frames=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -1436,6 +1469,8 @@ def query_semantic_advisor(
                 person_count=shot_person_count,
                 inspected_track_ids=(),
                 inspected_anchors=(),
+                inspected_frames=(),
+                inspected_subject_frames=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -1462,6 +1497,8 @@ def query_semantic_advisor(
             person_count=shot_person_count,
             inspected_track_ids=shot_tids,
             inspected_anchors=shot_anchors,
+            inspected_frames=shot_inspected_frames,
+            inspected_subject_frames=shot_subj_frames,
             available=True,
             status=res_s.status,
             allow=res_s.allow,

@@ -635,7 +635,16 @@ def test_strict_advisor_coverage_after_retrack_and_nonstrict_isolation():
 
     # 6) Strict per-shot armor veto on shot 0 still lets allowed shot 1 render
     sa0_veto = ShotAdvice(shot_idx=0, start=0, end=12, available=True, status="VETOED", allow=False, veto_reason="ADVISOR_VETO_RIGID_ARMOR_OR_HEAVY_COAT")
-    sa1_pass = ShotAdvice(shot_idx=1, start=12, end=24, available=True, status="OK_SYSTEMONE", allow=True)
+    sa1_pass = ShotAdvice(
+        shot_idx=1,
+        start=12,
+        end=24,
+        available=True,
+        status="OK_SYSTEMONE",
+        allow=True,
+        inspected_frames=(12, 16, 18, 20, 23),
+        inspected_track_ids=(0,),
+    )
     adv_s0_veto = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, per_shot={0: sa0_veto, 1: sa1_pass}, safety_strict=True)
     r_s0_veto = warp_video_self_refine(
         frames2s, fps=24.0, volume_ml=600.0, condition="none",

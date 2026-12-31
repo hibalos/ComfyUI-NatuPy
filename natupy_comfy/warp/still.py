@@ -20,6 +20,7 @@ from .pipeline import (
     WarpResult,
     _check_strict_advisor_coverage,
     _enforce_advisor_on_sim,
+    _extract_external_alpha_roi,
     _native_person_matte_from_full_mask,
     _passthrough_result,
     _pose_dict_to_coco17,
@@ -27,7 +28,9 @@ from .pipeline import (
     _validate_or_retrack_target,
 )
 from .render import (
+    _build_person_field_roi,
     _compute_occlusion_weights_with_hysteresis,
+    _finalize_and_remap_roi,
     _warp_single_frame_float32,
     group_latent_mask_temporal,
 )
@@ -246,6 +249,7 @@ def warp_still_image_canvas(
     matte_source = "none"
     matte0 = shot.person_mattes[0] if shot.person_mattes else None
     k_xy0, k_cf0 = _pose_dict_to_coco17(shot.pose_per_frame[0] if shot.pose_per_frame else None)
+    ext_full_hw: np.ndarray | None = None
     if bg_lock_mode == "off":
         fg_bin = np.ones((h, w), dtype=np.float32)
         matte_source = "off"
@@ -266,12 +270,15 @@ def warp_still_image_canvas(
         if not ok_m:
             return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
         fg_bin = ext_raw
+        ext_full_hw = ext_raw
         matte_source = "external_person_mask"
     elif matte0 is not None:
         ok_m, m_reason, _ = evaluate_matte_health(matte0, k_xy0, k_cf0)
         if not ok_m:
             return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
-        fg_bin = alpha_roi_to_full_mask(matte0, h, w)
+        if bool(getattr(matte0, "is_external", False)):
+            ext_full_hw = _extract_external_alpha_roi(matte0, 0, 0, w, h)
+        fg_bin = ext_full_hw if ext_full_hw is not None else alpha_roi_to_full_mask(matte0, h, w)
         matte_source = "alpha_roi"
     elif bg_lock_mode == "auto":
         from ..perception.onnx_cpu import segment_person_roi
@@ -293,7 +300,13 @@ def warp_still_image_canvas(
         fg_bin = np.ones((h, w), dtype=np.float32)
         matte_source = "off"
 
+    ext_zero_hw: np.ndarray | None = (ext_full_hw <= np.float32(0.0)) if ext_full_hw is not None else None
+    if ext_zero_hw is not None:
+        fg_bin = fg_bin.copy()
+        fg_bin[ext_zero_hw] = np.float32(0.0)
     fg_alpha = cv2.GaussianBlur(fg_bin, (5, 5), 1.2)
+    if ext_zero_hw is not None:
+        fg_alpha[ext_zero_hw] = np.float32(0.0)
     inpaint_m = cv2.dilate((fg_bin > 0.5).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (19, 19)))
     bg_plate_f32 = cv2.inpaint(ref_u8, inpaint_m * 255, 14, cv2.INPAINT_TELEA).astype(np.float32) / 255.0
 
@@ -349,34 +362,87 @@ def warp_still_image_canvas(
 
         warped_subj = ref_batch[0].copy()
         sdy_f: list[float] = []
-        cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _warp_single_frame_float32(
-            ref_batch[0],
-            warped_subj,
-            side_bases,
-            per_side_d,
-            sw_map,
-            ox,
-            oy,
-            ppm,
-            occ_ref,
-            has_external_matte=has_ext_occ,
-            yaw_rad=yaw0,
-            signed_dy_out=sdy_f,
-        )
+        if ext_full_hw is not None:
+            built_f = _build_person_field_roi(
+                ref_batch[0],
+                side_bases,
+                per_side_d,
+                sw_map,
+                ox,
+                oy,
+                ppm,
+                occ_ref,
+                has_external_matte=has_ext_occ,
+                yaw_rad=yaw0,
+            )
+            if built_f is None:
+                sdy_f.append(0.0)
+                cm_f = np.zeros((h, w), dtype=np.float32)
+                lm_f = np.zeros((h, w), dtype=np.float32)
+                clamped_f = False
+                min_j_f = 1.0
+            else:
+                bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built_f
+                cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _finalize_and_remap_roi(
+                    ref_batch[0],
+                    warped_subj,
+                    bx0,
+                    by0,
+                    bx1,
+                    by1,
+                    bdx,
+                    bdy,
+                    bcm,
+                    blm,
+                    occ_ref,
+                    has_external_matte=has_ext_occ,
+                    det_j_clamped=bcl,
+                    profile_tear=btear,
+                    signed_dy_out=sdy_f,
+                    ext_person_roi=ext_full_hw[by0:by1, bx0:bx1],
+                )
+            assert ext_zero_hw is not None
+            warped_subj[ext_zero_hw] = ref_batch[0][ext_zero_hw]
+            cm_f[ext_zero_hw] = np.float32(0.0)
+        else:
+            cm_f, lm_f, clamped_f, _, _, min_j_f, _, _ = _warp_single_frame_float32(
+                ref_batch[0],
+                warped_subj,
+                side_bases,
+                per_side_d,
+                sw_map,
+                ox,
+                oy,
+                ppm,
+                occ_ref,
+                has_external_matte=has_ext_occ,
+                yaw_rad=yaw0,
+                signed_dy_out=sdy_f,
+            )
         signed_dy_still.append(round(float(sdy_f[0]), 3) if sdy_f else 0.0)
         if clamped_f:
             any_clamped = True
         min_det_j_all = min(min_det_j_all, min_j_f)
 
-        M = np.array([[1.0, 0.0, float(tx_px[f])], [0.0, 1.0, float(ty_px[f])]], dtype=np.float32)
-        hopped_subj = cv2.warpAffine(warped_subj, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        hopped_alpha = cv2.warpAffine(
-            fg_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
-        )[..., None]
-        hopped_cm = cv2.warpAffine(cm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-        hopped_lm = cv2.warpAffine(lm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+        no_rigid_shift = float(thorax_scale) == 0.0 or (float(tx_px[f]) == 0.0 and float(ty_px[f]) == 0.0)
+        if no_rigid_shift:
+            hopped_subj = warped_subj
+            hopped_alpha = fg_alpha[..., None]
+            hopped_cm = cm_f
+            hopped_lm = lm_f
+        else:
+            M = np.array([[1.0, 0.0, float(tx_px[f])], [0.0, 1.0, float(ty_px[f])]], dtype=np.float32)
+            hopped_subj = cv2.warpAffine(warped_subj, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            hopped_alpha = cv2.warpAffine(
+                fg_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
+            )[..., None]
+            hopped_cm = cv2.warpAffine(cm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            hopped_lm = cv2.warpAffine(lm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
 
         comp = np.clip(hopped_subj * hopped_alpha + bg_plate_f32 * (1.0 - hopped_alpha), 0.0, 1.0)
+        if ext_zero_hw is not None and float(thorax_scale) == 0.0:
+            comp[ext_zero_hw] = ref_batch[0][ext_zero_hw]
+            hopped_cm[ext_zero_hw] = np.float32(0.0)
         out_f32[f] = comp
         comp_masks[f] = hopped_cm
         latent_masks[f] = hopped_lm

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import cv2
@@ -14,6 +14,8 @@ from .._http import safe_json_loads
 from ..advisor import (
     CONDITION_MOBILITY_RANK,
     AdvisorResult,
+    _observed_frames_for_track,
+    _resolve_track_bounds,
     apply_monotonic_advice,
     apply_monotonic_advice_for_shot,
 )
@@ -501,15 +503,33 @@ def _extract_external_alpha_roi(
     return out
 
 
-def _shot_median_anchor_xy(sub: ShotTrack) -> tuple[float, float] | None:
-    ax = np.asarray(sub.anchor_x_px, dtype=np.float64)
-    ay = np.asarray(sub.anchor_y_px, dtype=np.float64)
-    if ax.size == 0 or ay.size == 0 or ax.size != ay.size:
+def _subtrack_median_anchor(sub: ShotTrack, shot: ShotTrack | None = None) -> tuple[float, float] | None:
+    """Compute median (anchor_x, anchor_y) strictly over real observed frames, matching advisor.py."""
+    ax_arr = getattr(sub, "anchor_x_px", ())
+    ay_arr = getattr(sub, "anchor_y_px", ())
+    if len(ax_arr) == 0 or len(ay_arr) == 0 or len(ax_arr) != len(ay_arr):
         return None
-    valid = np.isfinite(ax) & np.isfinite(ay)
-    if not bool(np.any(valid)):
+    obs = _observed_frames_for_track(sub, shot)
+    if not obs:
         return None
-    return (float(np.median(ax[valid])), float(np.median(ay[valid])))
+    arr_st, _, _ = _resolve_track_bounds(sub, shot)
+    xs: list[float] = []
+    ys: list[float] = []
+    for fid in sorted(obs):
+        lt = fid - arr_st
+        if 0 <= lt < len(ax_arr) and 0 <= lt < len(ay_arr):
+            ax = float(ax_arr[lt])
+            ay = float(ay_arr[lt])
+            if math.isfinite(ax) and math.isfinite(ay):
+                xs.append(ax)
+                ys.append(ay)
+    if not xs or not ys:
+        return None
+    return (float(np.median(np.asarray(xs, dtype=np.float64))), float(np.median(np.asarray(ys, dtype=np.float64))))
+
+
+def _shot_median_anchor_xy(sub: ShotTrack, shot: ShotTrack | None = None) -> tuple[float, float] | None:
+    return _subtrack_median_anchor(sub, shot)
 
 
 def _shot_anchor_tol_px(sub: ShotTrack) -> float:
@@ -531,10 +551,93 @@ def _anchors_by_tid_for_shot(shot: ShotTrack | None) -> dict[int, list[tuple[flo
     )
     for sub in candidates:
         tid = _canonical_track_id(sub)
-        anc = _shot_median_anchor_xy(sub)
+        anc = _subtrack_median_anchor(sub, shot)
         if tid >= 0 and anc is not None:
             out.setdefault(tid, []).append(anc)
     return out
+
+
+def _shared_frames_anchor_matches(
+    post_sub: ShotTrack,
+    post_shot: ShotTrack,
+    pre_matches: list[ShotTrack],
+    pre_shot: ShotTrack,
+    shared_obs: set[int],
+    tol_px: float,
+) -> bool:
+    if not shared_obs:
+        return False
+    post_st, _, _ = _resolve_track_bounds(post_sub, post_shot)
+    post_ax = getattr(post_sub, "anchor_x_px", ())
+    post_ay = getattr(post_sub, "anchor_y_px", ())
+    for pre_sub in pre_matches:
+        pre_obs = _observed_frames_for_track(pre_sub, pre_shot)
+        common = sorted(shared_obs & pre_obs)
+        if not common:
+            continue
+        pre_st, _, _ = _resolve_track_bounds(pre_sub, pre_shot)
+        pre_ax = getattr(pre_sub, "anchor_x_px", ())
+        pre_ay = getattr(pre_sub, "anchor_y_px", ())
+        dists: list[float] = []
+        for fid in common:
+            lt_post = fid - post_st
+            lt_pre = fid - pre_st
+            if (
+                0 <= lt_post < len(post_ax)
+                and 0 <= lt_post < len(post_ay)
+                and 0 <= lt_pre < len(pre_ax)
+                and 0 <= lt_pre < len(pre_ay)
+            ):
+                px1, py1 = float(post_ax[lt_post]), float(post_ay[lt_post])
+                px0, py0 = float(pre_ax[lt_pre]), float(pre_ay[lt_pre])
+                if math.isfinite(px1) and math.isfinite(py1) and math.isfinite(px0) and math.isfinite(py0):
+                    dists.append(math.hypot(px1 - px0, py1 - py0))
+        if dists and float(np.median(np.asarray(dists, dtype=np.float64))) <= tol_px:
+            return True
+    return False
+
+
+def _extract_subtrack_from_track(track: TrackAnalysisResult, target_track: int) -> TrackAnalysisResult:
+    """Extract canonical sub-track `target_track` from an all-person cached track, preserving cached mattes."""
+    retargeted_shots: list[ShotTrack] = []
+    for s in track.shots:
+        if not s.eligible or (s.selected_track == target_track and target_track < s.person_count):
+            retargeted_shots.append(s)
+            continue
+        match_sub = next((sub for sub in s.sub_tracks if _canonical_track_id(sub) == target_track), None)
+        if match_sub is None:
+            retargeted_shots.append(s)
+            continue
+        retargeted_shots.append(
+            replace(
+                match_sub,
+                selected_track=target_track,
+                person_count=max(int(s.person_count), int(match_sub.person_count)),
+                sub_tracks=[],
+                detected_people_f0=(
+                    list(s.detected_people_f0) if s.detected_people_f0 else list(match_sub.detected_people_f0)
+                ),
+                all_people_boxes_by_frame=(
+                    {gf: list(boxes) for gf, boxes in s.all_people_boxes_by_frame.items()}
+                    if s.all_people_boxes_by_frame
+                    else dict(match_sub.all_people_boxes_by_frame)
+                ),
+                has_external_matte=bool(match_sub.has_external_matte or s.has_external_matte),
+                bg_lock_mode=s.bg_lock_mode,
+            )
+        )
+    elig_count = sum(1 for sh in retargeted_shots if sh.eligible)
+    has_elig = elig_count > 0
+    return replace(
+        track,
+        shots=retargeted_shots,
+        has_eligible_subject=has_elig,
+        reason=(
+            f"ELIGIBLE ({elig_count}/{len(retargeted_shots)} shots)"
+            if has_elig
+            else (retargeted_shots[0].reason if retargeted_shots else track.reason)
+        ),
+    )
 
 
 def _check_strict_advisor_coverage(
@@ -546,7 +649,7 @@ def _check_strict_advisor_coverage(
     retracked: bool = False,
     pre_track: TrackAnalysisResult | None = None,
 ) -> str | None:
-    """Validate strict advisor coverage and spatial identity against final shots/bounds/canonical track IDs."""
+    """Validate strict advisor coverage, temporal overlap, and spatial identity against final shots/track IDs."""
     if advice is None or getattr(advice, "status", "") == "DISABLED":
         return None
     if not bool(getattr(advice, "safety_strict", False)):
@@ -564,6 +667,8 @@ def _check_strict_advisor_coverage(
             return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: eligible shot {s_idx} missing from advisor_result.per_shot."
         if not bool(getattr(sa, "available", True)):
             return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} advisor entry is unavailable."
+        if not bool(getattr(sa, "allow", True)):
+            continue
         sa_end = int(getattr(sa, "end_frame", 0) or 0)
         sa_start = int(getattr(sa, "start_frame", 0) or 0)
         if sa_end <= 0:
@@ -603,6 +708,90 @@ def _check_strict_advisor_coverage(
                 return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has non-finite inspected_anchors entry."
             parsed_anchors.append((a_cid, a_x, a_y))
 
+        raw_inspected_frames = getattr(sa, "inspected_frames", ())
+        if raw_inspected_frames is None:
+            raw_inspected_frames = ()
+        if not isinstance(raw_inspected_frames, (tuple, list)):
+            return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_frames."
+        inspected_frames_set: set[int] = set()
+        for f_raw in raw_inspected_frames:
+            if isinstance(f_raw, (bool, np.bool_)) or not isinstance(f_raw, (int, np.integer)):
+                return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_frames entry."
+            fi = int(f_raw)
+            if fi < 0 or (sh_end > sh_start and not (sh_start <= fi < sh_end)):
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} inspected_frames entry {fi} "
+                    f"out of shot bounds [{sh_start}, {sh_end})."
+                )
+            inspected_frames_set.add(fi)
+
+        raw_subj_frames = getattr(sa, "inspected_subject_frames", ())
+        if raw_subj_frames is None:
+            raw_subj_frames = ()
+        if not isinstance(raw_subj_frames, (tuple, list)):
+            return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_subject_frames."
+        subj_frames_map: dict[int, set[int]] = {}
+        for sf_entry in raw_subj_frames:
+            if not isinstance(sf_entry, (tuple, list)) or len(sf_entry) != 2:
+                return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_subject_frames entry."
+            cid_raw, fids_raw = sf_entry
+            if isinstance(cid_raw, (bool, np.bool_)) or not isinstance(cid_raw, (int, np.integer)):
+                return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_subject_frames cid."
+            if not isinstance(fids_raw, (tuple, list)):
+                return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_subject_frames list."
+            cid_i = int(cid_raw)
+            if cid_i in subj_frames_map:
+                return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has duplicate inspected_subject_frames cid #{cid_i}."
+            fset: set[int] = set()
+            for f_raw in fids_raw:
+                if isinstance(f_raw, (bool, np.bool_)) or not isinstance(f_raw, (int, np.integer)):
+                    return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has malformed inspected_subject_frames frame."
+                fi = int(f_raw)
+                if fi < 0 or (sh_end > sh_start and not (sh_start <= fi < sh_end)):
+                    return (
+                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} inspected_subject_frames entry {fi} "
+                        f"out of shot bounds [{sh_start}, {sh_end})."
+                    )
+                if inspected_frames_set and fi not in inspected_frames_set:
+                    return (
+                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} inspected_subject_frames frame {fi} "
+                        f"not present in inspected_frames."
+                    )
+                fset.add(fi)
+            subj_frames_map[cid_i] = fset
+
+        if not inspected_frames_set and not inspected_set and not parsed_anchors:
+            return (
+                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has empty inspection metadata "
+                f"(inspected_frames, inspected_track_ids, and inspected_anchors are all empty)."
+            )
+
+        if inspected_frames_set or subj_frames_map:
+            for sub in final_subs:
+                tid = _canonical_track_id(sub)
+                obs = _observed_frames_for_track(sub, shot)
+                if not obs:
+                    return (
+                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} has no observed frames "
+                        f"for temporal verification."
+                    )
+                if inspected_frames_set and not (obs & inspected_frames_set):
+                    return (
+                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} observed frames "
+                        f"do not overlap advisor inspected_frames {sorted(inspected_frames_set)}."
+                    )
+                if tid in subj_frames_map:
+                    if not (obs & subj_frames_map[tid]):
+                        return (
+                            f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} observed frames "
+                            f"do not overlap advisor inspected_subject_frames {sorted(subj_frames_map[tid])}."
+                        )
+                elif subj_frames_map and not whole_union_ok:
+                    return (
+                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} missing from "
+                        f"advisor inspected_subject_frames."
+                    )
+
         if inspected_set:
             covered_by_ids = all(tid >= 0 and tid in inspected_set for tid in active_tids)
             if active_tids and not (covered_by_ids or whole_union_ok):
@@ -625,7 +814,7 @@ def _check_strict_advisor_coverage(
                         return (
                             f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} not in inspected_track_ids."
                         )
-                    anc = _shot_median_anchor_xy(sub)
+                    anc = _subtrack_median_anchor(sub, shot)
                     if tid < 0 or anc is None:
                         return (
                             f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} lacks anchor for spatial verification."
@@ -640,6 +829,30 @@ def _check_strict_advisor_coverage(
                         return (
                             f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} anchor "
                             f"({st_ax:.1f}, {st_ay:.1f}) does not match inspected_anchors within {tol_px:.1f} px."
+                        )
+
+        if retracked and subj_frames_map:
+            pre_shot = pre_track.shots[s_idx] if (pre_track is not None and s_idx < len(pre_track.shots)) else None
+            if pre_shot is not None:
+                pre_candidates = (
+                    [ps for ps in pre_shot.sub_tracks if ps.eligible]
+                    if pre_shot.sub_tracks
+                    else ([pre_shot] if pre_shot.eligible else [])
+                )
+                for sub in final_subs:
+                    tid = _canonical_track_id(sub)
+                    if tid not in subj_frames_map:
+                        continue
+                    pre_matches = [ps for ps in pre_candidates if _canonical_track_id(ps) == tid]
+                    if not pre_matches:
+                        continue
+                    obs = _observed_frames_for_track(sub, shot)
+                    shared_obs = obs & subj_frames_map[tid]
+                    tol_px = _shot_anchor_tol_px(sub)
+                    if not _shared_frames_anchor_matches(sub, shot, pre_matches, pre_shot, shared_obs, tol_px):
+                        return (
+                            f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} "
+                            f"anchor shifted > {tol_px:.1f} px on shared observed frames {sorted(shared_obs)}."
                         )
 
         if retracked and not parsed_anchors:
@@ -664,7 +877,7 @@ def _check_strict_advisor_coverage(
                 pre_anchors = _anchors_by_tid_for_shot(pre_shot)
                 for sub in final_subs:
                     tid = _canonical_track_id(sub)
-                    anc = _shot_median_anchor_xy(sub)
+                    anc = _subtrack_median_anchor(sub, shot)
                     if tid in pre_anchors and anc is not None:
                         st_ax, st_ay = anc
                         if not any(math.hypot(st_ax - pax, st_ay - pay) <= 48.0 for pax, pay in pre_anchors[tid]):
@@ -712,7 +925,35 @@ def _validate_or_retrack_target(
     if elig_shots and all(s.selected_track == target_track and target_track < s.person_count for s in elig_shots):
         return (track, True, None)
 
-    if pose_keypoints is not None or bool((pose_keypoints_json or "").strip()):
+    has_new_poses = pose_keypoints is not None or bool((pose_keypoints_json or "").strip())
+    has_cached_ext_matte = any(
+        m is not None and bool(getattr(m, "is_external", False))
+        for s in elig_shots
+        for m in (list(s.person_mattes) + [mm for sub in s.sub_tracks for mm in sub.person_mattes])
+    )
+    can_extract_sub = bool(
+        elig_shots
+        and any(s.sub_tracks for s in elig_shots)
+        and all(
+            (s.selected_track == target_track and target_track < s.person_count)
+            or any(_canonical_track_id(sub) == target_track for sub in s.sub_tracks)
+            for s in elig_shots
+        )
+    )
+    if can_extract_sub and (
+        not has_new_poses
+        or (bg_lock_mode == "external_only" and person_mask is None)
+        or (bg_lock_mode != "off" and person_mask is None and has_cached_ext_matte)
+    ):
+        return (_extract_subtrack_from_track(track, target_track), True, None)
+
+    if has_new_poses:
+        if bg_lock_mode == "external_only" and person_mask is None:
+            return (
+                None,
+                False,
+                "SKIPPED_MATTE_COLLAPSE: external_only_retrack_missing_mask",
+            )
         retracked = analyze_video_track(
             arr,
             fps=fps,
@@ -893,6 +1134,8 @@ def warp_video_self_refine(
         assert track is not None
         needs_retrack_all = any(s.person_count > 1 and not s.sub_tracks for s in track.shots)
         if needs_retrack_all:
+            if bg_lock_mode == "external_only" and eff_person_mask is None:
+                return _pass("SKIPPED_MATTE_COLLAPSE: external_only_retrack_missing_mask")
             did_retrack = True
             retrack_occ = occlusion_mask
             if retrack_occ is None and track.has_external_matte:

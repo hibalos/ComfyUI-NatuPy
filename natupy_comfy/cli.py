@@ -258,12 +258,15 @@ def _load_occlusion_mask(
 ) -> np.ndarray:
     """Load an external grayscale occlusion/person mask (image or video) aligned to (B, H, W) float32 [0, 1].
 
-    Permits a single image, a singleton (1-frame) mask video broadcast to `num_frames`, or a mask video
-    matching `num_frames` (when `allow_longer=True`, reads the exact slice starting at `start_frame`).
+    Permits a single image, a singleton (1-frame) mask video broadcast to `num_frames` regardless of
+    `start_frame`, or a multi-frame mask video matching `num_frames` from `start_frame` (when
+    `allow_longer=True`, reads the exact slice starting at `start_frame`).
     Mismatched multi-frame mask videos raise ValueError instead of silently padding with the last frame.
     """
     if not mask_path.is_file():
         raise FileNotFoundError(f"Occlusion mask file not found: {mask_path}")
+    if num_frames <= 0:
+        raise ValueError(f"Expected positive num_frames for occlusion mask, got {num_frames}.")
 
     mask_abs = str(mask_path.resolve())
     if _is_image_path(mask_path):
@@ -275,43 +278,78 @@ def _load_occlusion_mask(
             m0 = cv2.resize(m0, (width, height), interpolation=cv2.INTER_LINEAR)
         return np.repeat(np.clip(m0, 0.0, 1.0)[None, ...], num_frames, axis=0)
 
+    start_idx = max(0, int(start_frame))
     cap = cv2.VideoCapture(mask_abs)
     if not cap.isOpened():
         raise ValueError(f"Failed to open occlusion mask video: {mask_path}")
     raw_frames: list[np.ndarray | None] = []
     global_max = 0
+    is_singleton = False
     has_extra_frame = False
     try:
-        if start_frame > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
-        while len(raw_frames) < num_frames:
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                break
-            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            g_max = int(g.max()) if g.size > 0 else 0
-            if g_max > global_max:
-                global_max = g_max
-            raw_frames.append(g)
-        if len(raw_frames) == num_frames and not allow_longer:
-            ok_extra, bgr_extra = cap.read()
-            if ok_extra and bgr_extra is not None:
+        # Read frame 0 and peek frame 1 BEFORE advancing to start_idx so truncated multi-frame
+        # mask videos are never misclassified as singletons (and true 1-frame videos still broadcast).
+        ok0, bgr0 = cap.read()
+        if not ok0 or bgr0 is None:
+            raise ValueError(f"Mask video has 0 frames: {mask_path}")
+        ok1, bgr1 = cap.read()
+        if not ok1 or bgr1 is None:
+            is_singleton = True
+            g0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2GRAY)
+            global_max = int(g0.max()) if g0.size > 0 else 0
+            raw_frames.append(g0)
+        else:
+            def _append_bgr(bgr_frame: np.ndarray) -> None:
+                nonlocal global_max
+                g = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+                g_max = int(g.max()) if g.size > 0 else 0
+                if g_max > global_max:
+                    global_max = g_max
+                raw_frames.append(g)
+
+            if start_idx == 0:
+                _append_bgr(bgr0)
+            if start_idx <= 1 and len(raw_frames) < num_frames:
+                _append_bgr(bgr1)
+            elif start_idx == 0 and num_frames == 1 and not allow_longer:
                 has_extra_frame = True
+
+            skip_eof = False
+            for _ in range(2, start_idx):
+                ok_skip, bgr_skip = cap.read()
+                if not ok_skip or bgr_skip is None:
+                    skip_eof = True
+                    break
+
+            if not skip_eof:
+                while len(raw_frames) < num_frames:
+                    ok, bgr = cap.read()
+                    if not ok or bgr is None:
+                        break
+                    _append_bgr(bgr)
+
+            if len(raw_frames) == num_frames and not allow_longer and not has_extra_frame:
+                ok_extra, bgr_extra = cap.read()
+                if ok_extra and bgr_extra is not None:
+                    has_extra_frame = True
     finally:
         cap.release()
 
     if not raw_frames:
-        raise ValueError(f"No readable frames in occlusion mask video: {mask_path}")
+        raise ValueError(
+            f"Mask video {mask_path} has 0 readable frame(s) from start_frame={start_idx}, "
+            f"expected {num_frames} frames."
+        )
 
     n_read = len(raw_frames)
-    if n_read != 1 and n_read != num_frames:
+    if not is_singleton and n_read != num_frames:
         raise ValueError(
-            f"Mask video {mask_path} has {n_read} readable frame(s) from start_frame={start_frame}, "
+            f"Mask video {mask_path} has {n_read} readable frame(s) from start_frame={start_idx}, "
             f"expected 1 (singleton) or {num_frames} frames."
         )
     if has_extra_frame:
         raise ValueError(
-            f"Mask video {mask_path} has more than {num_frames} readable frames from start_frame={start_frame}; "
+            f"Mask video {mask_path} has more than {num_frames} readable frames from start_frame={start_idx}; "
             f"expected 1 (singleton) or exactly {num_frames} frames for an untrimmed clip."
         )
 
@@ -325,7 +363,7 @@ def _load_occlusion_mask(
             f_i = cv2.resize(f_i, (width, height), interpolation=cv2.INTER_LINEAR)
         out[i] = np.clip(f_i, 0.0, 1.0)
         raw_frames[i] = None
-    if n_read == 1 and num_frames > 1:
+    if is_singleton and num_frames > 1:
         out[1:] = out[0]
     return out
 
