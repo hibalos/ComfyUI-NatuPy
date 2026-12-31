@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.5`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.6`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須であり、実在人物の無断加工ではなく AI 生成・CG・アニメキャラクター用途に限定されます。
@@ -14,8 +14,8 @@
 ## v0.2 アーキテクチャ（デフォルト純 2.5D ワープ ＋ 損傷時のみ遅延 Stage-2 修復）
 
 1. **ショット分割・両側シミュレーション・高速正規化 TPS ワープ**：
-   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、複数人物時のフェイルクローズド判定（`target_track < 0` で自動スキップ）、実写顔（Haar）・アニメ／イラスト顔（同梱 MIT `lbpcascade_animeface.xml`＋弱 Haar 調停）・全身（HOG）・茶髪／ポニーテール分離付き肌領域フォールバックの自動検出、横向きでも崩れない垂直基準の `px_per_mm`、連続 `yaw(t)`、腕上げガード、カメラ補償 3D 胸郭ドライブ、SNR ゲート付き既存揺れ観測、遮蔽マスク（外部 `MASK` または内蔵前腕カプセル＋DIS 外れ値）を出力します。
-   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、横向き速度を `R(yaw)^T` で前後 `drive[2]` へ正しく回転（カメラ側乳房のみ描画、正面・斜めは両側独立投影）。自動モードと **`roi_mode="manual"` の双方**で GrabCut 背景ロック（`bg_lock`）を適用し（手動モードはユーザー指定 `manual_chest_x` を保持し、`view_angle="auto"` の既定は `"front"`）、事前計算した正規化 TPS 基底＋変位場テーパリング（アルファ二重輪郭なし）＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム（`warp_mode="residual"`）＋静止デッドバンド（ビット同一素通り）を適用します。
+   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、`view_angle` 指定に依存しない視点非依存の検出・追従・検出器間調停（`person_count`／選択 ID の完全不変）、複数人物時のフェイルクローズド判定、実写顔（Haar）・アニメ／イラスト顔（同梱 MIT `lbpcascade_animeface.xml`）・全身（HOG）・茶髪／ポニーテール分離付き肌領域フォールバックの自動検出、基準パッチ＋ロスト時ゼロワープ安全装置付きの手動 ROI 追従、背景パンに影響されない前景 2 コマ／3 コマ／混在ケイデンス検出、パララックス外れ値・横パン減衰付きカメラ補償 3D 胸郭ドライブ、連続 `yaw(t)`、腕上げガード、SNR ゲート付き既存揺れ観測、遮蔽マスクを出力します。
+   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、リミテッドアニメの保持フレームでは局所変位場を再利用しつつ現在フレームの背景・遮蔽・安全ゲートと合成します（パン背景は 24 fps 滑らか）。自動モードと **`roi_mode="manual"` の双方**で GrabCut 背景ロック（`bg_lock`）を適用し（手動モードは `f=0` アンカーを完全保持、`view_angle="auto"` 既定は `"front"`）、事前計算した正規化 TPS 基底＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム＋静止デッドバンドを適用します。
 2. **損傷駆動の遅延（Lazy）Stage-2 合成（`NatuPyCompositeStage2`）**：
    - `needs_stage2` は固定ピクセル閾値ではなく、**実際のワープ損傷**（`det J` クランプ発生・遮蔽解除ホール面積 `> 4%`・横顔シルエット破綻・静止画キャンバス `B == 1`）時のみ `True` になります。
    - `NatuPyCompositeStage2` は ComfyUI の `check_lazy_status` により `needs_stage2=False` 時は Stage-2 V2V 枝を実行せずスキップします。実行時はマスク外縁リングの低周波色合わせ後に `1x` 等倍合成し、背景・遮蔽物を一切汚しません。（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください。）
