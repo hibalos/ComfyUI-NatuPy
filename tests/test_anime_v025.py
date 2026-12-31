@@ -81,7 +81,7 @@ def _make_obs(
 
 
 def test_version_and_legacy_cascade_removed():
-    assert natupy_comfy.__version__ == "0.3.0"
+    assert natupy_comfy.__version__ == "0.3.1"
     assert not hasattr(tracker, "_find_anime_cascade_path")
     assert not hasattr(tracker, "_detect_anime_face_shot")
     assert not (Path(__file__).resolve().parent.parent / "natupy_comfy" / "data" / "lbpcascade_animeface.xml").exists()

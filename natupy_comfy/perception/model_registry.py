@@ -8,6 +8,7 @@ import ipaddress
 import os
 import pathlib
 import socket
+import ssl
 import stat
 import tempfile
 import urllib.error
@@ -105,6 +106,21 @@ def is_offline_mode(offline: bool = False) -> bool:
     return os.environ.get("NATUPY_OFFLINE", "").strip().lower() in ("1", "true", "yes")
 
 
+def is_proxy_dns_allowed() -> bool:
+    """Return True when NATUPY_ALLOW_PROXY_DNS opts in to non-global DNS IPs (e.g. transparent/Fake-IP proxies)."""
+    return os.environ.get("NATUPY_ALLOW_PROXY_DNS", "").strip().lower() in ("1", "true", "yes")
+
+
+def _build_ssl_context() -> ssl.SSLContext:
+    """Create a TLS-verifying SSLContext honoring standard SSL_CERT_FILE / REQUESTS_CA_BUNDLE / CURL_CA_BUNDLE."""
+    if not os.environ.get("SSL_CERT_FILE"):
+        for env_key in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+            ca_path = os.environ.get(env_key, "").strip()
+            if ca_path and os.path.isfile(ca_path):
+                return ssl.create_default_context(cafile=ca_path)
+    return ssl.create_default_context()
+
+
 def compute_sha256(path: pathlib.Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as fh:
@@ -196,7 +212,10 @@ def _ensure_public_ip(ip_str: str, url: str) -> None:
         or ip.is_unspecified
         or ip.is_reserved
     ):
-        raise ModelUnavailableError(f"Refusing non-global destination IP {ip_str!r} for model URL: {url!r}")
+        raise ModelUnavailableError(
+            f"Refusing non-global destination IP {ip_str!r} for model URL: {url!r}. "
+            "If running behind a transparent/Fake-IP DNS proxy, set HTTPS_PROXY or NATUPY_ALLOW_PROXY_DNS=1."
+        )
 
 
 def _validate_https_url(url: str) -> tuple[str, int]:
@@ -241,6 +260,40 @@ def _validate_download_url(url: str, *, resolve_dns: bool = True) -> list[tuple[
     for _af, _socktype, _proto, _canon, sockaddr in infos:
         _ensure_public_ip(str(sockaddr[0]), url)
     return infos
+
+
+def _resolve_https_proxy(url: str) -> str | None:
+    """Return configured HTTPS proxy URL for `url`, or None when unproxied or bypassed via NO_PROXY."""
+    host, port = _validate_https_url(url)
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(host_port):
+        return None
+    proxies = urllib.request.getproxies()
+    if not proxies:
+        return None
+    https_proxy: str | None = None
+    all_proxy: str | None = None
+    for key, val in proxies.items():
+        if val is None:
+            continue
+        k = str(key).strip().lower()
+        v = str(val).strip()
+        if not v:
+            continue
+        if k == "https" and (https_proxy is None or key == "https"):
+            https_proxy = v
+        elif k == "all" and (all_proxy is None or key == "all"):
+            all_proxy = v
+    proxy_url = https_proxy or all_proxy
+    if proxy_url is None:
+        return None
+    if any(ch in proxy_url for ch in ("\r", "\n", "\x00")):
+        raise ModelUnavailableError("Refusing malformed HTTPS proxy URL containing control characters.")
+    if "://" in proxy_url:
+        p_scheme = urllib.parse.urlparse(proxy_url).scheme.lower()
+        if p_scheme not in ("http", "https"):
+            raise ModelUnavailableError(f"Refusing unsupported HTTPS proxy scheme: {p_scheme!r}")
+    return proxy_url
 
 
 class _BlockHttpHandler(urllib.request.HTTPHandler):
@@ -290,11 +343,32 @@ class _PinnedPublicHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_PinnedPublicHTTPSConnection, req, context=self._context)
 
 
+class _ProxyAwareHTTPSHandler(urllib.request.HTTPSHandler):
+    """TLS-verifying HTTPS handler supporting CONNECT tunneling while keeping pinned direct connections."""
+
+    def __init__(self, *, context: ssl.SSLContext, allow_direct_private_dns: bool = False) -> None:
+        super().__init__(context=context)
+        self._allow_direct_private_dns = bool(allow_direct_private_dns)
+
+    def https_open(self, req):
+        if getattr(req, "_tunnel_host", None) or self._allow_direct_private_dns:
+            return self.do_open(http.client.HTTPSConnection, req, context=self._context)
+        return self.do_open(_PinnedPublicHTTPSConnection, req, context=self._context)
+
+
 class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Allow bounded HTTPS-only public redirects (required for HuggingFace/CDN resolution) and block SSRF/downgrades."""
 
-    def __init__(self, max_redirects: int = MAX_REDIRECTS) -> None:
+    def __init__(
+        self,
+        max_redirects: int = MAX_REDIRECTS,
+        resolve_dns: bool = True,
+        *,
+        enforce_proxy_bypass_dns: bool = False,
+    ) -> None:
         self._max_redirects = max_redirects
+        self._resolve_dns = bool(resolve_dns)
+        self._enforce_proxy_bypass_dns = bool(enforce_proxy_bypass_dns)
         self._count = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -302,19 +376,55 @@ class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
         if self._count > self._max_redirects:
             raise urllib.error.HTTPError(req.full_url, code, "Too many redirects", headers, fp)
         resolved = urllib.parse.urljoin(req.full_url, newurl)
-        _validate_download_url(resolved, resolve_dns=True)
-        return super().redirect_request(req, fp, code, msg, headers, resolved)
+        need_dns = self._resolve_dns
+        if not need_dns and self._enforce_proxy_bypass_dns and _resolve_https_proxy(resolved) is None:
+            need_dns = True
+        _validate_download_url(resolved, resolve_dns=need_dns)
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved)
+        if new_req is not None:
+            # Strip Proxy-Authorization so proxy credentials cannot leak across redirects (e.g. into NO_PROXY).
+            for hdr_dict in (new_req.headers, new_req.unredirected_hdrs):
+                for key in list(hdr_dict.keys()):
+                    if key.lower() == "proxy-authorization":
+                        del hdr_dict[key]
+        return new_req
 
 
 def _download_https_to_path(url: str, dst: pathlib.Path, *, timeout_s: float = DOWNLOAD_TIMEOUT_S) -> None:
-    _validate_download_url(url, resolve_dns=True)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        _BlockHttpHandler(),
-        _PinnedPublicHTTPSHandler(),
-        _SafeHttpsRedirectHandler(MAX_REDIRECTS),
-    )
-    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.3.0"})
+    proxy_url = _resolve_https_proxy(url)
+    allow_proxy_dns = is_proxy_dns_allowed()
+    ssl_ctx = _build_ssl_context()
+    if proxy_url is not None:
+        # Proxy-routed HTTPS mode: standard CONNECT tunneling with full TLS verification.
+        # Only configure the "https" proxy key (never "http", as plain HTTP is blocked).
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"https": proxy_url}),
+            _BlockHttpHandler(),
+            _ProxyAwareHTTPSHandler(context=ssl_ctx, allow_direct_private_dns=allow_proxy_dns),
+            _SafeHttpsRedirectHandler(
+                MAX_REDIRECTS,
+                resolve_dns=False,
+                enforce_proxy_bypass_dns=not allow_proxy_dns,
+            ),
+        )
+    elif allow_proxy_dns:
+        # Direct mode with opt-in transparent/Fake-IP DNS escape hatch (NATUPY_ALLOW_PROXY_DNS=1).
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _BlockHttpHandler(),
+            urllib.request.HTTPSHandler(context=ssl_ctx),
+            _SafeHttpsRedirectHandler(MAX_REDIRECTS, resolve_dns=False),
+        )
+    else:
+        # Default strict direct mode: DNS-pinned public IP enforcement (anti-SSRF & anti-rebinding).
+        _validate_download_url(url, resolve_dns=True)
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _BlockHttpHandler(),
+            _PinnedPublicHTTPSHandler(context=ssl_ctx),
+            _SafeHttpsRedirectHandler(MAX_REDIRECTS, resolve_dns=True),
+        )
+    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.3.1"})
     total = 0
     with opener.open(req, timeout=max(5.0, float(timeout_s))) as resp:
         final_url = getattr(resp, "geturl", lambda: url)()
