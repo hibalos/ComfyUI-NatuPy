@@ -208,11 +208,17 @@ def _make_ineligible_shot(
     has_external_matte: bool,
     detected_people_f0: list[dict[str, Any]] | None = None,
     bg_lock_mode: str = "auto",
+    all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] | None = None,
 ) -> ShotTrack:
     n = end - start
     z = np.zeros(n, dtype=np.float64)
     zf = np.zeros(n, dtype=np.float32)
     zb = np.zeros(n, dtype=bool)
+    boxes_copy = (
+        {gf: list(boxes) for gf, boxes in all_people_boxes_by_frame.items()}
+        if all_people_boxes_by_frame
+        else {}
+    )
     return ShotTrack(
         start=start,
         end=end,
@@ -253,6 +259,7 @@ def _make_ineligible_shot(
         matte_collapse_flags=zb.copy(),
         crossing_flags=zb.copy(),
         fail_closed_reasons=[reason] * n,
+        all_people_boxes_by_frame=boxes_copy,
         cam_cum_dx=zf.copy(),
         cam_cum_dy=zf.copy(),
         cam_motion_known=False,
@@ -867,7 +874,16 @@ def _build_track_from_obs(
                     math.hypot(float(subj_vx[t]), float(subj_vy[t])),
                     math.hypot(anc_vx, anc_vy) if has_anc_vel else 0.0,
                 )
-                out_thr = max(4.0, 0.35 * subj_speed, med_res + 3.0 * max(mad_res, 0.8))
+                stat_thr = med_res + 3.0 * max(mad_res, 0.8)
+                p25_res = float(np.percentile(res_mag, 25))
+                if subj_speed < 2.5 and p25_res < 1.0:
+                    # Large moving occluder on a stationary chest can inflate MAD past its own speed.
+                    stat_thr = min(stat_thr, 6.5)
+                elif subj_speed >= 4.0 and p25_res >= 0.75 * subj_speed and mad_res <= 2.5:
+                    # Featureless/solid hopping torso produces uniform zero-flow res_mag ~= subj_speed;
+                    # cap stat_thr so independently moving occluders remain detectable (flat torso stays excluded by bg_thr).
+                    stat_thr = min(stat_thr, max(6.5, 0.85 * subj_speed))
+                out_thr = max(4.0, 0.35 * subj_speed, stat_thr)
                 bg_res_mag = np.hypot(fl_x - cam_dx_t, fl_y - cam_dy_t)
                 bg_thr = max(2.5, 0.35 * subj_speed)
                 outlier_bool = (res_mag > out_thr) & (bg_res_mag > bg_thr)
@@ -922,6 +938,10 @@ def _build_track_from_obs(
                     outliers = cv2.morphologyEx(outliers, cv2.MORPH_CLOSE, _ELLIPSE_5X5)
                     num_c, lbls, st_c, _ = cv2.connectedComponentsWithStats(outliers, connectivity=8)
                     box_area = float((cx1 - cx0) * (cy1 - cy0))
+                    g0_c: np.ndarray | None = None
+                    g1_f: np.ndarray | None = None
+                    xx_s: np.ndarray | None = None
+                    yy_s: np.ndarray | None = None
                     bg_diff_c: np.ndarray | None = None
                     subj_diff_c: np.ndarray | None = None
                     anc_diff_c: np.ndarray | None = None
@@ -958,21 +978,51 @@ def _build_track_from_obs(
                                     )
                                     anc_diff_c = np.abs(g1_anc - g0_c)
                             cm = lbls == cid
-                            assert subj_diff_c is not None
-                            if (
-                                float(np.percentile(bg_diff_c[cm], 80)) < 14.0
-                                or float(np.percentile(subj_diff_c[cm], 80)) < 14.0
-                                or (anc_diff_c is not None and float(np.percentile(anc_diff_c[cm], 80)) < 14.0)
-                            ):
-                                continue
+                            # 1) Trim static-background exterior BEFORE the photometric & flow-model gate
                             if alpha_c is not None:
                                 cm = cm & ~((alpha_c < np.float32(0.15)) & (bg_diff_c < np.float32(12.0)))
                                 if (float(cm.sum()) / max(box_area, 1.0)) < 0.015:
                                     continue
-                            if blob_s is None:
-                                blob_s = np.zeros((hs, ws), dtype=np.uint8)
+                            assert subj_diff_c is not None and g0_c is not None and g1_f is not None
+                            assert xx_s is not None and yy_s is not None
                             med_fx = float(np.median(fl_c[..., 0][cm]))
                             med_fy = float(np.median(fl_c[..., 1][cm]))
+                            # 2) Boundary-inclusive evaluation mask (includes leading & trailing edges of smooth occluders)
+                            cm_eval = cv2.dilate(cm.astype(np.uint8), _ELLIPSE_5X5) > 0
+                            # 3) Flow-model photometric comparison using the component's DIS median motion
+                            g1_flow = cv2.remap(
+                                g1_f,
+                                xx_s + np.float32(med_fx),
+                                yy_s + np.float32(med_fy),
+                                cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_REPLICATE,
+                            )
+                            flow_diff_c = np.abs(g1_flow - g0_c)
+                            p80_other = min(
+                                float(np.percentile(bg_diff_c[cm], 80)),
+                                float(np.percentile(subj_diff_c[cm], 80)),
+                                float(np.percentile(anc_diff_c[cm], 80)) if anc_diff_c is not None else math.inf,
+                            )
+                            p95_other = min(
+                                float(np.percentile(bg_diff_c[cm_eval], 95)),
+                                float(np.percentile(subj_diff_c[cm_eval], 95)),
+                                float(np.percentile(anc_diff_c[cm_eval], 95)) if anc_diff_c is not None else math.inf,
+                            )
+                            p95_flow = float(np.percentile(flow_diff_c[cm_eval], 95))
+                            p90_flow = float(np.percentile(flow_diff_c[cm_eval], 90))
+                            # Pass either (a) high-change / textured / motion-blurred occluder not contradicted by DIS flow,
+                            # or (b) smooth uniform-interior occluder whose leading/trailing edges are cleanly explained by DIS flow.
+                            pass_textured = (p80_other >= 14.0) and (p95_flow <= 1.45 * p95_other)
+                            pass_smooth = (
+                                (p95_other >= 7.5)
+                                and (p90_flow <= 0.28 * p95_other)
+                                and (p90_flow <= 6.0)
+                                and ((p95_other - p90_flow) >= 5.5)
+                            )
+                            if not (pass_textured or pass_smooth):
+                                continue
+                            if blob_s is None:
+                                blob_s = np.zeros((hs, ws), dtype=np.uint8)
                             ys_b, xs_b = np.nonzero(cm)
                             dst_x = np.clip(np.round(xs_b + cx0 + med_fx).astype(np.int32), 0, ws - 1)
                             dst_y = np.clip(np.round(ys_b + cy0 + med_fy).astype(np.int32), 0, hs - 1)
@@ -1452,6 +1502,7 @@ def _build_track_from_obs(
                 has_ext_occ,
                 detected_people_f0=detected_people_f0,
                 bg_lock_mode=bg_lock_mode,
+                all_people_boxes_by_frame=all_people_boxes_by_frame,
             ),
             shot_occ,
         )
@@ -1528,6 +1579,109 @@ def _build_track_from_obs(
         ],
     )
     return shot, shot_occ
+
+
+def _build_all_people_boxes_by_frame(
+    st: int,
+    n: int,
+    canonical_tracks: list[list[PersonObs]],
+    raw_tracks: list[list[PersonObs]],
+    obs_by_frame: list[list[PersonObs]],
+) -> dict[int, list[tuple[int, float, float, float, float]]]:
+    """Build gap-bridged, +-1-padded global-frame person boxes for every frame in a multi-person shot."""
+    if len(canonical_tracks) <= 1 or n <= 0:
+        return {}
+    boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] = {
+        st + t: [] for t in range(n)
+    }
+    seen_obs_ids: set[int] = set()
+
+    # 1) Canonical tracks: linearly bridge 1..3-frame interior dropouts (1 < t2 - t1 <= 4)
+    #    and pad +-1 boundary frame at the start/end of each observed run within [0, n-1].
+    for cid, tr in enumerate(canonical_tracks):
+        obs_by_t: dict[int, tuple[float, float, float, float]] = {}
+        for o in tr:
+            seen_obs_ids.add(id(o))
+            ti = int(o.frame_idx)
+            if 0 <= ti < n:
+                bx0_c, by0_c, bx1_c, by1_c = o.bbox
+                obs_by_t[ti] = (float(bx0_c), float(by0_c), float(bx1_c), float(by1_c))
+        if not obs_by_t:
+            continue
+
+        t_sorted = sorted(obs_by_t.keys())
+        filled: dict[int, tuple[float, float, float, float]] = dict(obs_by_t)
+
+        for t1, t2 in zip(t_sorted, t_sorted[1:]):
+            gap = t2 - t1
+            if 1 < gap <= 4:
+                b1 = obs_by_t[t1]
+                b2 = obs_by_t[t2]
+                inv_g = 1.0 / float(gap)
+                for tm in range(t1 + 1, t2):
+                    a = float(tm - t1) * inv_g
+                    filled[tm] = (
+                        b1[0] + a * (b2[0] - b1[0]),
+                        b1[1] + a * (b2[1] - b1[1]),
+                        b1[2] + a * (b2[2] - b1[2]),
+                        b1[3] + a * (b2[3] - b1[3]),
+                    )
+
+        run_ts = sorted(filled.keys())
+        pad_entries: dict[int, tuple[float, float, float, float]] = {}
+        run_start = run_ts[0]
+        prev_t = run_ts[0]
+        for ti in run_ts[1:]:
+            if ti != prev_t + 1:
+                if run_start - 1 >= 0 and (run_start - 1) not in filled:
+                    pad_entries[run_start - 1] = filled[run_start]
+                if prev_t + 1 < n and (prev_t + 1) not in filled:
+                    pad_entries[prev_t + 1] = filled[prev_t]
+                run_start = ti
+            prev_t = ti
+        if run_start - 1 >= 0 and (run_start - 1) not in filled:
+            pad_entries[run_start - 1] = filled[run_start]
+        if prev_t + 1 < n and (prev_t + 1) not in filled:
+            pad_entries[prev_t + 1] = filled[prev_t]
+        filled.update(pad_entries)
+
+        for ti, (bx0_c, by0_c, bx1_c, by1_c) in filled.items():
+            boxes_by_frame[st + ti].append((cid, bx0_c, by0_c, bx1_c, by1_c))
+
+    # 2) Any untracked person detections outside canonical_tracks get unique negative cids (-1, -2, ...)
+    next_synth_cid = -1
+    for raw_tr in raw_tracks:
+        untracked_by_t: dict[int, tuple[float, float, float, float]] = {}
+        for o in raw_tr:
+            if id(o) in seen_obs_ids:
+                continue
+            seen_obs_ids.add(id(o))
+            ti = int(o.frame_idx)
+            if 0 <= ti < n:
+                bx0_c, by0_c, bx1_c, by1_c = o.bbox
+                untracked_by_t[ti] = (float(bx0_c), float(by0_c), float(bx1_c), float(by1_c))
+        if not untracked_by_t:
+            continue
+        synth_cid = next_synth_cid
+        next_synth_cid -= 1
+        for ti, (bx0_c, by0_c, bx1_c, by1_c) in untracked_by_t.items():
+            boxes_by_frame[st + ti].append((synth_cid, bx0_c, by0_c, bx1_c, by1_c))
+
+    for frame_obs in obs_by_frame:
+        for o in frame_obs:
+            if id(o) in seen_obs_ids:
+                continue
+            seen_obs_ids.add(id(o))
+            ti = int(o.frame_idx)
+            if 0 <= ti < n:
+                synth_cid = next_synth_cid
+                next_synth_cid -= 1
+                bx0_c, by0_c, bx1_c, by1_c = o.bbox
+                boxes_by_frame[st + ti].append((synth_cid, float(bx0_c), float(by0_c), float(bx1_c), float(by1_c)))
+
+    for boxes_gf in boxes_by_frame.values():
+        boxes_gf.sort(key=lambda item: item[0])
+    return boxes_by_frame
 
 
 def _analyze_single_shot(
@@ -1613,6 +1767,12 @@ def _analyze_single_shot(
     for rec in det_people_f0:
         rec["persistent"] = int(rec.get("track_id", -1)) in persistent_ids
 
+    # Populate gap-bridged, +-1-padded global-frame bounding boxes for ALL people whenever person_count > 1
+    # (attached to every returned ShotTrack regardless of target_track, analyze_all_people, or eligibility!).
+    all_people_boxes_by_frame = _build_all_people_boxes_by_frame(
+        st, n, canonical_tracks, raw_tracks, obs_by_frame
+    )
+
     if not persistent_ids:
         det_method_s = canonical_tracks[0][0].method if canonical_tracks else "onnx_yolox_rtmpose"
         if target_track >= 0 and canonical_tracks:
@@ -1628,6 +1788,7 @@ def _analyze_single_shot(
                         has_ext_occ,
                         detected_people_f0=det_people_f0,
                         bg_lock_mode=bg_lock_mode,
+                        all_people_boxes_by_frame=all_people_boxes_by_frame,
                     ),
                     occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
                 )
@@ -1642,6 +1803,7 @@ def _analyze_single_shot(
                     has_ext_occ,
                     detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
+                    all_people_boxes_by_frame=all_people_boxes_by_frame,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
@@ -1657,6 +1819,7 @@ def _analyze_single_shot(
                     has_ext_occ,
                     detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
+                    all_people_boxes_by_frame=all_people_boxes_by_frame,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
@@ -1671,6 +1834,7 @@ def _analyze_single_shot(
                 has_ext_occ,
                 detected_people_f0=det_people_f0,
                 bg_lock_mode=bg_lock_mode,
+                all_people_boxes_by_frame=all_people_boxes_by_frame,
             ),
             occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
         )
@@ -1693,6 +1857,7 @@ def _analyze_single_shot(
                     has_ext_occ,
                     detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
+                    all_people_boxes_by_frame=all_people_boxes_by_frame,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
@@ -1708,6 +1873,7 @@ def _analyze_single_shot(
                     has_ext_occ,
                     detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
+                    all_people_boxes_by_frame=all_people_boxes_by_frame,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
@@ -1724,6 +1890,7 @@ def _analyze_single_shot(
                     has_ext_occ,
                     detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
+                    all_people_boxes_by_frame=all_people_boxes_by_frame,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
@@ -1740,6 +1907,7 @@ def _analyze_single_shot(
                 has_ext_occ,
                 detected_people_f0=det_people_f0,
                 bg_lock_mode=bg_lock_mode,
+                all_people_boxes_by_frame=all_people_boxes_by_frame,
             ),
             occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
         )
@@ -1755,6 +1923,7 @@ def _analyze_single_shot(
                 has_ext_occ,
                 detected_people_f0=det_people_f0,
                 bg_lock_mode=bg_lock_mode,
+                all_people_boxes_by_frame=all_people_boxes_by_frame,
             ),
             occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
         )
@@ -1767,20 +1936,6 @@ def _analyze_single_shot(
         # Single-person auto
         tid0 = torso_track_ids[0]
         selected_indices = [(tid0, [o for o in canonical_tracks[tid0] if o.has_torso_anchor])]
-
-    # Populate global-frame bounding boxes for ALL canonical tracks on multi-person shots (for advisor union-crop).
-    all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] = {}
-    if person_count > 1:
-        for cid, tr in enumerate(canonical_tracks):
-            for o in tr:
-                if 0 <= o.frame_idx < n:
-                    gf = st + int(o.frame_idx)
-                    bx0_c, by0_c, bx1_c, by1_c = o.bbox
-                    all_people_boxes_by_frame.setdefault(gf, []).append(
-                        (cid, float(bx0_c), float(by0_c), float(bx1_c), float(by1_c))
-                    )
-        for boxes_gf in all_people_boxes_by_frame.values():
-            boxes_gf.sort(key=lambda item: item[0])
 
     # Precompute downscaled grayscale sequence ONCE per shot (shared across sub-tracks in multi-person mode!)
     max_side = max(h, w)

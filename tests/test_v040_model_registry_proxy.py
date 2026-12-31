@@ -472,14 +472,88 @@ def test_no_proxy_bypass_falls_back_to_direct_mode(
     with pytest.raises(reg.ModelUnavailableError, match="Refusing non-global destination IP"):
         reg._download_https_to_path("https://huggingface.co/model.onnx", dst)
 
-    # With public DNS, bypassed host uses ProxyHandler({}) + _PinnedPublicHTTPSHandler
+    # With public DNS, bypassed host installs per-hop dynamic proxy handlers while hop 1 still executes direct pinned HTTPS
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("93.184.216.34"))
-    captured = _install_capturing_opener(monkeypatch, payload=b"bypass-direct-ok")
-    reg._download_https_to_path("https://huggingface.co/model.onnx", dst)
-    assert dst.read_bytes() == b"bypass-direct-ok"
-    assert _find_handler(captured["handlers"], urllib.request.ProxyHandler).proxies == {}
-    _find_handler(captured["handlers"], reg._PinnedPublicHTTPSHandler)
-    assert _find_handler(captured["handlers"], reg._SafeHttpsRedirectHandler)._resolve_dns is True
+    with monkeypatch.context() as mp_cap:
+        captured = _install_capturing_opener(mp_cap, payload=b"bypass-direct-ok")
+        reg._download_https_to_path("https://huggingface.co/model.onnx", dst)
+        assert dst.read_bytes() == b"bypass-direct-ok"
+        dyn_proxy_h = _find_handler(captured["handlers"], reg._DynamicHttpsProxyHandler)
+        assert dyn_proxy_h.proxies == {"https": "http://proxy.corp:8080"}
+        proxy_https_h = _find_handler(captured["handlers"], reg._ProxyAwareHTTPSHandler)
+        assert proxy_https_h._allow_direct_private_dns is False
+        redir_h = _find_handler(captured["handlers"], reg._SafeHttpsRedirectHandler)
+        assert redir_h._resolve_dns is False
+        assert redir_h._enforce_proxy_bypass_dns is True
+
+    # Behavioral check: real opener executes hop 1 via _PinnedPublicHTTPSConnection (no proxy, no CONNECT tunnel)
+    hop1_events: list[dict[str, Any]] = []
+
+    class _DirectResp:
+        status = 200
+        code = 200
+        reason = "OK"
+
+        def __init__(self, body: bytes) -> None:
+            self._buf = io.BytesIO(body)
+            self.headers = http.client.HTTPMessage()
+            self.msg = self.headers
+            self.url = ""
+
+        def info(self) -> http.client.HTTPMessage:
+            return self.headers
+
+        def geturl(self) -> str:
+            return self.url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _DirectResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            self.close()
+            return False
+
+    class _SpyPinnedConn:
+        debuglevel = 0
+
+        def __init__(self, host: str, timeout: float = 0.0, *, context: ssl.SSLContext | None = None) -> None:
+            self._rec: dict[str, Any] = {"host": host, "tunnel_host": None}
+            self.sock = None
+
+        def set_debuglevel(self, _lvl: int) -> None:
+            return None
+
+        def set_tunnel(self, host: str, port: int | None = None, headers: dict[str, str] | None = None) -> None:
+            self._rec["tunnel_host"] = host
+
+        def request(self, method: str, selector: str, body: Any, headers: dict[str, str], **_k: Any) -> None:
+            hop1_events.append(self._rec)
+
+        def getresponse(self) -> _DirectResp:
+            return _DirectResp(b"pinned-hop1-ok")
+
+        def close(self) -> None:
+            return None
+
+    class _ForbidProxyHTTPSConn:
+        debuglevel = 0
+
+        def __init__(self, *_a: Any, **_k: Any) -> None:
+            raise AssertionError("NO_PROXY hop 1 must not use proxy HTTPSConnection")
+
+    with monkeypatch.context() as mp_run:
+        mp_run.setattr(http.client, "HTTPSConnection", _ForbidProxyHTTPSConn)
+        mp_run.setattr(reg, "_PinnedPublicHTTPSConnection", _SpyPinnedConn)
+        dst_hop1 = tmp_path / "direct_bypass_hop1.onnx"
+        reg._download_https_to_path("https://huggingface.co/model.onnx", dst_hop1)
+        assert dst_hop1.read_bytes() == b"pinned-hop1-ok"
+    assert hop1_events == [{"host": "huggingface.co", "tunnel_host": None}]
 
     # Port-specific NO_PROXY=huggingface.co:443 also bypasses to direct mode
     monkeypatch.setenv("NO_PROXY", "huggingface.co:443")
@@ -827,3 +901,182 @@ def test_cli_warp_mode_help_describes_zero_ml_passthrough() -> None:
     wm_help = warp_mode_actions[0].help or ""
     assert "0 mL dampens" not in wm_help
     assert "0 mL" in wm_help and "passthrough" in wm_help.lower()
+
+
+def test_reverse_no_proxy_redirect_bypassed_to_proxied(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P2-2: NO_PROXY-bypassed hop 1 redirects 302 to a proxied Fake-IP host via HTTPS CONNECT."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    monkeypatch.setenv("NO_PROXY", "cdn.example:443")
+
+    # Local DNS returns public IP for cdn.example (bypassed) and Fake-IP 198.18.0.1 for models.example (proxied!)
+    def _split_dns(host: str, port: Any = 443, *_a: Any, **_k: Any) -> list[tuple[Any, Any, Any, str, Any]]:
+        if host == "cdn.example":
+            return _fake_addrinfo("93.184.216.34", int(port or 443))
+        if host == "models.example":
+            return _fake_addrinfo("198.18.0.1", int(port or 443))
+        raise AssertionError(f"Unexpected DNS lookup for {host!r}")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _split_dns)
+
+    events: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, location: str | None = None) -> None:
+            self.status = status
+            self.code = status
+            self.reason = "Found" if status == 302 else "OK"
+            self._buf = io.BytesIO(body)
+            self.headers = http.client.HTTPMessage()
+            if location is not None:
+                self.headers["Location"] = location
+            self.msg = self.headers
+            self.url = ""
+
+        def info(self) -> http.client.HTTPMessage:
+            return self.headers
+
+        def geturl(self) -> str:
+            return self.url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            self.close()
+            return False
+
+    def _make_conn_cls(kind: str):
+        class _Conn:
+            debuglevel = 0
+
+            def __init__(self, host: str, timeout: float = 0.0, *, context: ssl.SSLContext | None = None) -> None:
+                self._rec: dict[str, Any] = {
+                    "kind": kind,
+                    "host": host,
+                    "tunnel_host": None,
+                    "tunnel_port": None,
+                    "tunnel_headers": {},
+                    "headers": {},
+                    "selector": "",
+                }
+                self.sock = None
+
+            def set_debuglevel(self, _lvl: int) -> None:
+                return None
+
+            def set_tunnel(self, host: str, port: int | None = None, headers: dict[str, str] | None = None) -> None:
+                self._rec["tunnel_host"] = host
+                self._rec["tunnel_port"] = port
+                self._rec["tunnel_headers"] = dict(headers or {})
+
+            def request(self, method: str, selector: str, body: Any, headers: dict[str, str], **_k: Any) -> None:
+                self._rec["method"] = method
+                self._rec["selector"] = selector
+                self._rec["headers"] = dict(headers)
+                events.append(self._rec)
+
+            def getresponse(self) -> _FakeResp:
+                if self._rec["host"] == "cdn.example" and self._rec["tunnel_host"] is None:
+                    return _FakeResp(302, b"", location="https://models.example/m.onnx")
+                return _FakeResp(200, b"proxied-hop2-bytes")
+
+            def close(self) -> None:
+                return None
+
+        return _Conn
+
+    with monkeypatch.context() as mp:
+        mp.setattr(http.client, "HTTPSConnection", _make_conn_cls("proxy_https"))
+        mp.setattr(reg, "_PinnedPublicHTTPSConnection", _make_conn_cls("pinned_direct"))
+        dst = tmp_path / "reverse_redirect.onnx"
+        reg._download_https_to_path("https://cdn.example/m", dst)
+        assert dst.read_bytes() == b"proxied-hop2-bytes"
+
+    assert len(events) == 2, f"Expected 2 HTTP hops, got {events!r}"
+    hop1, hop2 = events
+    # Hop 1: bypassed via NO_PROXY -> direct pinned HTTPS (no proxy, no CONNECT tunnel)
+    assert hop1["kind"] == "pinned_direct"
+    assert hop1["host"] == "cdn.example"
+    assert hop1["tunnel_host"] is None
+    assert hop1["tunnel_headers"] == {}
+    assert all(k.lower() != "proxy-authorization" for k in hop1["headers"])
+
+    # Hop 2: redirected to models.example -> HTTPS CONNECT tunnel through proxy.example:8080 (no Fake-IP refusal!)
+    assert hop2["kind"] == "proxy_https"
+    assert hop2["host"] == "proxy.example:8080"
+    assert hop2["tunnel_host"] == "models.example"
+
+
+def test_validate_https_url_rejects_percent_encoded_hosts(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opus P3: Reject percent-encoded hosts in direct, HTTPS_PROXY, ALLOW_PROXY_DNS, redirect, and download paths."""
+    bad_urls = (
+        "https://%31%32%37.0.0.1/m.onnx",
+        "https://%6cocalhost/m.onnx",
+        "https://127.0.0.1%2e/m.onnx",
+    )
+    dst = tmp_path / "pct_host.onnx"
+
+    # Percent-encoded PATH remains valid syntactically
+    assert reg._validate_https_url("https://huggingface.co/my%20org/m.onnx") == ("huggingface.co", 443)
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("build_opener must not run on percent-encoded host")),
+    )
+
+    # 1) Direct mode (_validate_https_url, _validate_download_url, _download_https_to_path)
+    for bad_u in bad_urls:
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._validate_https_url(bad_u)
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._validate_download_url(bad_u, resolve_dns=True)
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._download_https_to_path(bad_u, dst)
+
+    # 2) Explicit HTTPS_PROXY mode
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:8080")
+    for bad_u in bad_urls:
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._resolve_https_proxy(bad_u)
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._download_https_to_path(bad_u, dst)
+    assert reg._resolve_https_proxy("https://huggingface.co/my%20org/m.onnx") == "http://proxy.example:8080"
+    monkeypatch.delenv("HTTPS_PROXY")
+
+    # 3) NATUPY_ALLOW_PROXY_DNS=1 mode
+    monkeypatch.setenv("NATUPY_ALLOW_PROXY_DNS", "1")
+    for bad_u in bad_urls:
+        with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+            reg._download_https_to_path(bad_u, dst)
+    monkeypatch.delenv("NATUPY_ALLOW_PROXY_DNS")
+
+    # 4) Redirect targets with percent-encoded hosts
+    req0 = urllib.request.Request("https://huggingface.co/model.onnx")
+    for resolve_dns, enforce_bypass in ((True, False), (False, False), (False, True)):
+        for bad_u in bad_urls:
+            redir = reg._SafeHttpsRedirectHandler(
+                reg.MAX_REDIRECTS,
+                resolve_dns=resolve_dns,
+                enforce_proxy_bypass_dns=enforce_bypass,
+            )
+            with pytest.raises(reg.ModelUnavailableError, match="percent-encoded"):
+                redir.redirect_request(req0, None, 302, "Found", {}, bad_u)
+
+    # 5) Percent-encoded path downloads cleanly when host is public
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("93.184.216.34"))
+    _install_capturing_opener(monkeypatch, payload=b"pct-path-ok")
+    reg._download_https_to_path("https://huggingface.co/my%20org/m.onnx", dst)
+    assert dst.read_bytes() == b"pct-path-ok"

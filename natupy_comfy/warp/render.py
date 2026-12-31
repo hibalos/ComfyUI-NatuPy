@@ -440,16 +440,11 @@ def _clipped_map_det_j_min(
     y_local: np.ndarray,
     map_x: np.ndarray,
     map_y: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute exact effective clipped displacement and float32/float64 4-corner minimum Jacobian determinant."""
-    eff_dx32 = (x_local - map_x).astype(np.float32, copy=False)
-    eff_dy32 = (y_local - map_y).astype(np.float32, copy=False)
-    eff_dx64 = x_local.astype(np.float64) - map_x.astype(np.float64)
-    eff_dy64 = y_local.astype(np.float64) - map_y.astype(np.float64)
-    j32 = compute_pixel_det_j_min(eff_dx32, eff_dy32)
-    j64 = compute_pixel_det_j_min(eff_dx64, eff_dy64)
-    min_j = min(j32, j64) if (math.isfinite(j32) and math.isfinite(j64)) else float("nan")
-    return (eff_dx32, eff_dy32, min_j)
+) -> float:
+    """Compute exact float64 4-corner + central minimum Jacobian determinant of actual float32 remap coordinates."""
+    eff_dx = np.subtract(x_local, map_x, dtype=np.float64)
+    eff_dy = np.subtract(y_local, map_y, dtype=np.float64)
+    return compute_pixel_det_j_min(eff_dx, eff_dy)
 
 
 def _scalar_clamp_det_j_preserving_bounds(
@@ -461,33 +456,60 @@ def _scalar_clamp_det_j_preserving_bounds(
     map_y_max: np.float32,
     *,
     floor: float = 0.20,
+    target: float = 0.205,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool]:
-    """Bisect scalar attenuation s in [0, 1] on border-guarded field until clipped remap satisfies det J >= floor."""
-    def _eval_scale(s_val: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
-        s32 = np.float32(s_val)
-        mx = np.clip(x_local - dx_g * s32, np.float32(0.0), map_x_max).astype(np.float32, copy=False)
-        my = np.clip(y_local - dy_g * s32, np.float32(0.0), map_y_max).astype(np.float32, copy=False)
-        edx, edy, mj = _clipped_map_det_j_min(x_local, y_local, mx, my)
-        return (edx, edy, mx, my, mj)
+    """Bisect scalar attenuation s in [0, 1] until exact float32 clipped remap satisfies det J >= floor."""
+    zero32 = np.float32(0.0)
+    dx_try = np.empty(dx_g.shape, dtype=np.float32)
+    dy_try = np.empty(dy_g.shape, dtype=np.float32)
+    mx_try = np.empty(dx_g.shape, dtype=np.float32)
+    my_try = np.empty(dy_g.shape, dtype=np.float32)
+    goal = max(float(floor), float(target))
 
-    edx1, edy1, mx1, my1, mj1 = _eval_scale(1.0)
+    def _eval_scale(s_val: float) -> float:
+        s32 = np.float32(s_val)
+        np.multiply(dx_g, s32, out=dx_try)
+        np.multiply(dy_g, s32, out=dy_try)
+        np.subtract(x_local, dx_try, out=mx_try)
+        np.subtract(y_local, dy_try, out=my_try)
+        np.clip(mx_try, zero32, map_x_max, out=mx_try)
+        np.clip(my_try, zero32, map_y_max, out=my_try)
+        return _clipped_map_det_j_min(x_local, y_local, mx_try, my_try)
+
+    mj1 = _eval_scale(1.0)
     if math.isfinite(mj1) and mj1 >= floor:
-        return (edx1, edy1, mx1, my1, mj1, False)
+        mx_out = mx_try.copy()
+        my_out = my_try.copy()
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj1, False)
 
     lo = 0.0
     hi = 1.0
-    best: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+    best_target: tuple[np.ndarray, np.ndarray, float] | None = None
+    best_floor: tuple[float, np.ndarray, np.ndarray, float] | None = None
     for _ in range(18):
         mid = 0.5 * (lo + hi)
-        edx_m, edy_m, mx_m, my_m, mj_m = _eval_scale(mid)
-        if math.isfinite(mj_m) and mj_m >= floor:
+        mj_m = _eval_scale(mid)
+        if math.isfinite(mj_m) and mj_m >= goal:
             lo = mid
-            best = (edx_m, edy_m, mx_m, my_m, mj_m)
+            best_target = (mx_try.copy(), my_try.copy(), mj_m)
         else:
+            if math.isfinite(mj_m) and mj_m >= floor:
+                if best_floor is None or mid > best_floor[0]:
+                    best_floor = (mid, mx_try.copy(), my_try.copy(), mj_m)
             hi = mid
 
-    if best is not None:
-        return (best[0], best[1], best[2], best[3], best[4], False)
+    if best_target is not None:
+        mx_out, my_out, mj_out = best_target
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj_out, False)
+    if best_floor is not None:
+        _, mx_out, my_out, mj_out = best_floor
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj_out, False)
 
     z = np.zeros(dx_g.shape, dtype=np.float32)
     mx0 = np.broadcast_to(x_local, dx_g.shape).astype(np.float32, copy=True)
@@ -649,20 +671,42 @@ def _finalize_and_remap_roi(
     if needs_clip:
         np.clip(map_x, np.float32(0.0), map_x_max, out=map_x)
         np.clip(map_y, np.float32(0.0), map_y_max, out=map_y)
-        eff_dx, eff_dy, min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
-        if math.isfinite(min_j_eff) and min_j_eff >= 0.20:
-            dx_roi = eff_dx
-            dy_roi = eff_dy
-            min_det_j_px = min_j_eff
-            det_j_clamped = True
+
+    min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+    remap_modified = needs_clip
+    if not (math.isfinite(min_j_eff) and min_j_eff >= 0.20):
+        det_j_clamped = True
+        remap_modified = True
+        if needs_clip:
+            dx_base, dy_base, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h, alpha=0.70)
         else:
-            dx_g, dy_g, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h, alpha=0.70)
-            dx_roi, dy_roi, map_x, map_y, min_det_j_px, zero_fb_g = _scalar_clamp_det_j_preserving_bounds(
-                dx_g, dy_g, x_local, y_local, map_x_max, map_y_max, floor=0.20
-            )
-            det_j_clamped = True
-            if zero_fb_g and zero_fallback_out is not None and not zero_fb:
-                zero_fallback_out.append(True)
+            dx_base, dy_base = dx_roi, dy_roi
+        dx_clamped, dy_clamped, _, _, _, zero_fb_g = _scalar_clamp_det_j_preserving_bounds(
+            dx_base, dy_base, x_local, y_local, map_x_max, map_y_max, floor=0.20, target=0.205
+        )
+        np.subtract(x_local, dx_clamped, out=map_x)
+        np.subtract(y_local, dy_clamped, out=map_y)
+        np.clip(map_x, np.float32(0.0), map_x_max, out=map_x)
+        np.clip(map_y, np.float32(0.0), map_y_max, out=map_y)
+        dx_roi = np.subtract(x_local, map_x, dtype=np.float32)
+        dy_roi = np.subtract(y_local, map_y, dtype=np.float32)
+        min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+        if not (math.isfinite(min_j_eff) and min_j_eff >= 0.20):
+            dx_roi = np.zeros(dx_roi.shape, dtype=np.float32)
+            dy_roi = np.zeros(dy_roi.shape, dtype=np.float32)
+            map_x = np.broadcast_to(x_local, dx_roi.shape).astype(np.float32, copy=True)
+            map_y = np.broadcast_to(y_local, dy_roi.shape).astype(np.float32, copy=True)
+            min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+            zero_fb_g = True
+        if zero_fb_g and zero_fallback_out is not None and not zero_fb:
+            zero_fallback_out.append(True)
+    elif needs_clip:
+        det_j_clamped = True
+        dx_roi = np.subtract(x_local, map_x, dtype=np.float32)
+        dy_roi = np.subtract(y_local, map_y, dtype=np.float32)
+
+    min_det_j_px = float(min_j_eff)
+    if remap_modified:
         mag2 = dx_roi * dx_roi + dy_roi * dy_roi
         eff_disp_px = math.sqrt(float(mag2.max())) if dx_roi.size else 0.0
         if eff_disp_px < 1e-4:

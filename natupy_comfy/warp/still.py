@@ -39,6 +39,7 @@ from .render import (
 from .surface3d import Surface3DGeometryCache, build_3d_svf_field
 from .tps import (
     _active_sides_for_weights,
+    _get_ellipse_kernel,
     _project_3d_to_canonical_mm,
     _side_visibility_weights_for_yaw,
     _smootherstep,
@@ -317,11 +318,10 @@ def warp_still_image_canvas(
         return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: cached_track_missing_mattes")
 
     ext_zero_hw: np.ndarray | None = (ext_full_hw <= np.float32(0.0)) if ext_full_hw is not None else None
-    strict_bg_hw: np.ndarray | None = (
-        (fg_bin <= np.float32(0.01))
-        if (bg_lock_mode == "strict_interior" and ext_zero_hw is None and matte0 is not None)
-        else None
-    )
+    strict_bg_hw: np.ndarray | None = None
+    if bg_lock_mode == "strict_interior" and ext_zero_hw is None and matte0 is not None:
+        strict_fg_u8 = cv2.erode((fg_bin >= np.float32(0.50)).astype(np.uint8), _get_ellipse_kernel(3))
+        strict_bg_hw = strict_fg_u8 == 0
     if ext_zero_hw is not None and strict_bg_hw is not None:
         bg_lock_zero_hw: np.ndarray | None = ext_zero_hw | strict_bg_hw
     else:
@@ -482,6 +482,7 @@ def warp_still_image_canvas(
             if bg_lock_zero_hw is not None:
                 warped_subj[bg_lock_zero_hw] = ref_batch[0][bg_lock_zero_hw]
                 cm_f[bg_lock_zero_hw] = np.float32(0.0)
+                lm_f[bg_lock_zero_hw] = np.float32(0.0)
 
         signed_dy_still.append(round(float(sdy_f[0]), 3) if sdy_f else 0.0)
         if clamped_f:

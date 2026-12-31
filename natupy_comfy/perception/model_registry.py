@@ -219,7 +219,7 @@ def _ensure_public_ip(ip_str: str, url: str) -> None:
 
 
 def _validate_https_url(url: str) -> tuple[str, int]:
-    """Syntactically validate HTTPS-only URL, rejecting userinfo, localhost/.local/.internal, and non-global or non-canonical IP literals."""
+    """Syntactically validate HTTPS-only URL, rejecting userinfo, percent-encoded hosts, localhost/.local/.internal, and non-global or non-canonical IP literals."""
     try:
         parsed = urllib.parse.urlparse(url)
         port = parsed.port
@@ -227,6 +227,8 @@ def _validate_https_url(url: str) -> tuple[str, int]:
         raise ModelUnavailableError(f"Malformed model URL: {url!r}") from exc
     if (parsed.scheme or "").lower() != "https":
         raise ModelUnavailableError(f"Refusing non-HTTPS model URL: {url!r}")
+    if "%" in (parsed.netloc or "") or "%" in (parsed.hostname or ""):
+        raise ModelUnavailableError(f"Refusing percent-encoded host in model URL: {url!r}")
     if not parsed.hostname:
         raise ModelUnavailableError(f"Malformed model URL (missing host): {url!r}")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
@@ -285,12 +287,8 @@ def _validate_download_url(url: str, *, resolve_dns: bool = True) -> list[tuple[
     return infos
 
 
-def _resolve_https_proxy(url: str) -> str | None:
-    """Return configured HTTPS proxy URL for `url`, or None when unproxied or bypassed via NO_PROXY."""
-    host, port = _validate_https_url(url)
-    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
-    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(host_port):
-        return None
+def _get_configured_https_proxy() -> str | None:
+    """Return validated configured HTTPS/ALL proxy URL without evaluating NO_PROXY, or None if unconfigured."""
     proxies = urllib.request.getproxies()
     if not proxies:
         return None
@@ -326,6 +324,15 @@ def _resolve_https_proxy(url: str) -> str | None:
         if not parsed_proxy.hostname:
             raise ModelUnavailableError("Refusing malformed HTTPS proxy URL (missing proxy host).")
     return proxy_url
+
+
+def _resolve_https_proxy(url: str) -> str | None:
+    """Return configured HTTPS proxy URL for `url`, or None when unproxied or bypassed via NO_PROXY."""
+    host, port = _validate_https_url(url)
+    host_port = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+    if urllib.request.proxy_bypass(host) or urllib.request.proxy_bypass(host_port):
+        return None
+    return _get_configured_https_proxy()
 
 
 class _DynamicHttpsProxyHandler(urllib.request.ProxyHandler):
@@ -454,15 +461,19 @@ class _SafeHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _download_https_to_path(url: str, dst: pathlib.Path, *, timeout_s: float = DOWNLOAD_TIMEOUT_S) -> None:
-    proxy_url = _resolve_https_proxy(url)
+    initial_proxy = _resolve_https_proxy(url)
+    configured_proxy = initial_proxy if initial_proxy is not None else _get_configured_https_proxy()
     allow_proxy_dns = is_proxy_dns_allowed()
     ssl_ctx = _build_ssl_context()
-    if proxy_url is not None:
+    if configured_proxy is not None:
+        if initial_proxy is None:
+            _validate_download_url(url, resolve_dns=not allow_proxy_dns)
         # Proxy-routed HTTPS mode: standard CONNECT tunneling with full TLS verification.
         # Only configure the "https" proxy key (never "http", as plain HTTP is blocked),
-        # and re-evaluate NO_PROXY (including host:port rules) dynamically on every hop.
+        # and re-evaluate NO_PROXY (including host:port rules) dynamically on every hop so
+        # both proxied -> NO_PROXY and NO_PROXY -> proxied redirects route safely.
         opener = urllib.request.build_opener(
-            _DynamicHttpsProxyHandler({"https": proxy_url}),
+            _DynamicHttpsProxyHandler({"https": configured_proxy}),
             _BlockHttpHandler(),
             _ProxyAwareHTTPSHandler(context=ssl_ctx, allow_direct_private_dns=allow_proxy_dns),
             _SafeHttpsRedirectHandler(

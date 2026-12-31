@@ -418,9 +418,9 @@ def build_shot_clean_plate(
     cam_cum_dy: np.ndarray | None = None,
     valid_frames: np.ndarray | list[bool] | None = None,
     roi_xyxy: tuple[int, int, int, int] | None = None,
-    sample_stride: int = 2,
+    sample_stride: int = 1,
     dilate_px: int = 15,
-    max_samples: int = 48,
+    max_samples: int = 24,
 ) -> ShotCleanPlate | None:
     """Build a compact ROI-cropped Tier-1 temporal clean plate from exterior pixels across a shot."""
     if frames_shot is None or not isinstance(frames_shot, np.ndarray) or frames_shot.ndim != 4:

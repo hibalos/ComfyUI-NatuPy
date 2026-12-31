@@ -218,6 +218,40 @@ def compute_frontal_x_scale(shot: Any) -> float:
     return float(np.clip(1.0 + alpha * (mu - 1.0), 0.72, 1.0))
 
 
+def select_primary_n3_side(
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    side_weights: dict[str, float],
+    yaw_rad: float,
+    *,
+    x_scale: float = 1.0,
+    depth_margin_m: float = 0.025,
+    preferred_side: str | None = None,
+) -> str:
+    """Select the primary camera-facing N3 side using pure 3D projected depth hysteresis (metres)."""
+    w_L = float(side_weights.get("L", 0.0))
+    w_R = float(side_weights.get("R", 0.0))
+    if w_L > 1e-6 and w_R <= 1e-6:
+        return "L"
+    if w_R > 1e-6 and w_L <= 1e-6:
+        return "R"
+    xs_c = max(0.50, min(1.0, float(x_scale)))
+    sy = math.sin(float(yaw_rad))
+    cy = math.cos(float(yaw_rad))
+    n3_L = rest_L["N3"]
+    n3_R = rest_R["N3"]
+    z_L = -sy * (float(n3_L[0]) * xs_c) + cy * float(n3_L[2])
+    z_R = -sy * (float(n3_R[0]) * xs_c) + cy * float(n3_R[2])
+    margin = max(0.0, float(depth_margin_m))
+    if (z_R - z_L) > margin:
+        return "R"
+    if (z_L - z_R) > margin:
+        return "L"
+    if preferred_side in ("L", "R"):
+        return preferred_side
+    return "R" if w_R > w_L + 1e-6 else "L"
+
+
 def project_primary_n3_lobe_xy(
     ox: float,
     oy: float,
@@ -229,28 +263,17 @@ def project_primary_n3_lobe_xy(
     px_per_mm: float,
     *,
     x_scale: float = 1.0,
+    preferred_side: str | None = None,
 ) -> tuple[float, float]:
     """Project the camera-facing primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
-    w_L = float(side_weights.get("L", 0.0))
-    w_R = float(side_weights.get("R", 0.0))
-    if w_L > 1e-6 and w_R <= 1e-6:
-        primary = "L"
-    elif w_R > 1e-6 and w_L <= 1e-6:
-        primary = "R"
-    else:
-        xs_c = max(0.50, min(1.0, float(x_scale)))
-        cy = math.cos(float(yaw_rad))
-        sy = math.sin(float(yaw_rad))
-        ct = math.cos(float(tilt_rad))
-        st = math.sin(float(tilt_rad))
-        n3_L = rest_L["N3"]
-        n3_R = rest_R["N3"]
-        z_L = -sy * (float(n3_L[0]) * xs_c) + cy * (float(n3_L[1]) * st + float(n3_L[2]) * ct)
-        z_R = -sy * (float(n3_R[0]) * xs_c) + cy * (float(n3_R[1]) * st + float(n3_R[2]) * ct)
-        if abs(z_R - z_L) > 1e-6:
-            primary = "R" if z_R > z_L else "L"
-        else:
-            primary = "R" if w_R > w_L + 1e-6 else "L"
+    primary = select_primary_n3_side(
+        rest_L,
+        rest_R,
+        side_weights,
+        yaw_rad,
+        x_scale=x_scale,
+        preferred_side=preferred_side,
+    )
     p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
     return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
 
@@ -272,10 +295,20 @@ def evaluate_rendered_n3_lobes(
     dy_roi: np.ndarray,
     *,
     x_scale: float = 1.0,
+    preferred_side: str | None = None,
 ) -> tuple[float, float, float, float, bool]:
-    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from pose weights."""
+    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from 3D depth."""
     ax, ay = project_primary_n3_lobe_xy(
-        ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale
+        ox,
+        oy,
+        rest_L,
+        rest_R,
+        side_weights,
+        yaw_rad,
+        tilt_rad,
+        px_per_mm,
+        x_scale=x_scale,
+        preferred_side=preferred_side,
     )
     dx_n3, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx_roi, dy_roi)
     return (ax, ay, dx_n3, dy_n3, ok)

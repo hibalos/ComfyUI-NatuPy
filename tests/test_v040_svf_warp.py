@@ -28,7 +28,7 @@ import numpy as np
 import pytest
 
 from natupy_comfy import cli, tracker, warp
-from natupy_comfy.perception.protocol import AlphaROI
+from natupy_comfy.perception.protocol import AlphaROI, FramePerception, PersonPerception
 from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
 from natupy_comfy.warp.bg_lock import alpha_roi_to_full_mask
 from natupy_comfy.warp.clean_plate import (
@@ -53,6 +53,7 @@ from natupy_comfy.warp.tps import (
     evaluate_rendered_n3_lobes,
     get_canonical_rest,
     project_primary_n3_lobe_xy,
+    select_primary_n3_side,
     solve_rendered_n3_displacement,
 )
 
@@ -2229,3 +2230,754 @@ def test_v040_r2_still_strict_interior_zero_shift_continuity_and_zero_motion_sta
     assert float(np.max(np.abs(r_zero.images_rgb - ref_f32[0][None, ...]))) == 0.0
     assert float(r_zero.bust_mask.max()) == 0.0
     assert float(r_zero.latent_mask.max()) == 0.0
+
+
+# =============================================================================
+# Test 8 — R3 Audit Regression Suite (Astra + Opus Polish Gate)
+# =============================================================================
+
+
+def test_v040_r3_unconditional_float32_remap_det_j_invariant(monkeypatch: pytest.MonkeyPatch):
+    """Astra P0-1: Exact float32 (map_x, map_y) passed to cv2.remap satisfies float64 4-corner detJ >= 0.20
+    and matches reported min_det_j_px within 1e-6."""
+    h, w, ppm = 360, 400, 0.8
+    ox, oy = 303.0, 334.0
+    yaw_rad = 0.1227319547076105
+    disp = _const_disp_mm(-1.7617680118352617, 1.2740284204483032, 0.0)
+
+    svf_res = build_3d_svf_field(disp, disp, yaw_rad, 0.0)
+    samp = _sample_svf_field_to_roi(svf_res, ox, oy, ppm, h, w)
+    assert samp is not None
+    x0, y0, x1, y1, dx_raw, dy_raw, sup_roi, lm_roi = samp
+
+    rng = np.random.default_rng(301)
+    img_u8 = rng.integers(20, 235, size=(h, w, 3), dtype=np.uint8)
+    out_u8 = img_u8.copy()
+
+    captured_maps: list[tuple[np.ndarray, np.ndarray]] = []
+    real_remap = cv2.remap
+
+    def _spy_remap(src: np.ndarray, map1: np.ndarray, map2: np.ndarray, *args, **kwargs):
+        captured_maps.append((map1.copy(), map2.copy()))
+        return real_remap(src, map1, map2, *args, **kwargs)
+
+    monkeypatch.setattr(cv2, "remap", _spy_remap)
+
+    zero_fb: list[bool] = []
+    _, _, clamped, _, _, reported_min_det_j, eff_disp_px, _ = _finalize_and_remap_roi(
+        img_u8,
+        out_u8,
+        x0,
+        y0,
+        x1,
+        y1,
+        dx_raw.copy(),
+        dy_raw.copy(),
+        sup_roi.copy(),
+        lm_roi.copy(),
+        None,
+        has_external_matte=False,
+        zero_fallback_out=zero_fb,
+    )
+    assert len(captured_maps) >= 1, "Expected cv2.remap to be called inside _finalize_and_remap_roi"
+    assert clamped is True, "Astra P0-1 repro should engage float32 remap Jacobian guard"
+    assert not zero_fb, "Unexpected zero-field fallback on Astra P0-1 repro"
+    assert eff_disp_px > 0.5
+    assert reported_min_det_j >= 0.20
+
+    for map_x, map_y in captured_maps:
+        assert map_x.dtype == np.float32 and map_y.dtype == np.float32
+        rh, rw = map_x.shape[:2]
+        eff_dx64 = np.arange(rw, dtype=np.float64)[None, :] - map_x.astype(np.float64)
+        eff_dy64 = np.arange(rh, dtype=np.float64)[:, None] - map_y.astype(np.float64)
+        actual_min_det_j = compute_pixel_det_j_min(eff_dx64, eff_dy64)
+        assert actual_min_det_j >= 0.20, (
+            f"Captured float32 cv2.remap map violated detJ >= 0.20: actual={actual_min_det_j:.6f}"
+        )
+        assert abs(reported_min_det_j - actual_min_det_j) < 1e-6, (
+            f"Reported min_det_j ({reported_min_det_j:.8f}) drifted from actual cv2.remap detJ ({actual_min_det_j:.8f})"
+        )
+        corners = _cell_four_corner_det_j_f64(eff_dx64, eff_dy64)
+        assert int(np.sum(np.any(corners < 0.20, axis=-1))) == 0
+
+
+def test_v040_r3_still_strict_interior_alpha_lt_050_boundary():
+    """Astra P1-1: still.py strict_interior locks ALL orig_alpha < 0.50 (0/255 diff, 0 bust/latent mask)
+    for thorax_scale 0.0 & 0.72 across all 4 VAE strides on synthetic soft-gradient AND real O1_side f=10."""
+    strides = ("pixel_1x", "wan_4x", "ltx_8x", "h3_17_5")
+
+    def _verify_strict_interior(
+        ref_f32: np.ndarray,
+        tr_obj: tracker.TrackAnalysisResult,
+        sim_obj: Any,
+        label: str,
+    ) -> None:
+        h_s, w_s = ref_f32.shape[1], ref_f32.shape[2]
+        matte0 = tr_obj.shots[0].person_mattes[0]
+        assert matte0 is not None and not bool(matte0.is_external)
+        orig_alpha = alpha_roi_to_full_mask(matte0, h_s, w_s)
+        lt050 = orig_alpha < np.float32(0.50)
+        fringe = (orig_alpha > np.float32(0.01)) & lt050
+        ge050 = orig_alpha >= np.float32(0.50)
+        assert int(fringe.sum()) > 100, f"{label}: expected soft-gradient fringe in (0.01, 0.50)"
+        assert int(ge050.sum()) > 500
+
+        for th_sc in (0.0, 0.72):
+            for stride in strides:
+                r = warp_still_image_canvas(
+                    ref_f32,
+                    sim_obj,
+                    confirm_adult_character=True,
+                    confirm_generated_or_cg=True,
+                    track=tr_obj,
+                    bg_lock_mode="strict_interior",
+                    thorax_scale=th_sc,
+                    video_vae_stride=stride,
+                )
+                assert r.applied is True, f"{label} th={th_sc} stride={stride}: {r.reason}"
+                assert r.telemetry["bg_lock_strategy"] == "strict_interior"
+                max_diff_lt050 = float(np.max(np.abs(r.images_rgb - ref_f32)[:, lt050]))
+                max_bm_lt050 = float(r.bust_mask[:, lt050].max())
+                max_lm_lt050 = float(r.latent_mask[:, lt050].max())
+                assert max_diff_lt050 == 0.0, (
+                    f"{label} th={th_sc} stride={stride}: orig_alpha < 0.50 changed by {max_diff_lt050 * 255.0:.3f}/255"
+                )
+                assert max_bm_lt050 == 0.0, f"{label} th={th_sc} stride={stride}: bust_mask leaked into alpha < 0.50"
+                assert max_lm_lt050 == 0.0, f"{label} th={th_sc} stride={stride}: latent_mask leaked into alpha < 0.50"
+
+                # Interior (orig_alpha >= 0.50) MUST actively deform
+                max_diff_in = float(np.max(np.abs(r.images_rgb - ref_f32)[:, ge050]))
+                assert max_diff_in > 0.05, (
+                    f"{label} th={th_sc} stride={stride}: interior did not deform (max_diff={max_diff_in:.4f})"
+                )
+                assert float(r.bust_mask[:, ge050].max()) > 0.5
+                assert float(r.latent_mask[:, ge050].max()) > 0.1
+
+    # 1) Always-run synthetic soft-gradient matte (alpha in [0, 1] wide smooth ramp)
+    frames_syn, masks_syn, poses_syn = _make_textured_person_clip(n=1, h=384, w=384, hop_amp=0.0, seed=311)
+    ref_syn = frames_syn.astype(np.float32) / 255.0
+    tr_syn = tracker.analyze_video_track(
+        frames_syn, fps=24.0, pose_keypoints=poses_syn, person_mask=masks_syn, bg_lock_mode="external_only"
+    )
+    assert tr_syn.has_eligible_subject is True
+    soft_alpha = cv2.GaussianBlur(masks_syn[0].astype(np.float32), (31, 31), 7.0)
+    tr_syn.shots[0].person_mattes = [
+        AlphaROI(x0=0, y0=0, x1=384, y1=384, mask_f32=soft_alpha, is_external=False)
+    ]
+    tr_syn.shots[0].matte_active = True
+    sim_syn = simulate_from_activity(743.54, "none", "jump_rope", frames=12, fps=24.0, confirm_adult_character=True)
+    _verify_strict_interior(ref_syn, tr_syn, sim_syn, "synthetic_soft_gradient")
+
+    # 2) Real O1_side frame 10 (743.54 mL, none, jump_rope, 12 frames) when NATUPY_SMOKE_VIDEO is set
+    if HAS_REAL_O1:
+        cap = cv2.VideoCapture(SMOKE_VIDEO)
+        fps_o1 = cap.get(cv2.CAP_PROP_FPS) or 24.0
+        bgr10 = None
+        for _ in range(11):
+            ok, bgr_cur = cap.read()
+            if not ok:
+                break
+            bgr10 = bgr_cur
+        cap.release()
+        assert bgr10 is not None
+        f10_rgb = cv2.cvtColor(bgr10, cv2.COLOR_BGR2RGB)
+        ref_o1 = f10_rgb[None, ...].astype(np.float32) / 255.0
+        tr_o1 = tracker.analyze_video_track(f10_rgb[None, ...], fps=fps_o1, bg_lock_mode="strict_interior")
+        assert tr_o1.has_eligible_subject is True
+        sim_o1 = simulate_from_activity(
+            743.54, "none", "jump_rope", frames=12, fps=fps_o1, confirm_adult_character=True
+        )
+        _verify_strict_interior(ref_o1, tr_o1, sim_o1, "real_O1_f10")
+
+
+def test_v040_r3_targeted_multi_person_bystander_tier1_exclusion_via_real_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Astra P1-2 + Opus P1: Real analyze_video_track + warp_video_self_refine excludes stationary &
+    walking/dropout bystanders under target_track=0 (analyze_all_people False & True) and fails closed on legacy ShotTrack."""
+    from natupy_comfy.warp import pipeline as warp_pipeline
+
+    class _SynthTwoPersonBackend:
+        def __init__(self, frame_perceptions: list[FramePerception]) -> None:
+            self._fps = frame_perceptions
+
+        def perceive_shot(
+            self,
+            frames_u8_rgb: np.ndarray,
+            *,
+            run_segmentation: bool = True,
+            external_person_mask: np.ndarray | None = None,
+        ) -> list[FramePerception]:
+            return self._fps[: int(frames_u8_rgb.shape[0])]
+
+        def close(self) -> None:
+            return None
+
+    def _build_person_perception(
+        cx: float,
+        cy: float,
+        h_im: int,
+        w_im: int,
+        *,
+        scale: float,
+    ) -> tuple[PersonPerception, np.ndarray]:
+        xy, cf = _make_coco17_pose(cx, cy, scale=scale, yaw_deg=0.0)
+        bx0 = max(0.0, cx - 58.0 * scale)
+        by0 = max(0.0, cy - 135.0 * scale)
+        bx1 = min(float(w_im), cx + 58.0 * scale)
+        by1 = min(float(h_im), cy + 165.0 * scale)
+        x0 = max(0, int(round(bx0)) - 12)
+        y0 = max(0, int(round(by0)) - 12)
+        x1 = min(w_im, int(round(bx1)) + 12)
+        y1 = min(h_im, int(round(by1)) + 12)
+        m = np.zeros((h_im, w_im), dtype=np.float32)
+        cv2.circle(m, (int(round(cx)), int(round(cy - 105.0 * scale))), int(round(24.0 * scale)), 1.0, -1)
+        cv2.ellipse(
+            m,
+            (int(round(cx)), int(round(cy + 18.0 * scale))),
+            (int(round(52.0 * scale)), int(round(115.0 * scale))),
+            0,
+            0,
+            360,
+            1.0,
+            -1,
+        )
+        roi = AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=m[y0:y1, x0:x1].copy(), is_external=False)
+        return (
+            PersonPerception(
+                bbox_xyxy=(bx0, by0, bx1, by1),
+                det_score=0.95,
+                kpts_xy=xy,
+                kpts_conf=cf,
+                person_matte=roi,
+                source="onnx_yolox_rtmpose",
+            ),
+            m,
+        )
+
+    real_build_t1 = warp_pipeline.build_shot_clean_plate
+    captured_t1: list[tuple[ShotCleanPlate | None, list[Any], list[bool] | None]] = []
+
+    def _spy_build_t1(frames_s, mattes_s, *args, **kwargs):
+        pl = real_build_t1(frames_s, mattes_s, *args, **kwargs)
+        captured_t1.append((pl, list(mattes_s), kwargs.get("valid_frames")))
+        return pl
+
+    monkeypatch.setattr(warp_pipeline, "build_shot_clean_plate", _spy_build_t1)
+
+    # Shared textured cool blue-green world (R <= 0.30 everywhere -> any magenta (1, 0, 1) leak stands out immediately)
+    def _make_cool_world(h_w: int, w_w: int) -> np.ndarray:
+        wy, wx = np.mgrid[0:h_w, 0:w_w].astype(np.float32)
+        world = np.stack(
+            [
+                np.clip(40 + 25 * np.sin(wx * 0.13) * np.cos(wy * 0.09), 15, 75).astype(np.uint8),
+                np.clip(145 + 35 * np.cos(wx * 0.08 + wy * 0.11), 95, 195).astype(np.uint8),
+                np.clip(165 + 35 * np.sin((wx - wy) * 0.09), 115, 215).astype(np.uint8),
+            ],
+            axis=-1,
+        )
+        world[(wx.astype(np.int32) % 32) < 3, 1] = 220
+        world[(wy.astype(np.int32) % 32) < 3, 2] = 235
+        return world
+
+    # --- Sub-test A (Astra repro): stationary magenta (1, 0, 1) bystander, moving camera, target_track=0 ---
+    n_a, h_a, w_a = 10, 384, 512
+    pad_a = 80
+    world_a = _make_cool_world(h_a, w_a + 2 * pad_a)
+    cam_dx_gt = np.array([-3.0 * t for t in range(n_a)], dtype=np.float32)
+    gx_a, gy_a = np.meshgrid(np.arange(w_a, dtype=np.float32), np.arange(h_a, dtype=np.float32))
+    by_world_x0 = 285.0
+    frames_a = np.empty((n_a, h_a, w_a, 3), dtype=np.uint8)
+    fps_a: list[FramePerception] = []
+    for t in range(n_a):
+        bg_t = cv2.remap(
+            world_a, gx_a + np.float32(pad_a) - cam_dx_gt[t], gy_a, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        fr = bg_t.copy()
+        t_cx = 165.0 + 0.5 * float(cam_dx_gt[t])
+        t_cy = 192.0 + 16.0 * math.sin(2.0 * math.pi * 2.0 * (t / 24.0))
+        p0, m0 = _build_person_perception(t_cx, t_cy, h_a, w_a, scale=0.80)
+        b_cx = by_world_x0 + float(cam_dx_gt[t])
+        p1, m1 = _build_person_perception(b_cx, 192.0, h_a, w_a, scale=0.80)
+        fr[m0 > 0.5] = (60, 110, 180)
+        fr[m1 > 0.5] = (255, 0, 255)
+        frames_a[t] = fr
+        fps_a.append(FramePerception(frame_idx=t, people=[p0, p1]))
+
+    for all_p in (False, True):
+        tr_a = tracker.analyze_video_track(
+            frames_a,
+            fps=24.0,
+            target_track=0,
+            analyze_all_people=all_p,
+            bg_lock_mode="auto",
+            camera_stabilize=True,
+            perception_backend=_SynthTwoPersonBackend(fps_a),
+        )
+        assert tr_a.has_eligible_subject is True
+        sh_a = tr_a.shots[0]
+        assert sh_a.person_count == 2
+        assert sh_a.cam_motion_known is True
+        assert abs(float(sh_a.cam_cum_dx[-1])) > 10.0
+        assert len(sh_a.all_people_boxes_by_frame) == n_a
+
+        captured_t1.clear()
+        r_a = warp.warp_video_self_refine(
+            frames_a,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_a,
+            target_track=0,
+            bg_lock_mode="auto",
+            warp_mode="additive",
+            compact_output=True,
+        )
+        assert r_a.applied is True
+        assert len(captured_t1) == 1
+        pl_a, _, _ = captured_t1[0]
+        assert pl_a is not None and bool(pl_a.valid_mask.any())
+        _, val_by_a = pl_a.sample_for_frame(0, int(by_world_x0) - 24, 132, int(by_world_x0) + 24, 252)
+        assert int(val_by_a.sum()) == 0, (
+            f"Sub-test A (all_p={all_p}): stationary bystander had {int(val_by_a.sum())} valid Tier-1 pixels"
+        )
+        assert float(pl_a.bg_rgb_f32[pl_a.valid_mask, 0].max()) < 0.35, (
+            f"Sub-test A (all_p={all_p}): magenta contamination in Tier-1 plate"
+        )
+
+    # --- Sub-test B (Opus repro): walking bystander (+5 px/frame + 1-frame dropout) 155-175 px ahead ---
+    n_b, h_b, w_b = 12, 448, 576
+    world_b = _make_cool_world(h_b, w_b)
+    frames_b = np.empty((n_b, h_b, w_b, 3), dtype=np.uint8)
+    fps_b: list[FramePerception] = []
+    t_cx_b = 160.0
+    dropout_t = 2  # Bystander is 165 px ahead (155..175 px window) on dropout frame!
+    for t in range(n_b):
+        fr = world_b.copy()
+        t_cy = 224.0 + 18.0 * math.sin(2.0 * math.pi * 2.0 * (t / 24.0))
+        p0, m0 = _build_person_perception(t_cx_b, t_cy, h_b, w_b, scale=1.50)
+        b_cx = t_cx_b + 155.0 + 5.0 * float(t)
+        p1, m1 = _build_person_perception(b_cx, 224.0, h_b, w_b, scale=0.80)
+        fr[m0 > 0.5] = (60, 110, 180)
+        fr[m1 > 0.5] = (255, 0, 255)
+        frames_b[t] = fr
+        fps_b.append(FramePerception(frame_idx=t, people=[p0] if t == dropout_t else [p0, p1]))
+
+    bx_drop = int(round(t_cx_b + 155.0 + 5.0 * float(dropout_t)))
+    for all_p in (False, True):
+        tr_b = tracker.analyze_video_track(
+            frames_b,
+            fps=24.0,
+            target_track=0,
+            analyze_all_people=all_p,
+            bg_lock_mode="auto",
+            camera_stabilize=True,
+            perception_backend=_SynthTwoPersonBackend(fps_b),
+        )
+        assert tr_b.has_eligible_subject is True
+        sh_b = tr_b.shots[0]
+        assert sh_b.person_count == 2
+        # Confirm 1-frame detector dropout at t=2 was gap-bridged in all_people_boxes_by_frame
+        drop_cids = {entry[0] for entry in sh_b.all_people_boxes_by_frame.get(dropout_t, ())}
+        assert {0, 1}.issubset(drop_cids), f"Sub-test B (all_p={all_p}): dropout t={dropout_t} not bridged: {drop_cids}"
+
+        captured_t1.clear()
+        r_b = warp.warp_video_self_refine(
+            frames_b,
+            fps=24.0,
+            volume_ml=743.54,
+            condition="none",
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_b,
+            target_track=0,
+            bg_lock_mode="auto",
+            warp_mode="additive",
+            compact_output=True,
+        )
+        assert r_b.applied is True
+        assert len(captured_t1) == 1
+        pl_b, _, _ = captured_t1[0]
+        assert pl_b is not None and bool(pl_b.valid_mask.any())
+        # Verify the walking bystander at dropout frame actually lies inside the Tier-1 ROI (non-vacuous!)
+        assert pl_b.ref_x0 < bx_drop - 10 and bx_drop + 10 < pl_b.ref_x1, (
+            f"Bystander x={bx_drop} outside Tier-1 ROI ({pl_b.ref_x0}, {pl_b.ref_x1})"
+        )
+        magenta_leaked = int(
+            np.sum(pl_b.valid_mask & (pl_b.bg_rgb_f32[..., 0] > 0.45) & (pl_b.bg_rgb_f32[..., 1] < 0.30))
+        )
+        assert magenta_leaked == 0, f"Sub-test B (all_p={all_p}): {magenta_leaked} leaked bystander pixels in Tier-1"
+        assert float(pl_b.bg_rgb_f32[pl_b.valid_mask, 0].max()) < 0.35
+
+    # --- Sub-test C (Fail-closed legacy): person_count=2, empty sub_tracks, empty all_people_boxes_by_frame ---
+    frames_c, masks_c, poses_c = _make_textured_person_clip(n=10, h=384, w=384, hop_amp=16.0, seed=319)
+    tr_leg = tracker.analyze_video_track(
+        frames_c,
+        fps=24.0,
+        pose_keypoints=poses_c,
+        person_mask=masks_c,
+        bg_lock_mode="external_only",
+        camera_stabilize=True,
+    )
+    assert tr_leg.has_eligible_subject is True
+    _mark_internal_mattes(tr_leg)
+    sh_leg = tr_leg.shots[0]
+    sh_leg.cam_motion_known = True
+    sh_leg.cam_cum_dx = np.zeros(10, dtype=np.float32)
+    sh_leg.cam_cum_dy = np.zeros(10, dtype=np.float32)
+    sh_leg.tracker_noise_px = 0.05
+    sh_leg.person_count = 2
+    sh_leg.selected_track = 0
+    sh_leg.sub_tracks = []
+    sh_leg.all_people_boxes_by_frame = {}
+
+    captured_t1.clear()
+    r_leg = warp.warp_video_self_refine(
+        frames_c,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_leg,
+        target_track=0,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_leg.applied is True
+    assert len(captured_t1) == 0, "Legacy multi-person ShotTrack without sub_tracks/boxes must skip Tier-1 fail-closed"
+
+
+def test_v040_r3_primary_n3_lobe_3d_depth_hysteresis_no_frontal_flip():
+    """Opus P2-1: Pure 3D depth hysteresis prevents frontal L<->R chatter flips, preserves 0.00 px REF parity vs
+    cli.py 0 mL across frontal jitter & +6..+9 deg margin oscillation, and keeps +50 deg R-lobe gain/continuity."""
+    rest_L, rest_R = get_canonical_rest()
+
+    # 1) Direct sequence 0.0 -> +0.1 -> -0.1 -> +3.0 -> -3.0 deg: 0 flips, stays "L", continuous apex_x ~383 px
+    pref: str | None = None
+    sides: list[str] = []
+    apex_xs: list[float] = []
+    for deg in (0.0, 0.1, -0.1, 3.0, -3.0):
+        yr = math.radians(deg)
+        sw = _side_visibility_weights_for_yaw(yr)
+        pref = select_primary_n3_side(rest_L, rest_R, sw, yr, preferred_side=pref)
+        ax, _ = project_primary_n3_lobe_xy(300.0, 240.0, rest_L, rest_R, sw, yr, 0.0, 0.8, preferred_side=pref)
+        sides.append(pref)
+        apex_xs.append(float(ax))
+    assert sides == ["L", "L", "L", "L", "L"], f"Unexpected frontal lobe flip: {sides}"
+    assert all(375.0 <= ax <= 392.0 for ax in apex_xs), f"apex_x drifted away from ~383 px: {apex_xs}"
+    assert abs(apex_xs[0] - 383.24) < 1.0
+    assert float(np.max(np.abs(np.diff(apex_xs)))) < 12.0
+
+    # 2) 24 frames of frontal ±1 px pose jitter + 24 frames hovering across 25 mm depth margin (+6..+9 deg)
+    n_f = 24
+    d10_m = {k: (0.0, 0.010, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim_24 = simulate_from_activity(534.21, "none", "jump_rope", frames=n_f, fps=24.0, confirm_adult_character=True)
+    sim_24.displacements_L = [dict(d10_m) for _ in range(n_f)]
+    sim_24.displacements_R = [dict(d10_m) for _ in range(n_f)]
+
+    # 2a) Frontal ±1 px pose jitter
+    rng = np.random.default_rng(321)
+    frames_fj, masks_fj, poses_fj = _make_textured_person_clip(n=n_f, h=384, w=384, hop_amp=0.0, seed=321)
+    for fi in range(n_f):
+        kp = poses_fj[fi]["people"][0]["pose_keypoints_2d"]
+        # Perturb nose & shoulder x by ±1 px to induce small frontal yaw sign jitter around 0 deg
+        kp[0] += float(rng.choice([-1.0, 1.0]))
+        kp[5 * 3] += float(rng.choice([-1.0, 1.0]))
+        kp[6 * 3] += float(rng.choice([-1.0, 1.0]))
+    tr_fj = tracker.analyze_video_track(
+        frames_fj, fps=24.0, pose_keypoints=poses_fj, person_mask=masks_fj, bg_lock_mode="external_only"
+    )
+    assert tr_fj.has_eligible_subject is True
+    _mark_internal_mattes(tr_fj)
+    sh_fj = tr_fj.shots[0]
+    sh_fj.w_yaw = np.ones(n_f, dtype=np.float32)
+    sh_fj.w_track = np.ones(n_f, dtype=np.float32)
+    sh_fj.w_pose = np.ones(n_f, dtype=np.float32)
+    sh_fj.w_visible = np.ones(n_f, dtype=np.float32)
+    sh_fj.tracker_noise_px = 0.05
+
+    r_fj_act = warp.warp_video_self_refine(
+        frames_fj,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_fj,
+        motion_override=sim_24,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    r_fj_z0 = warp.warp_video_self_refine(
+        frames_fj,
+        fps=24.0,
+        volume_ml=0.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_fj,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_fj_act.applied is True and r_fj_z0.applied is False
+    apx_fj = np.asarray(r_fj_act.telemetry["apex_x_series_px"], dtype=np.float64)
+    assert float(np.max(np.abs(np.diff(apx_fj)))) < 5.0, f"Frontal ±1 px jitter caused lobe flip: {apx_fj}"
+    ctx_fj_act = cli._prepare_guide_context(frames_fj, r_fj_act, tr_fj, volume_ml=534.21, condition="none", fps=24.0)
+    ctx_fj_z0 = cli._prepare_guide_context(frames_fj, r_fj_z0, tr_fj, volume_ml=0.0, condition="none", fps=24.0)
+    drift_fj = np.hypot(ctx_fj_act["anchor_x"] - ctx_fj_z0["anchor_x"], ctx_fj_act["anchor_y"] - ctx_fj_z0["anchor_y"])
+    assert float(drift_fj.max()) == 0.0, f"Frontal jitter REF drift vs cli 0 mL: {drift_fj.max():.6f} px"
+
+    # 2b) 24 frames hovering oscillation across the 25 mm depth margin (+6..+9 deg)
+    yaws_hov = np.array([9.0 if (i % 2 == 0) else 6.0 for i in range(n_f)], dtype=np.float64)
+    frames_hov, masks_hov, poses_hov = _make_textured_person_clip(
+        n=n_f, h=384, w=384, hop_amp=0.0, yaw_deg_series=yaws_hov, seed=322
+    )
+    tr_hov = tracker.analyze_video_track(
+        frames_hov, fps=24.0, pose_keypoints=poses_hov, person_mask=masks_hov, bg_lock_mode="external_only"
+    )
+    assert tr_hov.has_eligible_subject is True
+    _mark_internal_mattes(tr_hov)
+    sh_hov = tr_hov.shots[0]
+    sh_hov.yaw_rad = np.deg2rad(yaws_hov).astype(np.float32)
+    sh_hov.w_yaw = np.ones(n_f, dtype=np.float32)
+    sh_hov.w_track = np.ones(n_f, dtype=np.float32)
+    sh_hov.w_pose = np.ones(n_f, dtype=np.float32)
+    sh_hov.w_visible = np.ones(n_f, dtype=np.float32)
+    sh_hov.tracker_noise_px = 0.05
+
+    r_hov_act = warp.warp_video_self_refine(
+        frames_hov,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_hov,
+        motion_override=sim_24,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    r_hov_z0 = warp.warp_video_self_refine(
+        frames_hov,
+        fps=24.0,
+        volume_ml=0.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_hov,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_hov_act.applied is True and r_hov_z0.applied is False
+    apx_hov = np.asarray(r_hov_act.telemetry["apex_x_series_px"], dtype=np.float64)
+    assert float(np.max(np.abs(np.diff(apx_hov)))) < 5.0, (
+        f"+6..+9 deg margin oscillation caused chatter flip: max step={np.max(np.abs(np.diff(apx_hov))):.2f} px"
+    )
+    ctx_hov_act = cli._prepare_guide_context(
+        frames_hov, r_hov_act, tr_hov, volume_ml=534.21, condition="none", fps=24.0
+    )
+    ctx_hov_z0 = cli._prepare_guide_context(frames_hov, r_hov_z0, tr_hov, volume_ml=0.0, condition="none", fps=24.0)
+    drift_hov = np.hypot(
+        ctx_hov_act["anchor_x"] - ctx_hov_z0["anchor_x"], ctx_hov_act["anchor_y"] - ctx_hov_z0["anchor_y"]
+    )
+    assert float(drift_hov.max()) == 0.0, f"+6..+9 deg oscillation REF drift vs cli 0 mL: {drift_hov.max():.6f} px"
+
+    # 3) +50 deg still picks "R", gain in [0.95, 1.05], and 50.3 -> 50.4 deg step < 0.5 px
+    yr50 = math.radians(50.0)
+    assert select_primary_n3_side(rest_L, rest_R, _side_visibility_weights_for_yaw(yr50), yr50) == "R"
+    n_p50 = 6
+    yaws_50 = np.array([50.0, 50.1, 50.2, 50.3, 50.4, 50.5], dtype=np.float64)
+    frames_50, masks_50, poses_50 = _make_textured_person_clip(
+        n=n_p50, h=384, w=384, hop_amp=0.0, yaw_deg_series=yaws_50, seed=323
+    )
+    tr_50 = tracker.analyze_video_track(
+        frames_50, fps=24.0, pose_keypoints=poses_50, person_mask=masks_50, bg_lock_mode="external_only"
+    )
+    assert tr_50.has_eligible_subject is True
+    _mark_internal_mattes(tr_50)
+    sh_50 = tr_50.shots[0]
+    sh_50.yaw_rad = np.deg2rad(yaws_50).astype(np.float32)
+    sh_50.w_yaw = np.ones(n_p50, dtype=np.float32)
+    sh_50.w_track = np.ones(n_p50, dtype=np.float32)
+    sh_50.w_pose = np.ones(n_p50, dtype=np.float32)
+    sh_50.w_visible = np.ones(n_p50, dtype=np.float32)
+    sh_50.tracker_noise_px = 0.05
+    sim_50 = simulate_from_activity(534.21, "none", "jump_rope", frames=n_p50, fps=24.0, confirm_adult_character=True)
+    sim_50.displacements_L = [dict(d10_m) for _ in range(n_p50)]
+    sim_50.displacements_R = [dict(d10_m) for _ in range(n_p50)]
+    r_50 = warp.warp_video_self_refine(
+        frames_50,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_50,
+        motion_override=sim_50,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_50.applied is True
+    gain_50 = float(r_50.telemetry["rendered_n3_dy_series_px"][0]) / (-10.0 * float(sh_50.px_per_mm))
+    assert 0.95 <= gain_50 <= 1.05, f"+50 deg N3 gain out of [0.95, 1.05]: {gain_50:.4f}"
+    apx_50 = np.asarray(r_50.telemetry["apex_x_series_px"], dtype=np.float64)
+    apy_50 = np.asarray(r_50.telemetry["apex_y_series_px"], dtype=np.float64)
+    step_503_504 = math.hypot(float(apx_50[4] - apx_50[3]), float(apy_50[4] - apy_50[3]))
+    assert step_503_504 < 0.5, f"50.3->50.4 deg apex step {step_503_504:.4f} px (>= 0.5 px)"
+
+
+def test_v040_r3_smooth_low_texture_occluder_detection_and_static_wall_rejection():
+    """Opus P2-2: Smooth uniform low-texture bar crossing chest at ~9 px/frame with zero arm keypoints
+    is detected across contrast=12, contrast=90, and hopping (±16 px), while jumping solid dark person
+    against stationary wall still produces 0 false positives."""
+    n, h, w = 13, 384, 384
+    yy, xx = np.mgrid[0:h, 0:w]
+    wall = np.stack(
+        [
+            np.clip(115 + 24 * np.sin(xx * 0.11), 40, 210).astype(np.uint8),
+            np.clip(128 + 20 * np.cos(yy * 0.11), 40, 210).astype(np.uint8),
+            np.clip(140 + 22 * np.sin((xx + yy) * 0.08), 40, 210).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+
+    def _run_bar_probe(contrast: int | None, hop_amp: float) -> int:
+        frames = np.empty((n, h, w, 3), dtype=np.uint8)
+        masks = np.zeros((n, h, w), dtype=np.float32)
+        poses: list[dict] = []
+        for f in range(n):
+            dy = hop_amp * math.sin(2.0 * math.pi * 2.0 * (f / 24.0)) if hop_amp > 0.0 else 0.0
+            cx, cy = w * 0.5, h * 0.5 + dy
+            xy, cf = _make_coco17_pose(cx, cy, scale=0.85, yaw_deg=0.0)
+            cf[7:11] = 0.0  # ZERO arm keypoints -> isolates DIS outlier detector
+            poses.append(_pose_to_openpose(xy, cf, w, h))
+
+            fr = wall.copy()
+            fg = np.zeros((h, w), dtype=np.uint8)
+            cv2.circle(fg, (int(round(cx)), int(round(cy - 105.0))), 28, 1, -1)
+            cv2.ellipse(fg, (int(round(cx)), int(round(cy + 20.0))), (64, 118), 0, 0, 360, 1, -1)
+            # Uniform mid-gray chest interior (90, 90, 90) with realistic neckline & waistband boundaries
+            fr[fg > 0] = (90, 90, 90)
+            fr[(fg > 0) & (yy < int(round(cy - 40.0)))] = (205, 170, 150)
+            fr[(fg > 0) & (yy > int(round(cy + 44.0)))] = (40, 45, 65)
+
+            if contrast is not None:
+                bc = 90 + contrast
+                bx = int(round(192.0 - 54.0 + 9.0 * float(f)))
+                by = 192
+                cv2.rectangle(fr, (bx - 10, by - 25), (bx + 10, by + 25), (bc, bc, bc), -1)
+            frames[f] = fr
+            masks[f] = fg.astype(np.float32)
+
+        tr = tracker.analyze_video_track(
+            frames, fps=24.0, pose_keypoints=poses, person_mask=masks, bg_lock_mode="external_only"
+        )
+        assert tr.has_eligible_subject is True
+        return int(np.sum(tr.shots[0].occ_coverage > 0.0))
+
+    det_c12 = _run_bar_probe(contrast=12, hop_amp=0.0)
+    det_c90 = _run_bar_probe(contrast=90, hop_amp=0.0)
+    det_c90_hop = _run_bar_probe(contrast=90, hop_amp=16.0)
+    det_no_bar_hop = _run_bar_probe(contrast=None, hop_amp=16.0)
+
+    assert det_c12 >= 8, f"Contrast 12 smooth bar detected on only {det_c12}/13 frames (expected >= 8)"
+    assert det_c90 >= 8, f"Contrast 90 smooth bar detected on only {det_c90}/13 frames (expected >= 8)"
+    assert det_c90_hop >= 6, f"Contrast 90 hopping smooth bar detected on only {det_c90_hop}/13 frames (expected >= 6)"
+    assert det_no_bar_hop == 0, f"Unoccluded hopping probe produced {det_no_bar_hop} false positives"
+
+    # Jumping solid dark person against high-contrast stationary checkerboard wall -> 0 false positives!
+    tile_w = (((xx // 16) + (yy // 16)) & 1).astype(np.uint8)
+    chk_wall = np.where(
+        tile_w[..., None] == 0,
+        np.array([210, 195, 175], dtype=np.uint8),
+        np.array([62, 74, 96], dtype=np.uint8),
+    )
+    frames_dark = np.empty((n, h, w, 3), dtype=np.uint8)
+    masks_dark = np.zeros((n, h, w), dtype=np.float32)
+    poses_dark: list[dict] = []
+    for f in range(n):
+        dy = 24.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))
+        cx, cy = w * 0.5, h * 0.5 + dy
+        xy, cf = _make_coco17_pose(cx, cy, scale=0.85, yaw_deg=85.0)
+        cf[7:11] = 0.0
+        poses_dark.append(_pose_to_openpose(xy, cf, w, h))
+        fr = chk_wall.copy()
+        fg = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(fg, (int(round(cx + 15.0)), int(round(cy - 105.0))), 28, 1, -1)
+        cv2.ellipse(fg, (int(round(cx + 5.0)), int(round(cy + 15.0))), (48, 120), 0, 0, 360, 1, -1)
+        cv2.ellipse(fg, (int(round(cx + 52.0)), int(round(cy - 12.0))), (32, 24), 0, 0, 360, 1, -1)
+        fr[fg > 0] = (32, 38, 62)
+        frames_dark[f] = fr
+        masks_dark[f] = fg.astype(np.float32)
+
+    tr_dark = tracker.analyze_video_track(
+        frames_dark, fps=24.0, pose_keypoints=poses_dark, person_mask=masks_dark, bg_lock_mode="external_only"
+    )
+    assert tr_dark.has_eligible_subject is True
+    assert float(tr_dark.shots[0].occ_coverage.max()) == 0.0
+    assert float(tr_dark.occlusion_mask.max()) == 0.0
+
+
+def test_v040_r3_tier1_pan_default_sample_stride_recovers_all_frames():
+    """Astra P2-1: 3-frame [0, 24, 48] pan recovery with DEFAULT sample_stride recovers 30/30 valid pixels
+    at frame 1 (x=8) and frame 2 (x=32) with RGB error < 2/255."""
+    hp, wp = 120, 160
+    cam_dx = np.array([0.0, 24.0, 48.0], dtype=np.float32)
+    cam_dy = np.zeros(3, dtype=np.float32)
+    ox_w = 64
+    wy, wx = np.mgrid[0:hp, 0 : (wp + 96)].astype(np.float32)
+    world_p = np.stack(
+        [
+            np.clip(np.rint(55.0 + 160.0 * (0.5 + 0.5 * np.sin(wx * 0.13 + wy * 0.05))), 0, 255).astype(np.uint8),
+            np.clip(np.rint(65.0 + 150.0 * (0.5 + 0.5 * np.cos(wx * 0.09 - wy * 0.07))), 0, 255).astype(np.uint8),
+            np.clip(np.rint(85.0 + 140.0 * (0.5 + 0.5 * np.sin((wx + wy) * 0.08))), 0, 255).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    frames_pan = np.empty((3, hp, wp, 3), dtype=np.uint8)
+    gt_pan = np.empty((3, hp, wp, 3), dtype=np.float32)
+    mattes_pan: list[np.ndarray] = []
+    for lt in range(3):
+        shift_i = int(cam_dx[lt])
+        bg_lt = world_p[:, ox_w - shift_i : ox_w - shift_i + wp].copy()
+        gt_pan[lt] = bg_lt.astype(np.float32) / 255.0
+        m_lt = np.zeros((hp, wp), dtype=np.float32)
+        if lt < 2:
+            m_lt[35:85, 95:130] = 1.0  # Leaves x=8 in frame 1 unmasked (x_ref = -16)
+        else:
+            m_lt[35:85, 18:52] = 1.0  # Occludes x=32 in frame 2 (x_ref = -16)
+        fr_lt = bg_lt.copy()
+        fr_lt[m_lt > 0.5] = (255, 0, 0)
+        frames_pan[lt] = fr_lt
+        mattes_pan.append(m_lt)
+
+    # IMPORTANT: Do NOT pass sample_stride=1 — explicitly exercise DEFAULT sample_stride!
+    plate = build_shot_clean_plate(
+        frames_pan,
+        mattes_pan,
+        cam_cum_dx=cam_dx,
+        cam_cum_dy=cam_dy,
+        dilate_px=3,
+    )
+    assert plate is not None
+
+    # Frame 1 at x=8 (local column 8 in [0..20), rows 45..75 -> 30 pixels)
+    bg_f1, val_f1 = plate.sample_for_frame(1, 0, 45, 20, 75)
+    assert int(val_f1[:, 8].sum()) == 30, f"Expected 30/30 valid pixels at frame 1 x=8, got {int(val_f1[:, 8].sum())}/30"
+    err_f1 = float(np.max(np.abs(bg_f1[:, 8] - gt_pan[1, 45:75, 8])))
+    assert err_f1 < (2.0 / 255.0), f"Frame 1 x=8 max RGB error {err_f1 * 255.0:.2f}/255 (>= 2/255)"
+
+    # Frame 2 at x=32 (local column 8 in [24..44), rows 45..75 -> 30 pixels)
+    bg_f2, val_f2 = plate.sample_for_frame(2, 24, 45, 44, 75)
+    assert int(val_f2[:, 8].sum()) == 30, f"Expected 30/30 valid pixels at frame 2 x=32, got {int(val_f2[:, 8].sum())}/30"
+    err_f2 = float(np.max(np.abs(bg_f2[:, 8] - gt_pan[2, 45:75, 32])))
+    assert err_f2 < (2.0 / 255.0), f"Frame 2 x=32 max RGB error {err_f2 * 255.0:.2f}/255 (>= 2/255)"

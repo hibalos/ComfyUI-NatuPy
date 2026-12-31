@@ -42,6 +42,7 @@ from .warp.tps import (
     compute_frontal_x_scale,
     get_canonical_rest,
     project_primary_n3_lobe_xy,
+    select_primary_n3_side,
 )
 
 _BG_LOCK_CHOICES: tuple[str, ...] = tuple(
@@ -979,24 +980,41 @@ def _prepare_guide_context(
                 return None
             return None
 
-        def _shot_n3_xy(sh: Any, lt: int, x_scale_val: float) -> tuple[float, float]:
-            ax_raw = float(sh.anchor_x_px[lt])
-            ay_raw = float(sh.anchor_y_px[lt])
-            if not (math.isfinite(ax_raw) and math.isfinite(ay_raw)):
-                return (ax_raw, ay_raw)
-            if canon_rest_pair is None:
-                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
-            ppm_raw = getattr(sh, "px_per_mm", 0.0)
-            try:
-                ppm_val = float(ppm_raw)
-            except (TypeError, ValueError):
-                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
-            if not math.isfinite(ppm_val) or ppm_val <= 0.0:
-                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
+        def _shot_n3_xy(
+            sh: Any,
+            lt: int,
+            x_scale_val: float,
+            preferred_side: str | None = None,
+        ) -> tuple[float, float, str | None]:
             yaw_arr = getattr(sh, "yaw_rad", ())
             yaw_val = float(yaw_arr[lt]) if lt < len(yaw_arr) else 0.0
             if not math.isfinite(yaw_val):
                 yaw_val = 0.0
+            sw_map = _side_visibility_weights_for_yaw(yaw_val)
+            next_side = preferred_side
+            if canon_rest_pair is not None:
+                rest_l, rest_r = canon_rest_pair
+                next_side = select_primary_n3_side(
+                    rest_l,
+                    rest_r,
+                    sw_map,
+                    yaw_val,
+                    x_scale=x_scale_val,
+                    preferred_side=preferred_side,
+                )
+            ax_raw = float(sh.anchor_x_px[lt])
+            ay_raw = float(sh.anchor_y_px[lt])
+            if not (math.isfinite(ax_raw) and math.isfinite(ay_raw)):
+                return (ax_raw, ay_raw, next_side)
+            if canon_rest_pair is None:
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2), next_side)
+            ppm_raw = getattr(sh, "px_per_mm", 0.0)
+            try:
+                ppm_val = float(ppm_raw)
+            except (TypeError, ValueError):
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2), next_side)
+            if not math.isfinite(ppm_val) or ppm_val <= 0.0:
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2), next_side)
             try:
                 tilt_deg = float(getattr(sh, "chest_tilt_deg", 0.0) or 0.0)
             except (TypeError, ValueError):
@@ -1004,16 +1022,24 @@ def _prepare_guide_context(
             if not math.isfinite(tilt_deg):
                 tilt_deg = 0.0
             tilt_val = _tilt_rad_for_yaw(tilt_deg, yaw_val)
-            sw_map = _side_visibility_weights_for_yaw(yaw_val)
             anchor_type = str(getattr(sh, "anchor_type", "thorax_midline"))
             rest_l, rest_r = canon_rest_pair
             ox, oy = _thorax_origin_from_anchor(
                 ax_raw, ay_raw, anchor_type, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val
             )
             px, py = project_primary_n3_lobe_xy(
-                ox, oy, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val, x_scale=x_scale_val
+                ox,
+                oy,
+                rest_l,
+                rest_r,
+                sw_map,
+                yaw_val,
+                tilt_val,
+                ppm_val,
+                x_scale=x_scale_val,
+                preferred_side=next_side,
             )
-            return (round(float(np.float32(px)), 2), round(float(np.float32(py)), 2))
+            return (round(float(np.float32(px)), 2), round(float(np.float32(py)), 2), next_side)
 
         if track.frames == 1 and b > 1:
             elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1 and len(sh.anchor_x_px) >= 1), None)
@@ -1021,7 +1047,7 @@ def _prepare_guide_context(
                 sub_s = _select_primary_subshot(elig_s)
                 if sub_s is not None and len(sub_s.anchor_y_px) >= 1 and len(sub_s.anchor_x_px) >= 1:
                     xs_s = compute_frontal_x_scale(sub_s)
-                    ax0, ay0 = _shot_n3_xy(sub_s, 0, xs_s)
+                    ax0, ay0, _ = _shot_n3_xy(sub_s, 0, xs_s, preferred_side=None)
                     if math.isfinite(ay0) and math.isfinite(ax0):
                         anchor_y[:] = ay0
                         anchor_x[:] = ax0
@@ -1036,7 +1062,13 @@ def _prepare_guide_context(
                     n_s = s_end - sh.start
                     if n_s > 0 and len(sub_s.anchor_y_px) >= n_s and len(sub_s.anchor_x_px) >= n_s:
                         xs_s = compute_frontal_x_scale(sub_s)
-                        proj_pts = [_shot_n3_xy(sub_s, lt, xs_s) for lt in range(n_s)]
+                        shot_primary_side: str | None = None
+                        proj_pts: list[tuple[float, float]] = []
+                        for lt in range(n_s):
+                            px_lt, py_lt, shot_primary_side = _shot_n3_xy(
+                                sub_s, lt, xs_s, preferred_side=shot_primary_side
+                            )
+                            proj_pts.append((px_lt, py_lt))
                         raw_ax = np.asarray([p[0] for p in proj_pts], dtype=np.float32)
                         raw_ay = np.asarray([p[1] for p in proj_pts], dtype=np.float32)
                         finite_s = np.isfinite(raw_ay) & np.isfinite(raw_ax)

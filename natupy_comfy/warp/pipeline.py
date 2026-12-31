@@ -61,6 +61,7 @@ from .tps import (
     evaluate_rendered_n3_lobes,
     get_canonical_rest,
     project_primary_n3_lobe_xy,
+    select_primary_n3_side,
 )
 
 BG_LOCK_MODES: tuple[str, ...] = tuple(
@@ -1835,128 +1836,239 @@ def warp_video_self_refine(
                         active_plan_shot_ids = {id(pl["p_shot"]) for pl in active_plans}
                         active_plan_tids = {int(pl["p_tid"]) for pl in active_plans if int(pl["p_tid"]) >= 0}
                         seen_sub_ids: set[int] = set(active_plan_shot_ids)
+                        seen_bystander_tids: set[int] = set(active_plan_tids)
                         bystander_subs: list[tuple[ShotTrack, tuple[int, int, int]]] = []
                         for sub in shot.sub_tracks:
-                            if id(sub) not in seen_sub_ids:
-                                seen_sub_ids.add(id(sub))
-                                bystander_subs.append((sub, _resolve_track_bounds(sub, shot)))
-                        if (
-                            not did_retrack
-                            and pre_track is not None
-                            and s_idx < len(pre_track.shots)
-                            and (pre_track.shots[s_idx].start, pre_track.shots[s_idx].end) == (st, en)
-                        ):
-                            for pre_sub in pre_track.shots[s_idx].sub_tracks:
+                            sub_tid = _canonical_track_id(sub)
+                            if id(sub) in seen_sub_ids or (sub_tid >= 0 and sub_tid in seen_bystander_tids):
+                                continue
+                            seen_sub_ids.add(id(sub))
+                            if sub_tid >= 0:
+                                seen_bystander_tids.add(sub_tid)
+                            bystander_subs.append((sub, _resolve_track_bounds(sub, shot)))
+                        pre_shot_match: ShotTrack | None = (
+                            pre_track.shots[s_idx]
+                            if (
+                                not did_retrack
+                                and pre_track is not None
+                                and s_idx < len(pre_track.shots)
+                                and (pre_track.shots[s_idx].start, pre_track.shots[s_idx].end) == (st, en)
+                            )
+                            else None
+                        )
+                        if pre_shot_match is not None:
+                            for pre_sub in pre_shot_match.sub_tracks:
                                 pre_tid = _canonical_track_id(pre_sub)
-                                if id(pre_sub) in seen_sub_ids or (pre_tid >= 0 and pre_tid in active_plan_tids):
+                                if id(pre_sub) in seen_sub_ids or (pre_tid >= 0 and pre_tid in seen_bystander_tids):
                                     continue
                                 seen_sub_ids.add(id(pre_sub))
+                                if pre_tid >= 0:
+                                    seen_bystander_tids.add(pre_tid)
                                 bystander_subs.append((pre_sub, _resolve_track_bounds(pre_sub, shot)))
-                        check_parent_shot = id(shot) not in active_plan_shot_ids
-                        comb_mattes: list[Any] = []
-                        valid_frames: list[bool] = [True] * n
-                        for lt_m in range(n):
-                            gf_m = st + lt_m
-                            m_list: list[Any] = []
-                            seen_m_ids: set[int] = set()
-                            frame_ok = True
 
-                            if lt_m < len(shot.matte_collapse_flags) and bool(shot.matte_collapse_flags[lt_m]):
-                                frame_ok = False
+                        all_boxes_map: dict[int, list[tuple[int, float, float, float, float]]] = {}
+                        seen_box_keys: set[tuple[int, int]] = set()
 
-                            for pl in active_plans:
-                                p_sh = pl["p_shot"]
-                                if lt_m < len(p_sh.matte_collapse_flags) and bool(p_sh.matte_collapse_flags[lt_m]):
+                        def _merge_boxes_src(src_map: Any) -> None:
+                            if not isinstance(src_map, dict):
+                                return
+                            for gf_k, b_list in src_map.items():
+                                try:
+                                    gf_i = int(gf_k)
+                                except (TypeError, ValueError):
+                                    continue
+                                if not (st <= gf_i < en) or not b_list:
+                                    continue
+                                for entry in b_list:
+                                    if not isinstance(entry, (tuple, list)) or len(entry) != 5:
+                                        continue
+                                    try:
+                                        cid_i = int(entry[0])
+                                        bx0_f = float(entry[1])
+                                        by0_f = float(entry[2])
+                                        bx1_f = float(entry[3])
+                                        by1_f = float(entry[4])
+                                    except (TypeError, ValueError):
+                                        continue
+                                    key = (gf_i, cid_i)
+                                    if key in seen_box_keys:
+                                        continue
+                                    seen_box_keys.add(key)
+                                    all_boxes_map.setdefault(gf_i, []).append(
+                                        (cid_i, bx0_f, by0_f, bx1_f, by1_f)
+                                    )
+
+                        _merge_boxes_src(getattr(shot, "all_people_boxes_by_frame", None))
+                        for pl in active_plans:
+                            _merge_boxes_src(getattr(pl["p_shot"], "all_people_boxes_by_frame", None))
+                        for sub, _ in bystander_subs:
+                            _merge_boxes_src(getattr(sub, "all_people_boxes_by_frame", None))
+                        if pre_shot_match is not None:
+                            _merge_boxes_src(getattr(pre_shot_match, "all_people_boxes_by_frame", None))
+
+                        shot_person_count = int(getattr(shot, "person_count", 1) or 1)
+                        tier1_unrepresented_people = (
+                            shot_person_count > 1
+                            and (not all_boxes_map)
+                            and (len(active_plans) + len(bystander_subs)) < shot_person_count
+                        )
+                        if not tier1_unrepresented_people:
+                            check_parent_shot = id(shot) not in active_plan_shot_ids
+                            comb_mattes: list[Any] = []
+                            valid_frames: list[bool] = [True] * n
+                            box_mask_16 = np.ones((16, 16), dtype=np.float32)
+                            for lt_m in range(n):
+                                gf_m = st + lt_m
+                                m_list: list[Any] = []
+                                seen_m_ids: set[int] = set()
+                                covered_tids: set[int] = set()
+                                frame_ok = True
+
+                                sh_collapsed = lt_m < len(shot.matte_collapse_flags) and bool(shot.matte_collapse_flags[lt_m])
+                                if sh_collapsed:
                                     frame_ok = False
-                                if lt_m < len(p_sh.w_track) and float(p_sh.w_track[lt_m]) <= 1e-6:
+
+                                for pl in active_plans:
+                                    p_sh = pl["p_shot"]
+                                    pl_collapsed = lt_m < len(p_sh.matte_collapse_flags) and bool(p_sh.matte_collapse_flags[lt_m])
+                                    if pl_collapsed:
+                                        frame_ok = False
+                                    if lt_m < len(p_sh.w_track) and float(p_sh.w_track[lt_m]) <= 1e-6:
+                                        frame_ok = False
+                                    m_pl = pl["mattes"][lt_m] if lt_m < len(pl["mattes"]) else None
+                                    if m_pl is None:
+                                        frame_ok = False
+                                    else:
+                                        k_xy_m, k_cf_m = _pose_dict_to_coco17(
+                                            p_sh.pose_per_frame[lt_m] if lt_m < len(p_sh.pose_per_frame) else None
+                                        )
+                                        ok_m, _, _ = evaluate_matte_health(m_pl, k_xy_m, k_cf_m)
+                                        if not ok_m:
+                                            frame_ok = False
+                                        elif not pl_collapsed:
+                                            pl_tid = int(pl["p_tid"])
+                                            if pl_tid >= 0:
+                                                covered_tids.add(pl_tid)
+                                        if id(m_pl) not in seen_m_ids:
+                                            seen_m_ids.add(id(m_pl))
+                                            m_list.append(m_pl)
+
+                                if check_parent_shot:
+                                    m_sh = shot.person_mattes[lt_m] if lt_m < len(shot.person_mattes) else None
+                                    if m_sh is not None:
+                                        k_xy_sh, k_cf_sh = _pose_dict_to_coco17(
+                                            shot.pose_per_frame[lt_m] if lt_m < len(shot.pose_per_frame) else None
+                                        )
+                                        ok_sh, _, _ = evaluate_matte_health(m_sh, k_xy_sh, k_cf_sh)
+                                        if not ok_sh:
+                                            frame_ok = False
+                                        elif not sh_collapsed:
+                                            sh_tid = _canonical_track_id(shot)
+                                            if sh_tid >= 0:
+                                                covered_tids.add(sh_tid)
+                                        if id(m_sh) not in seen_m_ids:
+                                            seen_m_ids.add(id(m_sh))
+                                            m_list.append(m_sh)
+                                    elif (not shot.sub_tracks) or len(shot.person_mattes) > 0:
+                                        if lt_m < len(shot.w_track) and float(shot.w_track[lt_m]) > 1e-6:
+                                            frame_ok = False
+
+                                for sub, (sub_base_st, sub_lo, sub_hi) in bystander_subs:
+                                    if sub_hi > sub_lo and not (sub_lo <= gf_m < sub_hi):
+                                        continue
+                                    sub_lt = gf_m - sub_base_st
+                                    if sub_lt < 0:
+                                        continue
+                                    sub_collapsed = sub_lt < len(sub.matte_collapse_flags) and bool(sub.matte_collapse_flags[sub_lt])
+                                    if sub_collapsed:
+                                        frame_ok = False
+                                    sub_w = float(sub.w_track[sub_lt]) if sub_lt < len(sub.w_track) else 0.0
+                                    m_sub = sub.person_mattes[sub_lt] if sub_lt < len(sub.person_mattes) else None
+                                    if m_sub is not None:
+                                        k_xy_s, k_cf_s = _pose_dict_to_coco17(
+                                            sub.pose_per_frame[sub_lt] if sub_lt < len(sub.pose_per_frame) else None
+                                        )
+                                        ok_s, _, _ = evaluate_matte_health(m_sub, k_xy_s, k_cf_s)
+                                        if not ok_s:
+                                            frame_ok = False
+                                        elif not sub_collapsed:
+                                            sub_tid = _canonical_track_id(sub)
+                                            if sub_tid >= 0:
+                                                covered_tids.add(sub_tid)
+                                        if id(m_sub) not in seen_m_ids:
+                                            seen_m_ids.add(id(m_sub))
+                                            m_list.append(m_sub)
+                                    elif sub_w > 1e-6:
+                                        frame_ok = False
+
+                                for cid_b, bx0, by0, bx1, by1 in all_boxes_map.get(gf_m, ()):
+                                    cid_i = int(cid_b)
+                                    if cid_i in covered_tids:
+                                        continue
+                                    if not (
+                                        math.isfinite(bx0)
+                                        and math.isfinite(by0)
+                                        and math.isfinite(bx1)
+                                        and math.isfinite(by1)
+                                    ):
+                                        frame_ok = False
+                                        continue
+                                    if not (bx1 > bx0 and by1 > by0):
+                                        continue
+                                    bw = float(bx1) - float(bx0)
+                                    bh = float(by1) - float(by0)
+                                    pad = max(16, int(round(0.15 * max(bw, bh))))
+                                    ex0 = max(0, int(math.floor(float(bx0))) - pad)
+                                    ey0 = max(0, int(math.floor(float(by0))) - pad)
+                                    ex1 = min(w, int(math.ceil(float(bx1))) + pad)
+                                    ey1 = min(h, int(math.ceil(float(by1))) + pad)
+                                    if ex1 > ex0 and ey1 > ey0:
+                                        m_list.append(
+                                            AlphaROI(
+                                                x0=ex0,
+                                                y0=ey0,
+                                                x1=ex1,
+                                                y1=ey1,
+                                                mask_f32=box_mask_16,
+                                            )
+                                        )
+                                        covered_tids.add(cid_i)
+
+                                if not m_list:
                                     frame_ok = False
-                                m_pl = pl["mattes"][lt_m] if lt_m < len(pl["mattes"]) else None
-                                if m_pl is None:
-                                    frame_ok = False
+                                    comb_mattes.append(None)
                                 else:
-                                    k_xy_m, k_cf_m = _pose_dict_to_coco17(
-                                        p_sh.pose_per_frame[lt_m] if lt_m < len(p_sh.pose_per_frame) else None
-                                    )
-                                    ok_m, _, _ = evaluate_matte_health(m_pl, k_xy_m, k_cf_m)
-                                    if not ok_m:
-                                        frame_ok = False
-                                    if id(m_pl) not in seen_m_ids:
-                                        seen_m_ids.add(id(m_pl))
-                                        m_list.append(m_pl)
+                                    comb_mattes.append(m_list)
+                                valid_frames[lt_m] = frame_ok
 
-                            if check_parent_shot:
-                                m_sh = shot.person_mattes[lt_m] if lt_m < len(shot.person_mattes) else None
-                                if m_sh is not None:
-                                    k_xy_sh, k_cf_sh = _pose_dict_to_coco17(
-                                        shot.pose_per_frame[lt_m] if lt_m < len(shot.pose_per_frame) else None
-                                    )
-                                    ok_sh, _, _ = evaluate_matte_health(m_sh, k_xy_sh, k_cf_sh)
-                                    if not ok_sh:
-                                        frame_ok = False
-                                    if id(m_sh) not in seen_m_ids:
-                                        seen_m_ids.add(id(m_sh))
-                                        m_list.append(m_sh)
-                                elif (not shot.sub_tracks) or len(shot.person_mattes) > 0:
-                                    if lt_m < len(shot.w_track) and float(shot.w_track[lt_m]) > 1e-6:
-                                        frame_ok = False
-
-                            for sub, (sub_base_st, sub_lo, sub_hi) in bystander_subs:
-                                if sub_hi > sub_lo and not (sub_lo <= gf_m < sub_hi):
-                                    continue
-                                sub_lt = gf_m - sub_base_st
-                                if sub_lt < 0:
-                                    continue
-                                if sub_lt < len(sub.matte_collapse_flags) and bool(sub.matte_collapse_flags[sub_lt]):
-                                    frame_ok = False
-                                sub_w = float(sub.w_track[sub_lt]) if sub_lt < len(sub.w_track) else 0.0
-                                m_sub = sub.person_mattes[sub_lt] if sub_lt < len(sub.person_mattes) else None
-                                if m_sub is not None:
-                                    k_xy_s, k_cf_s = _pose_dict_to_coco17(
-                                        sub.pose_per_frame[sub_lt] if sub_lt < len(sub.pose_per_frame) else None
-                                    )
-                                    ok_s, _, _ = evaluate_matte_health(m_sub, k_xy_s, k_cf_s)
-                                    if not ok_s:
-                                        frame_ok = False
-                                    if id(m_sub) not in seen_m_ids:
-                                        seen_m_ids.add(id(m_sub))
-                                        m_list.append(m_sub)
-                                elif sub_w > 1e-6:
-                                    frame_ok = False
-
-                            if not m_list:
-                                frame_ok = False
-                                comb_mattes.append(None)
-                            else:
-                                comb_mattes.append(m_list)
-                            valid_frames[lt_m] = frame_ok
-
-                        cam_dx_arg = (
-                            shot.cam_cum_dx
-                            if len(shot.cam_cum_dx) == n
-                            else (
-                                active_plans[0]["p_shot"].cam_cum_dx
-                                if len(active_plans[0]["p_shot"].cam_cum_dx) == n
-                                else None
+                            cam_dx_arg = (
+                                shot.cam_cum_dx
+                                if len(shot.cam_cum_dx) == n
+                                else (
+                                    active_plans[0]["p_shot"].cam_cum_dx
+                                    if len(active_plans[0]["p_shot"].cam_cum_dx) == n
+                                    else None
+                                )
                             )
-                        )
-                        cam_dy_arg = (
-                            shot.cam_cum_dy
-                            if len(shot.cam_cum_dy) == n
-                            else (
-                                active_plans[0]["p_shot"].cam_cum_dy
-                                if len(active_plans[0]["p_shot"].cam_cum_dy) == n
-                                else None
+                            cam_dy_arg = (
+                                shot.cam_cum_dy
+                                if len(shot.cam_cum_dy) == n
+                                else (
+                                    active_plans[0]["p_shot"].cam_cum_dy
+                                    if len(active_plans[0]["p_shot"].cam_cum_dy) == n
+                                    else None
+                                )
                             )
-                        )
-                        shot_clean_plate = build_shot_clean_plate(
-                            arr[st:en],
-                            comb_mattes,
-                            cam_cum_dx=cam_dx_arg,
-                            cam_cum_dy=cam_dy_arg,
-                            valid_frames=valid_frames,
-                            roi_xyxy=(rx0_p, ry0_p, rx1_p, ry1_p),
-                        )
+                            shot_clean_plate = build_shot_clean_plate(
+                                arr[st:en],
+                                comb_mattes,
+                                cam_cum_dx=cam_dx_arg,
+                                cam_cum_dy=cam_dy_arg,
+                                valid_frames=valid_frames,
+                                roi_xyxy=(rx0_p, ry0_p, rx1_p, ry1_p),
+                            )
 
+            shot_primary_side: str | None = None
             for lt in range(n):
                 f = st + lt
                 frame_src = arr[f]
@@ -1974,6 +2086,7 @@ def warp_video_self_refine(
                         AlphaROI | None,
                         AlphaROI | None,
                         bool,
+                        str | None,
                     ]
                 ] = []
 
@@ -1997,13 +2110,33 @@ def warp_video_self_refine(
                         tilt_t,
                         ppm,
                     )
-                    if is_primary_track and not apex_populated[f]:
-                        apx, apy = project_primary_n3_lobe_xy(
-                            ox, oy, canon_rest_L, canon_rest_R, cur_sw_map, yaw_t, tilt_t, ppm, x_scale=pl["x_scale"]
+                    frame_primary_side: str | None = None
+                    if is_primary_track:
+                        shot_primary_side = select_primary_n3_side(
+                            canon_rest_L,
+                            canon_rest_R,
+                            cur_sw_map,
+                            yaw_t,
+                            x_scale=pl["x_scale"],
+                            preferred_side=shot_primary_side,
                         )
-                        apex_x_series[f] = float(apx)
-                        apex_y_series[f] = float(apy)
-                        apex_populated[f] = True
+                        frame_primary_side = shot_primary_side
+                        if not apex_populated[f]:
+                            apx, apy = project_primary_n3_lobe_xy(
+                                ox,
+                                oy,
+                                canon_rest_L,
+                                canon_rest_R,
+                                cur_sw_map,
+                                yaw_t,
+                                tilt_t,
+                                ppm,
+                                x_scale=pl["x_scale"],
+                                preferred_side=frame_primary_side,
+                            )
+                            apex_x_series[f] = float(apx)
+                            apex_y_series[f] = float(apy)
+                            apex_populated[f] = True
 
                     is_stepped_shot = bool(p_shot.cadence_mode == "stepped_foreground" and len(p_shot.fg_hold_mask) == n)
                     is_hold_f = bool(is_stepped_shot and p_shot.fg_hold_mask[lt])
@@ -2228,6 +2361,7 @@ def warp_video_self_refine(
                                 ext_matte_for_part,
                                 comp_matte_for_part,
                                 is_unified_plate,
+                                frame_primary_side,
                             )
                         )
 
@@ -2285,7 +2419,7 @@ def warp_video_self_refine(
                     if (not all_unified) and any(fp[9] for fp in comp_parts):
                         fixed_parts = []
                         for fp in comp_parts:
-                            pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, comp_m_f, is_uni_f = fp
+                            pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, comp_m_f, is_uni_f, pref_side_f = fp
                             if is_uni_f and comp_m_f is not None:
                                 bx0, by0, bx1, by1, bdx, bdy, bsup, blm = samp_f
                                 keep_fg = compute_bg_lock_from_alpha_roi(
@@ -2294,7 +2428,9 @@ def warp_video_self_refine(
                                 bdx = bdx * keep_fg
                                 bdy = bdy * keep_fg
                                 samp_f = (bx0, by0, bx1, by1, bdx, bdy, bsup, blm)
-                                fixed_parts.append((pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, None, False))
+                                fixed_parts.append(
+                                    (pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, None, False, pref_side_f)
+                                )
                             else:
                                 fixed_parts.append(fp)
                         comp_parts = fixed_parts
@@ -2332,7 +2468,7 @@ def warp_video_self_refine(
                             if compute_latent_mask
                             else np.zeros((0, 0), dtype=np.float32)
                         )
-                        for _, _, _, _, _, _, (px0, py0, px1, py1, pdx, pdy, pcm, plm), _, _, _ in comp_parts:
+                        for _, _, _, _, _, _, (px0, py0, px1, py1, pdx, pdy, pcm, plm), _, _, _, _ in comp_parts:
                             ry0, ry1 = py0 - y0, py1 - y0
                             rx0, rx1 = px0 - x0, px1 - x0
                             dx_u[ry0:ry1, rx0:rx1] += pdx
@@ -2411,6 +2547,7 @@ def warp_video_self_refine(
                         primary_fp = next((fp for fp in comp_parts if int(fp[0]["p_tid"]) == primary_tid_for_shot), None)
                         if primary_fp is not None:
                             p_pl, p_ox, p_oy, p_yaw, p_tilt, p_sw = primary_fp[:6]
+                            p_pref_side = primary_fp[10]
                             apx_n3, apy_n3, _, dy_n3, ok_n3 = evaluate_rendered_n3_lobes(
                                 p_ox,
                                 p_oy,
@@ -2427,6 +2564,7 @@ def warp_video_self_refine(
                                 post_dx,
                                 post_dy,
                                 x_scale=p_pl["x_scale"],
+                                preferred_side=p_pref_side,
                             )
                             apex_x_series[f] = float(apx_n3)
                             apex_y_series[f] = float(apy_n3)
