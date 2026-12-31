@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "comfyui-natupy"
 description = "ComfyUI custom nodes for adult-only NatuPy FEM-fitted secondary chest physics: auto-gated prompt translation, dual-side mL simulation, shot-aware thorax tracking, optional semantic advisor, and prompt-preserving V2V physics warping."
-version = "0.2.5"
+version = "0.2.6"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 readme = "README.md"

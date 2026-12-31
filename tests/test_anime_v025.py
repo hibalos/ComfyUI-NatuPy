@@ -81,7 +81,7 @@ def _make_obs(
 
 
 def test_version_and_anime_cascade_asset_discovery(monkeypatch):
-    assert natupy_comfy.__version__ == "0.2.5"
+    assert natupy_comfy.__version__ == "0.2.6"
     p = tracker._find_anime_cascade_path()
     assert p is not None and p.is_file()
     res_file = importlib.resources.files("natupy_comfy").joinpath("data", "lbpcascade_animeface.xml")

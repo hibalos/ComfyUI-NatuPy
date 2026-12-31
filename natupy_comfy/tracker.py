@@ -189,6 +189,335 @@ class _PersonObs:
     keypoints: dict[str, tuple[float, float, float]] = field(default_factory=dict)
     method: str = ""
     has_torso_anchor: bool = True
+    face_box: tuple[float, float, float, float] | None = None
+    native_view: str = ""
+    native_px_per_mm: float = 0.0
+
+
+def _obs_native_ppm(obs: _PersonObs) -> float:
+    return float(obs.native_px_per_mm) if obs.native_px_per_mm > 0.0 else float(obs.px_per_mm)
+
+
+def _project_obs_for_view(obs: _PersonObs, view_hint: str) -> _PersonObs:
+    """Apply an explicit view_hint AFTER detection, tracking, and multi-person arbitration finish."""
+    if view_hint == "auto" or obs.method in ("manual", "openpose_keypoints", "openpose_partial"):
+        return obs
+    yaw = math.pi * 0.5 if view_hint == "side_right" else (-math.pi * 0.5 if view_hint == "side_left" else 0.0)
+    ppm = obs.px_per_mm
+    torso_xy = obs.torso_xy
+    bbox = obs.bbox
+
+    if obs.method == "opencv_haar":
+        if obs.face_box is not None:
+            fx, fy, fw, fh = obs.face_box
+        else:
+            bx0, by0, bx1, by1 = obs.bbox
+            fw = max(1.0, (bx1 - bx0) / 2.6)
+            fh = max(1.0, (by1 - by0) / 3.4)
+            fx = bx0 + 0.8 * fw
+            fy = by0 + 0.2 * fh
+        face_cx = fx + 0.5 * fw
+        face_bot = fy + fh
+        if view_hint == "side_right":
+            ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
+            torso_xy = (face_cx - 0.65 * fw, face_bot + 1.85 * fh)
+        elif view_hint == "side_left":
+            ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
+            torso_xy = (face_cx + 0.65 * fw, face_bot + 1.85 * fh)
+        else:
+            ppm = float(np.clip(fh / 185.0, 0.25, 3.0))
+            torso_xy = (face_cx, face_bot + 1.42 * fh)
+        bbox = (fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, face_bot + 2.2 * fh)
+    elif obs.method == "opencv_anime_lbp":
+        if obs.face_box is not None:
+            fx, fy, fw, fh = obs.face_box
+        else:
+            bx0, by0, bx1, by1 = obs.bbox
+            fw = max(1.0, (bx1 - bx0) / 2.1)
+            fh = max(1.0, (by1 - by0) / 2.4)
+            fx = bx0 + 0.55 * fw
+            fy = by0 + 0.10 * fh
+        face_cx = fx + 0.5 * fw
+        ppm = float(np.clip(fh / 270.0, 0.25, 3.0))
+        if view_hint == "side_right":
+            thorax_x = face_cx - 0.35 * fw
+        elif view_hint == "side_left":
+            thorax_x = face_cx + 0.35 * fw
+        else:
+            thorax_x = face_cx
+        torso_xy = (thorax_x, fy + 1.44 * fh)
+        bbox = (fx - 0.55 * fw, fy - 0.10 * fh, fx + 1.55 * fw, fy + 2.30 * fh)
+    elif obs.method == "skin_heuristic_fallback" and obs.face_box is not None:
+        fx, fy, fw, fh = obs.face_box
+        if abs(obs.torso_xy[1] - (fy + 1.56 * fh)) < 2.5:
+            hcx = fx + 0.5 * fw
+            if view_hint == "side_right":
+                thorax_x = hcx - 0.28 * fh
+            elif view_hint == "side_left":
+                thorax_x = hcx + 0.28 * fh
+            else:
+                thorax_x = hcx
+            torso_xy = (thorax_x, fy + 1.56 * fh)
+
+    return _PersonObs(
+        frame_idx=obs.frame_idx,
+        bbox=bbox,
+        torso_xy=torso_xy,
+        anchor_type=obs.anchor_type,
+        px_per_mm=ppm,
+        yaw_rad=yaw,
+        confidence=obs.confidence,
+        keypoints=obs.keypoints,
+        method=obs.method,
+        has_torso_anchor=obs.has_torso_anchor,
+        face_box=obs.face_box,
+        native_view=obs.native_view,
+        native_px_per_mm=_obs_native_ppm(obs),
+    )
+
+
+def _build_manual_ref_bank(
+    frame_gray: np.ndarray,
+    cx0: float,
+    cy0: float,
+    yaw0: float,
+    ppm: float,
+) -> list[tuple[np.ndarray, float, float, int, int]]:
+    """Build spatially distributed textured reference patches around the manual upper-torso anchor."""
+    h, w = frame_gray.shape[:2]
+    if min(h, w) < 96 or ppm <= 0.05:
+        return []
+    pw = max(20, min(48, int(round(62.0 * ppm))))
+    ph = pw
+    if pw >= w - 8 or ph >= h - 8:
+        return []
+    cx_mid = cx0 - 100.0 * math.sin(yaw0) * ppm
+    offsets_mm = (
+        (-65.0, -145.0),
+        (0.0, -145.0),
+        (65.0, -145.0),
+        (-60.0, -80.0),
+        (0.0, -80.0),
+        (60.0, -80.0),
+        (0.0, -20.0),
+    )
+    bank: list[tuple[np.ndarray, float, float, int, int]] = []
+    for dx_mm, dy_mm in offsets_mm:
+        pcx = cx_mid + dx_mm * ppm
+        pcy = cy0 + dy_mm * ppm
+        x0 = int(round(pcx - 0.5 * pw))
+        y0 = int(round(pcy - 0.5 * ph))
+        if x0 < 0 or y0 < 0 or x0 + pw > w or y0 + ph > h:
+            continue
+        crop = frame_gray[y0 : y0 + ph, x0 : x0 + pw]
+        if float(np.std(crop)) < 10.0:
+            continue
+        # Require genuine 2D corner texture (rejects 1D straight edges of solid synthetic rectangles!)
+        crop_f = crop.astype(np.float32)
+        if float(np.std(np.diff(crop_f, axis=1))) < 3.0 or float(np.std(np.diff(crop_f, axis=0))) < 3.0:
+            continue
+        bank.append((crop.copy(), float(x0) - cx0, float(y0) - cy0, pw, ph))
+    return bank
+
+
+def _register_manual_ref_patches(
+    frame_gray: np.ndarray,
+    bank: list[tuple[np.ndarray, float, float, int, int]],
+    pred_x: float,
+    pred_y: float,
+    ppm: float,
+    *,
+    wide_search: bool = False,
+    cur_scale: float = 1.0,
+    multi_scale: bool = False,
+) -> tuple[bool, float, float, float, float, int, float, float]:
+    """Match a manual reference patch bank around (pred_x, pred_y) with consensus, margin & optional multi-scale zoom.
+
+    Returns (accepted, corr_dx, corr_dy, max_ncc, med_ncc, n_inliers, min_margin, best_scale).
+    """
+    h, w = frame_gray.shape[:2]
+    n_bank = len(bank)
+    if n_bank < 2:
+        return (False, 0.0, 0.0, 0.0, 0.0, 0, 0.0, cur_scale)
+    min_agree = 3 if n_bank >= 4 else 2
+    base_r = max(28, min(96, int(round(75.0 * ppm))))
+    search_r = min(140, int(round(1.6 * base_r))) if wide_search else base_r
+
+    if multi_scale:
+        scales = sorted({round(float(np.clip(cur_scale * m, 0.65, 1.60)), 3) for m in (0.94, 0.97, 1.0, 1.03, 1.06, 1.09)})
+    else:
+        scales = [round(float(np.clip(cur_scale, 0.65, 1.60)), 3)]
+
+    def _match_at_scale(sc: float) -> tuple[bool, float, float, float, float, int, float, float]:
+        torso_w = max(80.0, 210.0 * ppm * sc)
+        spread_thr = max(4.0, 0.04 * torso_w)
+        max_step_disp = float(search_r) * 1.10
+        all_peaks: list[float] = []
+        votes: list[tuple[float, float, float, float]] = []
+        for tmpl, rel_x, rel_y, pw, ph in bank:
+            if abs(sc - 1.0) > 1e-3:
+                pw_s = max(12, int(round(pw * sc)))
+                ph_s = max(12, int(round(ph * sc)))
+                if pw_s >= w - 4 or ph_s >= h - 4:
+                    continue
+                interp = cv2.INTER_AREA if sc < 1.0 else cv2.INTER_LINEAR
+                tmpl_s = cv2.resize(tmpl, (pw_s, ph_s), interpolation=interp)
+                rel_x_s = rel_x * sc
+                rel_y_s = rel_y * sc
+            else:
+                pw_s, ph_s = pw, ph
+                tmpl_s = tmpl
+                rel_x_s, rel_y_s = rel_x, rel_y
+            exp_x = pred_x + rel_x_s
+            exp_y = pred_y + rel_y_s
+            sx0 = max(0, int(math.floor(exp_x)) - search_r)
+            sy0 = max(0, int(math.floor(exp_y)) - search_r)
+            sx1 = min(w, int(math.ceil(exp_x)) + pw_s + search_r)
+            sy1 = min(h, int(math.ceil(exp_y)) + ph_s + search_r)
+            if sx1 - sx0 < pw_s + 2 or sy1 - sy0 < ph_s + 2:
+                continue
+            search = frame_gray[sy0:sy1, sx0:sx1]
+            if float(np.std(search)) < 1.0:
+                all_peaks.append(0.0)
+                continue
+            res = cv2.matchTemplate(search, tmpl_s, cv2.TM_CCOEFF_NORMED)
+            _, best_v, _, best_loc = cv2.minMaxLoc(res)
+            if not math.isfinite(best_v):
+                continue
+            all_peaks.append(float(best_v))
+            bx, by = best_loc
+            supp_r = max(6, min(pw_s, ph_s) // 3)
+            res_supp = res.copy()
+            ry0_s, ry1_s = max(0, by - supp_r), min(res.shape[0], by + supp_r + 1)
+            rx0_s, rx1_s = max(0, bx - supp_r), min(res.shape[1], bx + supp_r + 1)
+            res_supp[ry0_s:ry1_s, rx0_s:rx1_s] = -1.0
+            second_v = float(res_supp.max()) if res_supp.size > 0 else -1.0
+            margin_i = float(best_v) - max(second_v, -1.0)
+            dx_i = (float(sx0 + bx) - pred_x) - rel_x_s
+            dy_i = (float(sy0 + by) - pred_y) - rel_y_s
+            if best_v >= 0.58 and margin_i >= 0.05 and math.hypot(dx_i, dy_i) <= max_step_disp:
+                votes.append((dx_i, dy_i, float(best_v), margin_i))
+
+        max_ncc = max(all_peaks) if all_peaks else 0.0
+        med_ncc = float(np.median(all_peaks)) if all_peaks else 0.0
+        if len(votes) < min_agree:
+            return (False, 0.0, 0.0, max_ncc, med_ncc, 0, 0.0, sc)
+
+        med_dx = float(np.median([v[0] for v in votes]))
+        med_dy = float(np.median([v[1] for v in votes]))
+        inliers = [v for v in votes if math.hypot(v[0] - med_dx, v[1] - med_dy) <= spread_thr]
+        if len(inliers) < min_agree:
+            return (False, 0.0, 0.0, max_ncc, med_ncc, len(inliers), 0.0, sc)
+        corr_dx = float(np.median([v[0] for v in inliers]))
+        corr_dy = float(np.median([v[1] for v in inliers]))
+        min_margin = min(v[3] for v in inliers)
+        return (True, corr_dx, corr_dy, max_ncc, med_ncc, len(inliers), min_margin, sc)
+
+    best_acc: tuple[bool, float, float, float, float, int, float, float] | None = None
+    best_rej: tuple[bool, float, float, float, float, int, float, float] | None = None
+    for sc in scales:
+        out = _match_at_scale(sc)
+        if out[0]:
+            if best_acc is None or (out[5], out[4]) > (best_acc[5], best_acc[4]):
+                best_acc = out
+        else:
+            if best_rej is None or out[4] > best_rej[4]:
+                best_rej = out
+    return best_acc if best_acc is not None else (best_rej or (False, 0.0, 0.0, 0.0, 0.0, 0, 0.0, cur_scale))
+
+
+def _measure_fg_cadence(
+    shot_u8: np.ndarray,
+    anchor_x: np.ndarray,
+    anchor_y: np.ndarray,
+    yaw_rad: np.ndarray,
+    anchor_type: str,
+    ppm: float,
+    step_px: np.ndarray | None = None,
+) -> tuple[str, np.ndarray]:
+    """Detect foreground-specific limited animation (2s / 3s / irregular mixed holds) independent of background panning."""
+    n, h, w = shot_u8.shape[:3]
+    hold_mask = np.zeros(n, dtype=bool)
+    if n < 12 or min(h, w) < 64 or ppm <= 0.05:
+        return ("continuous", hold_mask)
+
+    cw = max(24, min(w - 4, 2 * int(round(70.0 * ppm))))
+    ch = max(24, min(h - 4, 2 * int(round(80.0 * ppm))))
+    if cw < 16 or ch < 16:
+        return ("continuous", hold_mask)
+
+    fg_diff = np.zeros(n, dtype=np.float64)
+    prev_xy: tuple[float, float] | None = None
+    prev_crop: np.ndarray | None = None
+    for t in range(n):
+        yt = float(yaw_rad[t])
+        if anchor_type == "chest_apex":
+            cx = float(anchor_x[t]) - 100.0 * math.sin(yt) * ppm
+        else:
+            cx = float(anchor_x[t]) + 50.0 * math.sin(yt) * ppm
+        cy = float(anchor_y[t]) - 25.0 * ppm
+        cx_c = float(np.clip(cx, 0.5 * cw, w - 0.5 * cw))
+        cy_c = float(np.clip(cy, 0.5 * ch, h - 0.5 * ch))
+        patch_rgb = cv2.getRectSubPix(shot_u8[t], (cw, ch), (cx_c, cy_c))
+        patch_g = cv2.cvtColor(patch_rgb, cv2.COLOR_RGB2GRAY)
+        if prev_crop is not None and prev_xy is not None:
+            d_aligned = float(cv2.absdiff(patch_g, prev_crop).mean())
+            if math.hypot(cx_c - prev_xy[0], cy_c - prev_xy[1]) > 0.15:
+                prev_same_rgb = cv2.getRectSubPix(shot_u8[t - 1], (cw, ch), (cx_c, cy_c))
+                prev_same_g = cv2.cvtColor(prev_same_rgb, cv2.COLOR_RGB2GRAY)
+                d_same = float(cv2.absdiff(patch_g, prev_same_g).mean())
+                base_diff = min(d_aligned, d_same)
+            else:
+                d_same = d_aligned
+                base_diff = d_aligned
+            if step_px is not None and t < len(step_px):
+                # Capture translation-only stepped drawings while keeping centered held cels on panning bg at ~0!
+                fg_diff[t] = max(base_diff, min(d_same, 2.5 * float(step_px[t])))
+            else:
+                fg_diff[t] = base_diff
+        prev_crop = patch_g
+        prev_xy = (cx_c, cy_c)
+
+    p75_fg = float(np.percentile(fg_diff[1:], 75))
+    if p75_fg < 6.0:
+        return ("continuous", hold_mask)
+
+    hold_thr = min(2.8, max(2.2, 0.25 * p75_fg))
+    is_hold = fg_diff[1:] < hold_thr
+    hold_frac = float(np.mean(is_hold))
+    active_cnt = int(np.sum(~is_hold))
+    if hold_frac < 0.30 or active_cnt < 3:
+        return ("continuous", hold_mask)
+
+    # Require genuine low hold-frame MAD and strong hold/active contrast (prevents continuous 24 fps side clips like S3 from misclassifying!)
+    med_hold = float(np.median(fg_diff[1:][is_hold]))
+    med_active = float(np.median(fg_diff[1:][~is_hold]))
+    if med_hold > 2.2 or (med_active / max(med_hold, 0.3)) < 2.5:
+        return ("continuous", hold_mask)
+
+    # Require repeated short hold runs (supports 2s=1, 3s=2, and irregular mixed 2s/3s runs without fixed parity,
+    # while rejecting continuous 24 fps clips that merely contain long static pauses between hand waves!)
+    hold_runs: list[int] = []
+    cur_run = 0
+    for hv in is_hold:
+        if bool(hv):
+            cur_run += 1
+        elif cur_run > 0:
+            hold_runs.append(cur_run)
+            cur_run = 0
+    if cur_run > 0:
+        hold_runs.append(cur_run)
+
+    if len(hold_runs) < 2:
+        return ("continuous", hold_mask)
+    max_run = max(hold_runs)
+    med_run = float(np.median(hold_runs))
+    short_run_frac = sum(1 for r in hold_runs if r <= 3) / float(len(hold_runs))
+    if med_run > 2.5 or short_run_frac < 0.75 or max_run >= int(math.ceil(0.65 * (n - 1))):
+        return ("continuous", hold_mask)
+
+    hold_mask[1:] = is_hold
+    return ("stepped_foreground", hold_mask)
 
 
 def _safe_finite_float(val: Any) -> float | None:
@@ -681,23 +1010,19 @@ def _detect_haar_shot(
             any_found = True
             face_cx = fx + 0.5 * fw
             face_bot = fy + fh
-            eff_v = v_lbl if view_hint == "auto" else view_hint
-            if eff_v == "side_right":
+            # View-independent native geometry for ALL tracking, relinking, subsumption, and cross-checks!
+            if v_lbl == "side_right":
                 yaw = math.pi * 0.5
-                # Profile Haar box spans forehead-to-chin/jaw (~155 mm) on the front half of the head;
-                # offset back toward the ear/ribcage midline (z=0) and down so N3 (v ~= -25mm under -12deg tilt) lands at ~+1.69*fh.
                 ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx - 0.65 * fw
                 thorax_y = face_bot + 1.85 * fh
-            elif eff_v == "side_left":
+            elif v_lbl == "side_left":
                 yaw = -math.pi * 0.5
                 ppm = float(np.clip(fh / 155.0, 0.25, 3.0))
                 thorax_x = face_cx + 0.65 * fw
                 thorax_y = face_bot + 1.85 * fh
             else:
                 yaw = 0.0
-                # Frontal Haar box spans mid-forehead-to-chin (~185 mm); under 0deg frontal tilt N3 rest y ~= 0,
-                # so thorax_y = face_bot + 1.42*fh empirically aligns the bust apex across wide and close-up framing.
                 ppm = float(np.clip(fh / 185.0, 0.25, 3.0))
                 thorax_x = face_cx
                 thorax_y = face_bot + 1.42 * fh
@@ -712,6 +1037,9 @@ def _detect_haar_shot(
                     yaw_rad=yaw,
                     confidence=0.80,
                     method="opencv_haar",
+                    face_box=(fx, fy, fw, fh),
+                    native_view=v_lbl,
+                    native_px_per_mm=ppm,
                 )
             )
     return (obs_by_frame if any_found else [], sample_stride)
@@ -802,18 +1130,11 @@ def _detect_anime_face_shot(
             if not is_dup:
                 kept.append((cx0, cy0, cw0, ch0))
 
-        eff_v = "front" if view_hint == "auto" else view_hint
-        yaw = math.pi * 0.5 if eff_v == "side_right" else (-math.pi * 0.5 if eff_v == "side_left" else 0.0)
         for fx, fy, fw, fh in kept:
             any_found = True
             face_cx = fx + 0.5 * fw
             ppm = float(np.clip(fh / 270.0, 0.25, 3.0))
-            if eff_v == "side_right":
-                thorax_x = face_cx - 0.35 * fw
-            elif eff_v == "side_left":
-                thorax_x = face_cx + 0.35 * fw
-            else:
-                thorax_x = face_cx
+            thorax_x = face_cx
             thorax_y = fy + 1.44 * fh
             bbox = (fx - 0.55 * fw, fy - 0.10 * fh, fx + 1.55 * fw, fy + 2.30 * fh)
             obs_by_frame[int(idx)].append(
@@ -823,9 +1144,12 @@ def _detect_anime_face_shot(
                     torso_xy=(thorax_x, thorax_y),
                     anchor_type="thorax_midline",
                     px_per_mm=ppm,
-                    yaw_rad=yaw,
+                    yaw_rad=0.0,
                     confidence=0.80,
                     method="opencv_anime_lbp",
+                    face_box=(fx, fy, fw, fh),
+                    native_view="front",
+                    native_px_per_mm=ppm,
                 )
             )
     return (obs_by_frame if any_found else [], sample_stride)
@@ -904,8 +1228,6 @@ def _detect_hog_people_shot(
             if upper_gray.size < 400 or float(np.std(upper_gray)) < 14.0:
                 continue
 
-            va = "front" if view_hint == "auto" else view_hint
-            yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
             # HOG pedestrian boxes include ~10% top/bottom padding around a standing adult (~1650 mm)
             ppm = float(np.clip((0.85 * bh) / 1650.0, 0.16, 2.2))
             thorax_x = float(bx + 0.50 * bw)
@@ -918,9 +1240,11 @@ def _detect_hog_people_shot(
                     torso_xy=(thorax_x, thorax_y),
                     anchor_type="thorax_midline",
                     px_per_mm=ppm,
-                    yaw_rad=yaw,
+                    yaw_rad=0.0,
                     confidence=min(0.88, 0.65 + 0.15 * score),
                     method="opencv_hog",
+                    native_view="front",
+                    native_px_per_mm=ppm,
                 )
             )
         if frame_cands:
@@ -1004,8 +1328,6 @@ def _detect_outside_hog_skin_people(
         cx_e = float(centroids[lbl][0])
         cy_e = float(by + 0.55 * bh)
         ppm_e = float(np.clip(min(bh, 180) / 245.0, 0.20, 1.5))
-        va = "front" if view_hint == "auto" else view_hint
-        yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
         extras.append(
             _PersonObs(
                 frame_idx=0,
@@ -1013,9 +1335,11 @@ def _detect_outside_hog_skin_people(
                 torso_xy=(cx_e, cy_e),
                 anchor_type="thorax_midline",
                 px_per_mm=ppm_e,
-                yaw_rad=yaw,
+                yaw_rad=0.0,
                 confidence=0.60,
                 method="skin_heuristic_fallback",
+                native_view="front",
+                native_px_per_mm=ppm_e,
             )
         )
     return extras
@@ -1188,36 +1512,31 @@ def _detect_skin_heuristic_shot(
         if torso_crop.size < 250 or float(np.std(torso_crop)) < 11.0:
             continue
 
-        va = view_hint
-        if va == "auto":
-            # Measure dark hair asymmetry strictly inside FOREGROUND pixels immediately flanking the face
-            # (prevents dark background trees/shadows behind a front-facing subject from causing false side_right!)
-            by0 = max(0, hy - int(0.15 * hh_eff))
-            by1 = min(h, hy + int(0.85 * hh_eff))
-            lx0 = max(0, int(round(hx_eff - 1.05 * hw_eff)))
-            lx1 = max(lx0 + 1, min(w, hx_eff + int(0.10 * hw_eff)))
-            rx0 = max(0, min(w - 1, hx_eff + int(0.90 * hw_eff)))
-            rx1 = max(rx0 + 1, min(w, int(round(hx_eff + 2.05 * hw_eff))))
-            g_l = cv2.cvtColor(frame[by0:by1, lx0:lx1], cv2.COLOR_RGB2GRAY)
-            g_r = cv2.cvtColor(frame[by0:by1, rx0:rx1], cv2.COLOR_RGB2GRAY)
-            fg_l = fg_mask[by0:by1, lx0:lx1] > 0
-            fg_r = fg_mask[by0:by1, rx0:rx1] > 0
-            if g_l.size >= 40 and g_r.size >= 40:
-                left_dark = float(((g_l < 85) & fg_l).mean())
-                right_dark = float(((g_r < 85) & fg_r).mean())
-                if left_dark - right_dark > 0.22 and left_dark > 0.28 and right_dark < 0.12:
-                    va = "side_right"
-                elif right_dark - left_dark > 0.22 and right_dark > 0.28 and left_dark < 0.12:
-                    va = "side_left"
-                else:
-                    va = "front"
+        # Always infer native orientation strictly from foreground hair asymmetry (independent of view_hint!)
+        by0 = max(0, hy - int(0.15 * hh_eff))
+        by1 = min(h, hy + int(0.85 * hh_eff))
+        lx0 = max(0, int(round(hx_eff - 1.05 * hw_eff)))
+        lx1 = max(lx0 + 1, min(w, hx_eff + int(0.10 * hw_eff)))
+        rx0 = max(0, min(w - 1, hx_eff + int(0.90 * hw_eff)))
+        rx1 = max(rx0 + 1, min(w, int(round(hx_eff + 2.05 * hw_eff))))
+        g_l = cv2.cvtColor(frame[by0:by1, lx0:lx1], cv2.COLOR_RGB2GRAY)
+        g_r = cv2.cvtColor(frame[by0:by1, rx0:rx1], cv2.COLOR_RGB2GRAY)
+        fg_l = fg_mask[by0:by1, lx0:lx1] > 0
+        fg_r = fg_mask[by0:by1, rx0:rx1] > 0
+        if g_l.size >= 40 and g_r.size >= 40:
+            left_dark = float(((g_l < 85) & fg_l).mean())
+            right_dark = float(((g_r < 85) & fg_r).mean())
+            if left_dark - right_dark > 0.22 and left_dark > 0.28 and right_dark < 0.12:
+                va = "side_right"
+            elif right_dark - left_dark > 0.22 and right_dark > 0.28 and left_dark < 0.12:
+                va = "side_left"
             else:
                 va = "front"
+        else:
+            va = "front"
 
         yaw = math.pi * 0.5 if va == "side_right" else (-math.pi * 0.5 if va == "side_left" else 0.0)
         ppm = float(np.clip(hh_eff / 245.0, 0.22, 2.2))
-        # In side profiles, hair occludes the back of the head so skin centroid hcx sits on the front face;
-        # offset back toward the ear/neck spine axis so NatuPy's forward rest.z lands on the actual bust.
         if va == "side_right":
             thorax_x = hcx - 0.28 * hh_eff
         elif va == "side_left":
@@ -1235,6 +1554,9 @@ def _detect_skin_heuristic_shot(
             yaw_rad=yaw,
             confidence=0.65,
             method="skin_heuristic_fallback",
+            face_box=(hcx - 0.5 * float(hw_eff), float(hy), float(hw_eff), float(hh_eff)),
+            native_view=va,
+            native_px_per_mm=ppm,
         )
         raw_cands.append((area, int(hcx), hy, hw_eff, hh_eff, obs))
 
@@ -1694,6 +2016,9 @@ class ShotTrack:
     pose_per_frame: list[dict[str, tuple[float, float, float]] | None] = field(default_factory=list)
     detected_people_f0: list[dict[str, Any]] = field(default_factory=list)
     sub_tracks: list["ShotTrack"] = field(default_factory=list)
+    manual_tracking_lost_frames: int = 0
+    cadence_mode: str = "continuous"
+    fg_hold_mask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
 
     @property
     def length(self) -> int:
@@ -1744,6 +2069,9 @@ class TrackAnalysisResult:
                     "quasi_static_occ_frames": int(np.sum(s.is_quasi_static_occ)),
                     "mean_observed_conf": round(float(np.mean(s.observed_conf)), 3) if len(s.observed_conf) else 0.0,
                     "mean_w_visible": round(float(np.mean(s.w_visible)), 3) if len(s.w_visible) else 0.0,
+                    "manual_tracking_lost_frames": int(s.manual_tracking_lost_frames),
+                    "cadence_mode": s.cadence_mode,
+                    "fg_hold_frames": int(np.sum(s.fg_hold_mask)),
                     "detected_people": s.detected_people_f0,
                     "sub_track_count": len(s.sub_tracks),
                 }
@@ -1829,6 +2157,9 @@ def _make_ineligible_shot(
         w_visible=zf.copy(),
         pose_per_frame=[None] * n,
         detected_people_f0=list(detected_people_f0) if detected_people_f0 else [],
+        manual_tracking_lost_frames=0,
+        cadence_mode="continuous",
+        fg_hold_mask=zb.copy(),
     )
 
 
@@ -1914,6 +2245,7 @@ def _analyze_single_shot(
     selected_tid = 0
     anchor_type = "thorax_midline"
     hog_cross_obs_cached: list[list[_PersonObs]] | None = None
+    native_other_tracks: list[list[_PersonObs]] = []
 
     def _build_all_people_shot(
         track_lists: list[list[_PersonObs]],
@@ -2031,6 +2363,9 @@ def _analyze_single_shot(
             pose_per_frame=first_elig.pose_per_frame,
             detected_people_f0=people_meta,
             sub_tracks=sub_list,
+            manual_tracking_lost_frames=sum(int(s.manual_tracking_lost_frames) for s in sub_list),
+            cadence_mode=first_elig.cadence_mode,
+            fg_hold_mask=first_elig.fg_hold_mask.copy(),
         )
         return primary, merged_occ
 
@@ -2079,6 +2414,7 @@ def _analyze_single_shot(
             for obs in tr_all:
                 if 0 <= obs.frame_idx < n:
                     all_people_boxes[obs.frame_idx].append(obs.bbox)
+        native_other_tracks = [tr_o for tid_o, tr_o in enumerate(pre_tracks) if tid_o != selected_tid]
         anchor_type = "thorax_midline"
     elif roi_mode == "manual":
         # Even in manual mode, still inspect supplied pose keypoints for multi-person ambiguity!
@@ -2253,7 +2589,7 @@ def _analyze_single_shot(
                                 prev[-1].torso_xy[0] - tr[0].torso_xy[0],
                                 prev[-1].torso_xy[1] - tr[0].torso_xy[1],
                             )
-                            scale_r = tr[0].px_per_mm / max(prev[-1].px_per_mm, 1e-4)
+                            scale_r = _obs_native_ppm(tr[0]) / max(_obs_native_ppm(prev[-1]), 1e-4)
                             if dist <= 0.14 * max(w, h) and 0.65 <= scale_r <= 1.55:
                                 prev.extend(tr)
                                 prev.sort(key=lambda o: o.frame_idx)
@@ -2299,13 +2635,18 @@ def _analyze_single_shot(
             for o in h_tr:
                 if not (0 <= o.frame_idx < n):
                     continue
-                # Invert Haar bbox back to the raw face square:
-                # (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.2*fh) -> bw=2.6*fw, bh=3.4*fh
-                bx0, by0, bx1, by1 = o.bbox
-                fw_r = max(16.0, (bx1 - bx0) / 2.6)
-                fh_r = max(16.0, (by1 - by0) / 3.4)
-                raw_x0 = bx0 + 0.8 * fw_r
-                raw_y0 = by0 + 0.2 * fh_r
+                if o.face_box is not None:
+                    raw_x0, raw_y0, fw_r, fh_r = o.face_box
+                    fw_r = max(16.0, fw_r)
+                    fh_r = max(16.0, fh_r)
+                else:
+                    # Invert Haar bbox back to the raw face square:
+                    # (fx - 0.8*fw, fy - 0.2*fh, fx + 1.8*fw, fy + 3.2*fh) -> bw=2.6*fw, bh=3.4*fh
+                    bx0, by0, bx1, by1 = o.bbox
+                    fw_r = max(16.0, (bx1 - bx0) / 2.6)
+                    fh_r = max(16.0, (by1 - by0) / 3.4)
+                    raw_x0 = bx0 + 0.8 * fw_r
+                    raw_y0 = by0 + 0.2 * fh_r
                 pad = max(8, int(round(0.25 * max(fw_r, fh_r))))
                 fx0 = max(0, int(round(raw_x0)) - pad)
                 fy0 = max(0, int(round(raw_y0)) - pad)
@@ -2341,6 +2682,12 @@ def _analyze_single_shot(
             return False
 
         def _haar_face_square(tr: list[_PersonObs]) -> tuple[float, float, float, float, float, float, float, float]:
+            if tr and all(o.face_box is not None for o in tr):
+                hfx0 = float(np.median([o.face_box[0] for o in tr if o.face_box is not None]))
+                hfy0 = float(np.median([o.face_box[1] for o in tr if o.face_box is not None]))
+                h_fw = max(1.0, float(np.median([o.face_box[2] for o in tr if o.face_box is not None])))
+                h_fh = max(1.0, float(np.median([o.face_box[3] for o in tr if o.face_box is not None])))
+                return (hfx0, hfy0, hfx0 + h_fw, hfy0 + h_fh, hfx0 + 0.5 * h_fw, hfy0 + 0.5 * h_fh, h_fw, h_fh)
             hx0 = float(np.median([o.bbox[0] for o in tr]))
             hy0 = float(np.median([o.bbox[1] for o in tr]))
             hx1 = float(np.median([o.bbox[2] for o in tr]))
@@ -2354,6 +2701,12 @@ def _analyze_single_shot(
             return (hfx0, hfy0, hfx1, hfy1, hfx0 + 0.5 * h_fw, hfy0 + 0.5 * h_fh, h_fw, h_fh)
 
         def _anime_face_square(tr: list[_PersonObs]) -> tuple[float, float, float, float, float, float, float, float]:
+            if tr and all(o.face_box is not None for o in tr):
+                afx0 = float(np.median([o.face_box[0] for o in tr if o.face_box is not None]))
+                afy0 = float(np.median([o.face_box[1] for o in tr if o.face_box is not None]))
+                a_fw = max(1.0, float(np.median([o.face_box[2] for o in tr if o.face_box is not None])))
+                a_fh = max(1.0, float(np.median([o.face_box[3] for o in tr if o.face_box is not None])))
+                return (afx0, afy0, afx0 + a_fw, afy0 + a_fh, afx0 + 0.5 * a_fw, afy0 + 0.5 * a_fh, a_fw, a_fh)
             ax0 = float(np.median([o.bbox[0] for o in tr]))
             ay0 = float(np.median([o.bbox[1] for o in tr]))
             ax1 = float(np.median([o.bbox[2] for o in tr]))
@@ -2368,9 +2721,9 @@ def _analyze_single_shot(
 
         def _is_haar_subsumed_by_anime(h_tr: list[_PersonObs], a_tr: list[_PersonObs]) -> bool:
             _, _, _, _, h_fcx, h_fcy, _, _ = _haar_face_square(h_tr)
-            h_ppm = float(np.median([o.px_per_mm for o in h_tr]))
+            h_ppm = float(np.median([_obs_native_ppm(o) for o in h_tr]))
             afx0, afy0, afx1, afy1, a_fcx, _, a_fw, a_fh = _anime_face_square(a_tr)
-            a_ppm = float(np.median([o.px_per_mm for o in a_tr]))
+            a_ppm = float(np.median([_obs_native_ppm(o) for o in a_tr]))
 
             # 1) Unconditional subsumption ONLY when Haar face center lies strictly inside the anime face square
             #    at compatible/smaller scale (same anime head duplicate or ear/eye/cheek FP inside the face).
@@ -2409,18 +2762,16 @@ def _analyze_single_shot(
             )
             return (not center_in_haar) and (not center_in_anime) and (face_iou < 0.15) and far_apart
 
-        # Tier 2: OpenCV Haar cascades (ALL cascades run; filtered for skin sanity, persistence, and 180-deg turn continuity)
-        haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint=view_angle)
+        # Tier 2: OpenCV Haar cascades (ALWAYS view-independent native coordinates!)
+        haar_obs, haar_stride = _detect_haar_shot(shot_u8, view_hint="auto")
         tracks = _link_and_relink_face_tracks(haar_obs, haar_stride)
         det_method = "opencv_haar"
 
-        # Tier 2.2: Always cross-check bundled MIT lbpcascade_animeface.xml so:
-        #   (a) anime subjects missed/weakly detected/multi-FP'd by Haar promote anime LBP to primary, AND
-        #   (b) strong Haar or short-clip (n < 16) detections NEVER hide an additional spatially distinct anime person!
+        # Tier 2.2: Always cross-check bundled MIT lbpcascade_animeface.xml in view-independent coordinates
         n_samp_face = len(np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int)))
         min_strong_len = max(3, math.ceil(0.5 * n_samp_face)) if n >= 16 else max(1, math.ceil(0.5 * n_samp_face))
         max_haar_len = max((len(tr) for tr in tracks), default=0)
-        anime_obs, anime_stride = _detect_anime_face_shot(shot_u8, view_hint=view_angle)
+        anime_obs, anime_stride = _detect_anime_face_shot(shot_u8, view_hint="auto")
         anime_tracks = _link_and_relink_face_tracks(anime_obs, anime_stride)
 
         if not tracks and anime_tracks:
@@ -2428,8 +2779,8 @@ def _analyze_single_shot(
             det_method = "opencv_anime_lbp"
         elif tracks and anime_tracks:
             max_anime_len = max((len(tr) for tr in anime_tracks), default=0)
-            max_haar_ppm = max((float(np.median([o.px_per_mm for o in tr])) for tr in tracks), default=0.0)
-            max_anime_ppm = max((float(np.median([o.px_per_mm for o in tr])) for tr in anime_tracks), default=0.0)
+            max_haar_ppm = max((float(np.median([_obs_native_ppm(o) for o in tr])) for tr in tracks), default=0.0)
+            max_anime_ppm = max((float(np.median([_obs_native_ppm(o) for o in tr])) for tr in anime_tracks), default=0.0)
             promote_long = (
                 n >= 16
                 and (max_haar_len < min_strong_len or len(tracks) >= 2)
@@ -2471,7 +2822,7 @@ def _analyze_single_shot(
             # Cross-check with persistent HOG standing people outside accepted face tracks so a 2nd person
             # under blue/neon/desaturated lighting (or facing away, or standing shoulder-to-shoulder)
             # is NEVER hidden by the skin check or absorbed by a single face track!
-            hog_cross_obs, hog_cross_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
+            hog_cross_obs, hog_cross_stride = _detect_hog_people_shot(shot_u8, view_hint="auto")
             hog_cross_obs_cached = hog_cross_obs
             if hog_cross_obs:
                 hc_max_stale = max(30, hog_cross_stride * 2 + 2)
@@ -2562,10 +2913,11 @@ def _analyze_single_shot(
             for tr_all in tracks:
                 for obs in tr_all:
                     all_people_boxes[obs.frame_idx].append(obs.bbox)
+            native_other_tracks = [tr_o for tid_o, tr_o in enumerate(tracks) if tid_o != selected_tid]
             anchor_type = "thorax_midline"
         else:
             # Tier 2.5: Built-in OpenCV HOG full-body standing detector (zero external files; excels on wide full-body shots!)
-            hog_obs, hog_stride = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
+            hog_obs, hog_stride = _detect_hog_people_shot(shot_u8, view_hint="auto")
             if hog_obs:
                 det_method = "opencv_hog"
                 hog_max_stale = max(30, hog_stride * 2 + 2)
@@ -2573,7 +2925,7 @@ def _analyze_single_shot(
                 pers_hog = [tr for tr in raw_hog_tracks if len(tr) >= 2]
                 tracks = pers_hog if pers_hog else raw_hog_tracks
                 # Cross-check outside HOG boxes so a 2nd seated/crouching/lower-framed adult is NEVER hidden by HOG!
-                extra_skin = _detect_outside_hog_skin_people(shot_u8, tracks, view_hint=view_angle)
+                extra_skin = _detect_outside_hog_skin_people(shot_u8, tracks, view_hint="auto")
                 if extra_skin:
                     tracks = tracks + [[sc] for sc in extra_skin]
                     tracks.sort(key=lambda tr: float(np.mean([o.torso_xy[0] for o in tr])))
@@ -2615,7 +2967,7 @@ def _analyze_single_shot(
             else:
                 # Tier 3: Foreground-separated skin + torso heuristic
                 det_method = "skin_heuristic_fallback"
-                skin_cands = _detect_skin_heuristic_shot(shot_u8, view_hint=view_angle)
+                skin_cands = _detect_skin_heuristic_shot(shot_u8, view_hint="auto")
                 person_count = len(skin_cands)
                 detected_people_f0 = _summarize_detected_people([[c] for c in skin_cands])
                 if person_count == 0:
@@ -2669,6 +3021,14 @@ def _analyze_single_shot(
             ),
             shot_occ,
         )
+
+    # Preserve view-independent native selected observations for identity-preserving HOG gap bridging!
+    native_valid_obs = list(valid_obs)
+
+    # Apply explicit view_angle projection strictly AFTER identity selection & multi-person arbitration!
+    if view_angle != "auto" and roi_mode != "manual" and not pose_provided:
+        selected_obs = [_project_obs_for_view(o, view_angle) if o is not None else None for o in selected_obs]
+        valid_obs = [o for o in selected_obs if o is not None]
 
     # ---- Step 2: Yaw-invariant vertical scale (shot median) & continuous yaw(t) ----
     if manual_px_per_mm > 0.05:
@@ -2812,12 +3172,144 @@ def _analyze_single_shot(
                 shot_occ[0] = occ_0
                 has_occ_frame[0] = True
 
+    # Reference-anchored manual ROI tracking bank (immutable f=0 patches + lazy unique face relative anchor)
+    use_manual_ref = roi_mode == "manual" and n >= 4
+    manual_ref_bank_0: list[tuple[np.ndarray, float, float, int, int]] = []
+    manual_kf_banks: list[tuple[int, list[tuple[np.ndarray, float, float, int, int]]]] = []
+    manual_loss_guard = False
+    manual_loss_frames_thr = 12
+    manual_face_obs: dict[int, tuple[float, float]] = {}
+    manual_face_ref_idx = -1
+    manual_face_ref_xy: tuple[float, float] = (0.0, 0.0)
+    manual_face_checked = False
+    cx0_m, cy0_m = float(anchor_x[0]), float(anchor_y[0])
+
+    def _lazy_find_manual_face_obs() -> None:
+        nonlocal manual_face_checked, manual_face_ref_idx, manual_face_ref_xy, manual_face_obs
+        if manual_face_checked or pose_provided or n < 12:
+            return
+        manual_face_checked = True
+        n_samp_mf = len(np.unique(np.linspace(0, n - 1, min(n, 8), dtype=int)))
+        min_mf_len = max(2, math.ceil(0.5 * n_samp_mf))
+
+        def _link_simple_face(obs_f: list[list[_PersonObs]], stride_f: int) -> list[list[_PersonObs]]:
+            if not obs_f:
+                return []
+            raw_mf = _match_tracklets(obs_f, w, h, max_stale_frames=max(30, stride_f * 2 + 2))
+            pers_mf = [tr for tr in raw_mf if len(tr) >= 2]
+            return pers_mf if pers_mf else raw_mf
+
+        h_mf_obs, h_mf_stride = _detect_haar_shot(shot_u8, view_hint="auto")
+        a_mf_obs, a_mf_stride = _detect_anime_face_shot(shot_u8, view_hint="auto")
+        h_mf_tr = _link_simple_face(h_mf_obs, h_mf_stride)
+        a_mf_tr = _link_simple_face(a_mf_obs, a_mf_stride)
+
+        def _face_center_and_h(o_f: _PersonObs) -> tuple[float, float, float] | None:
+            if o_f.face_box is None:
+                return None
+            fx_f, fy_f, fw_f, fh_f = o_f.face_box
+            return (fx_f + 0.5 * fw_f, fy_f + 0.5 * fh_f, max(12.0, fh_f))
+
+        chosen_mf: list[_PersonObs] | None = None
+        if len(a_mf_tr) == 1 and len(a_mf_tr[0]) >= min_mf_len and len(h_mf_tr) <= 1:
+            if not h_mf_tr:
+                chosen_mf = a_mf_tr[0]
+            else:
+                ac = _face_center_and_h(a_mf_tr[0][0])
+                hc = _face_center_and_h(h_mf_tr[0][0])
+                if ac is not None and hc is not None and math.hypot(ac[0] - hc[0], ac[1] - hc[1]) <= 0.75 * max(ac[2], hc[2]):
+                    chosen_mf = a_mf_tr[0]
+        elif len(h_mf_tr) == 1 and len(h_mf_tr[0]) >= min_mf_len and len(a_mf_tr) <= 1:
+            if not a_mf_tr:
+                chosen_mf = h_mf_tr[0]
+            else:
+                ac = _face_center_and_h(a_mf_tr[0][0])
+                hc = _face_center_and_h(h_mf_tr[0][0])
+                if ac is not None and hc is not None and math.hypot(ac[0] - hc[0], ac[1] - hc[1]) <= 0.75 * max(ac[2], hc[2]):
+                    chosen_mf = h_mf_tr[0]
+
+        if chosen_mf is not None:
+            o_ref = chosen_mf[0]
+            ref_fch = _face_center_and_h(o_ref)
+            if ref_fch is not None:
+                rfx, rfy, rfh = ref_fch
+                dy_above = cy0_m - rfy
+                if 0.4 * rfh <= dy_above <= 3.6 * rfh and abs(rfx - cx0_m) <= 1.8 * rfh and o_ref.frame_idx <= 16:
+                    manual_face_ref_idx = int(o_ref.frame_idx)
+                    manual_face_ref_xy = (rfx, rfy)
+                    for o_i in chosen_mf:
+                        fch_i = _face_center_and_h(o_i)
+                        if fch_i is not None:
+                            manual_face_obs[int(o_i.frame_idx)] = (fch_i[0], fch_i[1])
+
+    if use_manual_ref:
+        gray0_full = cv2.cvtColor(shot_u8[0], cv2.COLOR_RGB2GRAY)
+        manual_ref_bank_0 = _build_manual_ref_bank(gray0_full, cx0_m, cy0_m, float(yaw_rad[0]), px_per_mm)
+        # Store compact f=0 RGB patches + self-ambiguity flag for tight zero-loophole periodic exemption
+        manual_rgb_bank_0: list[tuple[np.ndarray, int, int, int, int]] = []
+        manual_f0_is_periodic = False
+        if len(manual_ref_bank_0) >= 3:
+            r_self = max(28, min(96, int(round(75.0 * px_per_mm))))
+            self_margins: list[float] = []
+            for tmpl_s, rel_xs, rel_ys, pws, phs in manual_ref_bank_0:
+                rx0_i = int(round(cx0_m + rel_xs))
+                ry0_i = int(round(cy0_m + rel_ys))
+                manual_rgb_bank_0.append(
+                    (shot_u8[0, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws].copy(), rx0_i, ry0_i, pws, phs)
+                )
+                sx0_s, sy0_s = max(0, rx0_i - r_self), max(0, ry0_i - r_self)
+                sx1_s, sy1_s = min(w, rx0_i + pws + r_self), min(h, ry0_i + phs + r_self)
+                if sx1_s - sx0_s >= pws + 2 and sy1_s - sy0_s >= phs + 2:
+                    res_self = cv2.matchTemplate(gray0_full[sy0_s:sy1_s, sx0_s:sx1_s], tmpl_s, cv2.TM_CCOEFF_NORMED)
+                    _, bv_s, _, (bx_s, by_s) = cv2.minMaxLoc(res_self)
+                    sr_s = max(6, min(pws, phs) // 3)
+                    res_self[
+                        max(0, by_s - sr_s) : min(res_self.shape[0], by_s + sr_s + 1),
+                        max(0, bx_s - sr_s) : min(res_self.shape[1], bx_s + sr_s + 1),
+                    ] = -1.0
+                    sv_s = float(res_self.max()) if res_self.size > 0 else -1.0
+                    self_margins.append(float(bv_s) - max(sv_s, -1.0))
+            if self_margins and float(np.median(self_margins)) <= 0.12:
+                manual_f0_is_periodic = True
+        # Engage sustained-loss guard for n >= 12 when initial f=0 reference has strong texture (>= 3 patches)
+        manual_loss_guard = len(manual_ref_bank_0) >= 3 and n >= 12
+        manual_loss_frames_thr = 12 if n > 16 else min(10, max(6, n // 2))
+        # Only run supplementary Haar/LBP face detection eagerly if chest lacks textured f=0 patches!
+        if len(manual_ref_bank_0) < 3:
+            _lazy_find_manual_face_obs()
+    else:
+        manual_rgb_bank_0 = []
+        manual_f0_is_periodic = False
+
+    manual_k_idx: list[int] = [0]
+    manual_k_err_x: list[float] = [0.0]
+    manual_k_err_y: list[float] = [0.0]
+    manual_last_err_x = 0.0
+    manual_last_err_y = 0.0
+    manual_last_good_xy: tuple[float, float] = (cx0_m, cy0_m)
+    manual_last_good_t = 0
+    manual_last_check_t = 0
+    manual_prev_check_cur_xy: tuple[float, float] = (cx0_m, cy0_m)
+    manual_last_kf_t = 0
+    manual_lost_run = 0
+    manual_unval_checks = 0
+    manual_in_miss = False
+    manual_in_lost = False
+    manual_search_frozen_xy: tuple[float, float] | None = None
+    manual_lost_flags = np.zeros(n, dtype=bool)
+    manual_patch_matched_cnt = 0
+    manual_cur_scale = 1.0
+
     cur_x = float(anchor_x[0])
     cur_y = float(anchor_y[0])
     for t in range(1, n):
         fl = dis.calc(grays_s[t - 1], grays_s[t], None)  # Flow defined on frame (t-1) pixel coordinates mapping (t-1) -> t
         yaw_prev = float(yaw_rad[t - 1])
-        bx0, by0, bx1, by1 = _upper_sternum_box_px(cur_x, cur_y, yaw_prev)
+        track_box_x = cur_x + manual_last_err_x if (use_manual_ref and not manual_in_lost) else cur_x
+        track_box_y = cur_y + manual_last_err_y if (use_manual_ref and not manual_in_lost) else cur_y
+        if use_manual_ref and manual_in_lost and manual_search_frozen_xy is not None:
+            track_box_x, track_box_y = manual_search_frozen_xy
+        bx0, by0, bx1, by1 = _upper_sternum_box_px(track_box_x, track_box_y, yaw_prev)
         sx0, sy0 = max(0, int(round(bx0 * scale_x))), max(0, int(round(by0 * scale_y)))
         sx1, sy1 = min(ws, int(round(bx1 * scale_x))), min(hs, int(round(by1 * scale_y)))
 
@@ -2858,13 +3350,223 @@ def _analyze_single_shot(
         anchor_x[t] = cur_x
         anchor_y[t] = cur_y
 
+        # Periodic reference-anchored registration for manual ROI (zero drift onto wrist/distractor, pure velocity kept!)
+        if use_manual_ref and (len(manual_ref_bank_0) >= 2 or manual_face_obs):
+            if manual_in_miss or manual_in_lost:
+                check_stride = 2
+            elif n <= 16:
+                check_stride = 3
+            else:
+                check_stride = 6
+            if t == n - 1 or (t - manual_last_check_t) >= check_stride:
+                if (manual_in_lost or manual_in_miss) and manual_search_frozen_xy is not None:
+                    pred_x, pred_y = manual_search_frozen_xy
+                else:
+                    pred_x, pred_y = cur_x + manual_last_err_x, cur_y + manual_last_err_y
+                accepted = False
+                corr_dx = 0.0
+                corr_dy = 0.0
+                best_ncc = 0.0
+                best_med_ncc = 0.0
+                best_inliers = 0
+                best_margin = 0.0
+                best_scale = manual_cur_scale
+                matched_f0 = False
+
+                if len(manual_ref_bank_0) >= 2:
+                    gray_t_full = cv2.cvtColor(shot_u8[t], cv2.COLOR_RGB2GRAY)
+                    # Fast single-scale attempt at current zoom scale first; expand to multi-scale only when struggling!
+                    acc_0, dx_0, dy_0, ncc_0, med_0, inl_0, mar_0, sc_0 = _register_manual_ref_patches(
+                        gray_t_full,
+                        manual_ref_bank_0,
+                        pred_x,
+                        pred_y,
+                        px_per_mm,
+                        wide_search=manual_in_lost,
+                        cur_scale=manual_cur_scale,
+                        multi_scale=False,
+                    )
+                    if (not acc_0) or med_0 < 0.88:
+                        acc_ms, dx_ms, dy_ms, ncc_ms, med_ms, inl_ms, mar_ms, sc_ms = _register_manual_ref_patches(
+                            gray_t_full,
+                            manual_ref_bank_0,
+                            pred_x,
+                            pred_y,
+                            px_per_mm,
+                            wide_search=manual_in_lost,
+                            cur_scale=manual_cur_scale,
+                            multi_scale=True,
+                        )
+                        if acc_ms and (not acc_0 or (inl_ms, med_ms) > (inl_0, med_0)):
+                            acc_0, dx_0, dy_0, ncc_0, med_0, inl_0, mar_0, sc_0 = (
+                                acc_ms, dx_ms, dy_ms, ncc_ms, med_ms, inl_ms, mar_ms, sc_ms
+                            )
+                        elif not acc_0 and med_ms > med_0:
+                            ncc_0, med_0 = ncc_ms, med_ms
+                    best_ncc = ncc_0
+                    best_med_ncc = med_0
+                    if acc_0:
+                        accepted, corr_dx, corr_dy, best_inliers, best_margin, best_scale, matched_f0 = (
+                            True, dx_0, dy_0, inl_0, mar_0, sc_0, True
+                        )
+                    elif manual_kf_banks:
+                        for _, kf_bank in reversed(manual_kf_banks):
+                            acc_k, dx_k, dy_k, ncc_k, med_k, inl_k, mar_k, _ = _register_manual_ref_patches(
+                                gray_t_full, kf_bank, pred_x, pred_y, px_per_mm, wide_search=manual_in_lost
+                            )
+                            if ncc_k > best_ncc:
+                                best_ncc = ncc_k
+                            if med_k > best_med_ncc:
+                                best_med_ncc = med_k
+                            if acc_k:
+                                accepted, corr_dx, corr_dy, best_inliers, best_margin, best_scale = (
+                                    True, dx_k, dy_k, inl_k, mar_k, manual_cur_scale
+                                )
+                                break
+
+                    if accepted:
+                        reacq_strong = (
+                            manual_in_lost and best_inliers >= 3 and best_ncc >= 0.70 and best_margin >= 0.10
+                        )
+                        fb_ok = reacq_strong
+                        if not fb_ok:
+                            fl_bwd = dis.calc(grays_s[t], grays_s[t - 1], None)
+                            cand_x_fb = pred_x + corr_dx
+                            cand_y_fb = pred_y + corr_dy
+                            fb_x0, fb_y0, fb_x1, fb_y1 = _upper_sternum_box_px(cand_x_fb, cand_y_fb, yaw_prev)
+                            fsx0 = max(0, min(ws - 1, int(round(fb_x0 * scale_x))))
+                            fsy0 = max(0, min(hs - 1, int(round(fb_y0 * scale_y))))
+                            fsx1 = max(fsx0 + 1, min(ws, int(round(fb_x1 * scale_x))))
+                            fsy1 = max(fsy0 + 1, min(hs, int(round(fb_y1 * scale_y))))
+                            ff_p = fl[fsy0:fsy1, fsx0:fsx1]
+                            if ff_p.size > 0:
+                                yy_fb, xx_fb = np.mgrid[fsy0:fsy1, fsx0:fsx1]
+                                qx_fb = np.clip(np.rint(xx_fb + ff_p[..., 0]).astype(np.int32), 0, ws - 1)
+                                qy_fb = np.clip(np.rint(yy_fb + ff_p[..., 1]).astype(np.int32), 0, hs - 1)
+                                fb_p = fl_bwd[qy_fb, qx_fb]
+                                fb_err_px = float(
+                                    np.median(np.hypot(ff_p[..., 0] + fb_p[..., 0], ff_p[..., 1] + fb_p[..., 1]))
+                                ) * scale_inv
+                                fb_ok = fb_err_px <= max(3.5, 2.5 * scale_inv)
+                        if not fb_ok:
+                            accepted = False
+
+                if accepted:
+                    reg_x = pred_x + corr_dx
+                    reg_y = pred_y + corr_dy
+                    manual_last_err_x = reg_x - cur_x
+                    manual_last_err_y = reg_y - cur_y
+                    manual_last_good_xy = (reg_x, reg_y)
+                    manual_last_good_t = t
+                    manual_k_idx.append(t)
+                    manual_k_err_x.append(manual_last_err_x)
+                    manual_k_err_y.append(manual_last_err_y)
+                    manual_patch_matched_cnt += 1
+                    manual_lost_run = 0
+                    manual_unval_checks = 0
+                    manual_in_miss = False
+                    manual_in_lost = False
+                    manual_search_frozen_xy = None
+                    if matched_f0:
+                        manual_cur_scale = float(np.clip(best_scale, 0.65, 1.60))
+                    if (
+                        matched_f0
+                        and best_ncc >= 0.65
+                        and (t - manual_last_kf_t) >= 18
+                        and len(manual_kf_banks) < 3
+                        and abs(manual_cur_scale - 1.0) <= 0.12
+                    ):
+                        kf_new = _build_manual_ref_bank(gray_t_full, reg_x, reg_y, float(yaw_rad[t]), px_per_mm)
+                        if len(kf_new) >= 3:
+                            manual_kf_banks.append((t, kf_new))
+                            manual_last_kf_t = t
+                else:
+                    # Lazy face detection only when patch bank genuinely fails/struggles (saves >10x CPU on healthy clips!)
+                    if not manual_face_checked and not manual_in_lost:
+                        _lazy_find_manual_face_obs()
+                    torso_w_cur = max(80.0, 210.0 * px_per_mm * manual_cur_scale)
+                    unval_drift = math.hypot(
+                        (cur_x + manual_last_err_x) - manual_last_good_xy[0],
+                        (cur_y + manual_last_err_y) - manual_last_good_xy[1],
+                    )
+                    drift_exceeded = (unval_drift > max(36.0, 0.35 * torso_w_cur)) and (t - manual_last_good_t) >= 4
+                    # NEVER allow supplementary face support to clear an already-latched manual_in_lost,
+                    # and reject stale/future face hits > 2 frames away or spatially inconsistent!
+                    face_match_t = False
+                    if (not manual_in_lost) and manual_face_obs and 0 <= manual_face_ref_idx <= t:
+                        f_base_x = float(anchor_x[manual_face_ref_idx])
+                        f_base_y = float(anchor_y[manual_face_ref_idx])
+                        rfx, rfy = manual_face_ref_xy
+                        for fi, (fxi, fyi) in manual_face_obs.items():
+                            if abs(fi - t) <= 2:
+                                fp_x = f_base_x + (fxi - rfx)
+                                fp_y = f_base_y + (fyi - rfy)
+                                if math.hypot(fp_x - pred_x, fp_y - pred_y) <= 0.35 * torso_w_cur:
+                                    face_match_t = True
+                                    break
+
+                    if manual_in_lost:
+                        # Strict latch: stay lost until a positively validated accepted=True match reacquires!
+                        manual_search_frozen_xy = manual_last_good_xy
+                    elif len(manual_ref_bank_0) >= 3:
+                        # Tight stationary repeating-pattern exemption (ALL must hold simultaneously!):
+                        # 1) No active miss sequence (manual_lost_run == 0 — never erase an earlier disappearance!)
+                        # 2) f=0 itself is genuinely self-periodic (med_self_margin <= 0.12; blocks unique-marker torsos!)
+                        # 3) Truly stationary (<= 4.0 px from last confirmed anchor AND <= 2.5 px step since prev check)
+                        # 4) Direct RGB appearance match against f=0 (median patch MAD <= 12.0) AND best_med_ncc >= 0.92
+                        step_since_check = math.hypot(
+                            cur_x - manual_prev_check_cur_xy[0], cur_y - manual_prev_check_cur_xy[1]
+                        )
+                        periodic_stationary_ok = False
+                        if (
+                            manual_lost_run == 0
+                            and manual_f0_is_periodic
+                            and unval_drift <= 4.0
+                            and step_since_check <= 2.5
+                            and best_med_ncc >= 0.92
+                            and manual_rgb_bank_0
+                        ):
+                            rgb_mads: list[float] = []
+                            for ref_rgb, rx0_i, ry0_i, pws, phs in manual_rgb_bank_0:
+                                cur_rgb = shot_u8[t, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws]
+                                if cur_rgb.shape == ref_rgb.shape:
+                                    rgb_mads.append(float(cv2.absdiff(cur_rgb, ref_rgb).mean()))
+                            if rgb_mads and float(np.median(rgb_mads)) <= 12.0:
+                                periodic_stationary_ok = True
+
+                        if (face_match_t and (not drift_exceeded) and best_med_ncc >= 0.35) or periodic_stationary_ok:
+                            manual_lost_run = 0
+                            manual_unval_checks = 0
+                        else:
+                            if not manual_in_miss:
+                                manual_search_frozen_xy = manual_last_good_xy
+                            manual_in_miss = True
+                            manual_unval_checks += 1
+                            manual_lost_run += t - manual_last_check_t
+                            if manual_loss_guard and (
+                                manual_lost_run >= manual_loss_frames_thr
+                                or manual_unval_checks >= 4
+                                or drift_exceeded
+                            ):
+                                fade_start = max(1, t - 6)
+                                manual_lost_flags[fade_start : t + 1] = True
+                                manual_in_lost = True
+                                manual_search_frozen_xy = manual_last_good_xy
+
+                if manual_in_lost:
+                    manual_lost_flags[manual_last_check_t + 1 : t + 1] = True
+                manual_prev_check_cur_xy = (cur_x, cur_y)
+                manual_last_check_t = t
+            elif manual_in_lost:
+                manual_lost_flags[t] = True
+
         # Camera motion compensation via background Shi-Tomasi + FB-LK + quadrant-balanced RANSAC similarity
         if camera_stabilize:
             subj_pad_x = int(round(260.0 * px_per_mm * scale_x))
             subj_pad_top = int(round(320.0 * px_per_mm * scale_y))
             subj_pad_bot = int(round(260.0 * px_per_mm * scale_y))
-            cx_s = anchor_x[t - 1] * scale_x
-            cy_s = anchor_y[t - 1] * scale_y
+            cx_s = (track_box_x if use_manual_ref else anchor_x[t - 1]) * scale_x
+            cy_s = (track_box_y if use_manual_ref else anchor_y[t - 1]) * scale_y
             sboxes: list[tuple[int, int, int, int]] = [
                 (
                     int(round(cx_s - subj_pad_x)),
@@ -2893,8 +3595,10 @@ def _analyze_single_shot(
         # 1) Yaw depth-ordered forearm+hand capsules explicitly at frame t
         # 2) DIS residual outlier blobs shifted from frame (t-1) along flow into frame t coordinates!
         # Only writes non-zero bounding slices into shot_occ[t] so untouched rows stay demand-paged zero!
-        chest_cx_prev = anchor_x[t - 1] + (100.0 * math.sin(yaw_prev) * px_per_mm if anchor_type == "thorax_midline" else 0.0)
-        chest_cy_prev = anchor_y[t - 1]
+        ref_prev_x = track_box_x if use_manual_ref else anchor_x[t - 1]
+        ref_prev_y = track_box_y if use_manual_ref else anchor_y[t - 1]
+        chest_cx_prev = ref_prev_x + (100.0 * math.sin(yaw_prev) * px_per_mm if anchor_type == "thorax_midline" else 0.0)
+        chest_cy_prev = ref_prev_y
         if not has_ext_matte:
             obs_t = selected_obs[t]
             occ_f = _rasterize_pose_capsules(
@@ -3072,42 +3776,100 @@ def _analyze_single_shot(
     if det_method in ("opencv_hog", "opencv_haar", "opencv_anime_lbp") and len(valid_obs) >= 2:
         anchor_obs = list(valid_obs)
         # If a Haar track has a large interior gap (e.g. subject turned 180 deg away from camera),
-        # bridge the gap with matching HOG standing-body anchors so DIS does not drift during the spin!
+        # bridge the gap strictly in NATIVE UNPROJECTED coordinates with 1-to-1 identity assignment
+        # so view_angle overrides can NEVER steal another confirmed track's HOG anchor!
         if det_method == "opencv_haar":
-            f_sorted = sorted(o.frame_idx for o in anchor_obs)
+            f_sorted = sorted(o.frame_idx for o in native_valid_obs)
             max_gap = max((f_sorted[i + 1] - f_sorted[i] for i in range(len(f_sorted) - 1)), default=0)
             if max_gap >= 36:
                 if hog_cross_obs_cached is not None:
                     hog_bridge = hog_cross_obs_cached
                 else:
-                    hog_bridge, _ = _detect_hog_people_shot(shot_u8, view_hint=view_angle)
+                    hog_bridge, _ = _detect_hog_people_shot(shot_u8, view_hint="auto")
                 if hog_bridge:
-                    med_x = float(np.median([o.torso_xy[0] for o in anchor_obs]))
-                    med_y = float(np.median([o.torso_xy[1] for o in anchor_obs]))
-                    existing_f = {o.frame_idx for o in anchor_obs}
+                    med_x = float(np.median([o.torso_xy[0] for o in native_valid_obs]))
+                    med_y = float(np.median([o.torso_xy[1] for o in native_valid_obs]))
+                    # Canonical selection-independent ordering across ALL confirmed tracks (native coordinates only!)
+                    canon_entries: list[tuple[tuple[float, float, float, int, int], float, float, dict[int, tuple[float, float]], bool]] = []
+                    for tr_obs, is_sel in [(native_valid_obs, True)] + [(otr, False) for otr in native_other_tracks if otr]:
+                        cmx = float(np.median([o.torso_xy[0] for o in tr_obs]))
+                        cmy = float(np.median([o.torso_xy[1] for o in tr_obs]))
+                        cm_ppm = float(np.median([_obs_native_ppm(o) for o in tr_obs]))
+                        first_fi = min(o.frame_idx for o in tr_obs)
+                        ckey = (round(cmx, 3), round(cmy, 3), round(cm_ppm, 4), first_fi, len(tr_obs))
+                        cmap = {o.frame_idx: o.torso_xy for o in tr_obs}
+                        canon_entries.append((ckey, cmx, cmy, cmap, is_sel))
+                    canon_entries.sort(key=lambda item: item[0])
+                    sel_rank = next(i for i, item in enumerate(canon_entries) if item[4])
+
+                    existing_f = {o.frame_idx for o in native_valid_obs}
                     bridge_cands: list[_PersonObs] = []
+                    dist_thr = 0.14 * max(w, h)
                     for fi, flist in enumerate(hog_bridge):
                         if not flist or fi in existing_f:
                             continue
-                        best_h = min(flist, key=lambda o: math.hypot(o.torso_xy[0] - med_x, o.torso_xy[1] - med_y))
-                        if math.hypot(best_h.torso_xy[0] - med_x, best_h.torso_xy[1] - med_y) <= 0.14 * max(w, h):
-                            bridge_cands.append(best_h)
+                        track_pts = [cmap.get(fi, (cmx, cmy)) for _, cmx, cmy, cmap, _ in canon_entries]
+                        # Reject ambiguous HOG detections nearly equidistant between two confirmed tracks!
+                        pairs_b: list[tuple[float, int, float, float, int]] = []
+                        for hi, h_obs in enumerate(flist):
+                            dists = sorted(
+                                (math.hypot(h_obs.torso_xy[0] - tx_b, h_obs.torso_xy[1] - ty_b), ti)
+                                for ti, (tx_b, ty_b) in enumerate(track_pts)
+                            )
+                            d1 = dists[0][0]
+                            if d1 > dist_thr:
+                                continue
+                            if len(dists) >= 2:
+                                d2 = dists[1][0]
+                                if d2 <= 1.5 * dist_thr and d2 <= max(d1 * 1.25, d1 + 12.0):
+                                    continue
+                            hx_r, hy_r = round(h_obs.torso_xy[0], 3), round(h_obs.torso_xy[1], 3)
+                            for d_b, ti in dists:
+                                if d_b <= dist_thr:
+                                    pairs_b.append((d_b, ti, hx_r, hy_r, hi))
+                        pairs_b.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+                        used_h: set[int] = set()
+                        used_t: set[int] = set()
+                        assigned_sel: _PersonObs | None = None
+                        for _, ti, _, _, hi in pairs_b:
+                            if hi in used_h or ti in used_t:
+                                continue
+                            used_h.add(hi)
+                            used_t.add(ti)
+                            if ti == sel_rank:
+                                assigned_sel = flist[hi]
+                                break
+                        if assigned_sel is not None:
+                            bridge_cands.append(assigned_sel)
                     if bridge_cands:
                         # Filter HOG scale outliers against the HOG median itself, then carry the track's px_per_mm
-                        # so valid HOG bridge points are never dropped by Haar-vs-HOG scale convention differences!
-                        hog_med_ppm = float(np.median([o.px_per_mm for o in bridge_cands]))
+                        # and native->projected anchor offset so side_left/side_right never dip back to native center!
+                        proj_off_x = (
+                            float(np.median([o.torso_xy[0] for o in valid_obs])) - med_x
+                            if view_angle != "auto"
+                            else 0.0
+                        )
+                        proj_off_y = (
+                            float(np.median([o.torso_xy[1] for o in valid_obs])) - med_y
+                            if view_angle != "auto"
+                            else 0.0
+                        )
+                        hog_med_ppm = float(np.median([_obs_native_ppm(o) for o in bridge_cands]))
                         for bc in bridge_cands:
-                            if 0.85 * hog_med_ppm <= bc.px_per_mm <= 1.18 * hog_med_ppm:
+                            if 0.85 * hog_med_ppm <= _obs_native_ppm(bc) <= 1.18 * hog_med_ppm:
+                                bc_proj = _project_obs_for_view(bc, view_angle) if view_angle != "auto" else bc
                                 anchor_obs.append(
                                     _PersonObs(
-                                        frame_idx=bc.frame_idx,
-                                        bbox=bc.bbox,
-                                        torso_xy=bc.torso_xy,
-                                        anchor_type=bc.anchor_type,
+                                        frame_idx=bc_proj.frame_idx,
+                                        bbox=bc_proj.bbox,
+                                        torso_xy=(bc_proj.torso_xy[0] + proj_off_x, bc_proj.torso_xy[1] + proj_off_y),
+                                        anchor_type=bc_proj.anchor_type,
                                         px_per_mm=px_per_mm,
-                                        yaw_rad=bc.yaw_rad,
-                                        confidence=bc.confidence,
-                                        method=bc.method,
+                                        yaw_rad=bc_proj.yaw_rad,
+                                        confidence=bc_proj.confidence,
+                                        method=bc_proj.method,
+                                        native_view=bc.native_view,
+                                        native_px_per_mm=_obs_native_ppm(bc),
                                     )
                                 )
                     anchor_obs.sort(key=lambda o: o.frame_idx)
@@ -3183,39 +3945,127 @@ def _analyze_single_shot(
         all_t = np.arange(n, dtype=np.float64)
         anchor_x = anchor_x + np.interp(all_t, k_idx, k_err_x)
         anchor_y = anchor_y + np.interp(all_t, k_idx, k_err_y)
+    elif use_manual_ref:
+        # Fuse optional supplementary face relative anchor when patch bank couldn't match cleanly
+        if manual_face_obs and manual_face_ref_idx >= 0 and manual_patch_matched_cnt == 0:
+            base_fx = float(anchor_x[manual_face_ref_idx])
+            base_fy = float(anchor_y[manual_face_ref_idx])
+            rfx, rfy = manual_face_ref_xy
+            for ft in sorted(manual_face_obs):
+                if ft <= 0:
+                    continue
+                fx_t, fy_t = manual_face_obs[ft]
+                err_fx = (base_fx + (fx_t - rfx)) - float(anchor_x[ft])
+                err_fy = (base_fy + (fy_t - rfy)) - float(anchor_y[ft])
+                if ft not in manual_k_idx:
+                    manual_k_idx.append(ft)
+                    manual_k_err_x.append(err_fx)
+                    manual_k_err_y.append(err_fy)
+        if len(manual_k_idx) >= 2:
+            order_m = np.argsort(manual_k_idx)
+            km_idx = np.asarray(manual_k_idx, dtype=np.float64)[order_m]
+            km_ex = np.asarray(manual_k_err_x, dtype=np.float64)[order_m]
+            km_ey = np.asarray(manual_k_err_y, dtype=np.float64)[order_m]
+            all_t = np.arange(n, dtype=np.float64)
+            anchor_x = anchor_x + np.interp(all_t, km_idx, km_ex)
+            anchor_y = anchor_y + np.interp(all_t, km_idx, km_ey)
 
-    # ---- Step 4: Camera-compensated drive track + RANSAC gap interpolation + noise estimation ----
+    # ---- Step 4: Camera-compensated drive track, corroborated RANSAC spike/gap repair, cadence & noise estimation ----
+    use_ransac_comp = bool(camera_stabilize and (float(np.mean(ransac_valid)) if n > 1 else 0.0) >= 0.60 and n > 1)
+    if use_ransac_comp:
+        # Linearly interpolate camera motion across any isolated invalid RANSAC frame pairs!
+        valid_step_idx = np.nonzero(ransac_valid)[0] + 1  # maps to cam_dx[1..n-1]
+        if len(valid_step_idx) < (n - 1) and len(valid_step_idx) >= 1:
+            all_steps = np.arange(1, n, dtype=np.float64)
+            cam_dx[1:] = np.interp(all_steps, valid_step_idx.astype(np.float64), cam_dx[valid_step_idx])
+            cam_dy[1:] = np.interp(all_steps, valid_step_idx.astype(np.float64), cam_dy[valid_step_idx])
+        # Corroborated RANSAC spike clamp: ONLY clamp an isolated camera step when foreground motion
+        # disagrees with background motion (preserves genuine coherent global camera translations!).
+        if n >= 6:
+            for cam_arr, subj_arr in ((cam_dx, subj_vx), (cam_dy, subj_vy)):
+                cam_src = cam_arr.copy()
+                rel_src = subj_arr - cam_src
+                for t_s in range(1, n):
+                    nb_idx = [k for k in range(max(1, t_s - 2), min(n, t_s + 3)) if k != t_s]
+                    if len(nb_idx) < 2:
+                        continue
+                    corroborated = abs(float(subj_arr[t_s] - cam_src[t_s])) <= max(6.0, 0.35 * abs(float(cam_src[t_s])))
+                    if corroborated:
+                        continue
+                    nb_cam = cam_src[nb_idx]
+                    nb_rel = rel_src[nb_idx]
+                    med_cam = float(np.median(nb_cam))
+                    mad_cam = float(np.median(np.abs(nb_cam - med_cam)))
+                    med_rel = float(np.median(nb_rel))
+                    mad_rel = float(np.median(np.abs(nb_rel - med_rel)))
+                    if (
+                        abs(float(cam_src[t_s]) - med_cam) > max(12.0, 4.0 * mad_cam)
+                        and abs(float(rel_src[t_s]) - med_rel) > max(10.0, 4.0 * mad_rel)
+                    ):
+                        if 1 < t_s < n - 1:
+                            cam_arr[t_s] = 0.5 * (cam_src[t_s - 1] + cam_src[t_s + 1])
+                        else:
+                            cam_arr[t_s] = med_cam
+
+    # Step 4a: Foreground-specific limited animation (2s / 3s / mixed cadence) detection (with camera-compensated step!)
+    step_px_cad = np.hypot(subj_vx - cam_dx, subj_vy - cam_dy) if use_ransac_comp else np.hypot(subj_vx, subj_vy)
+    cadence_mode, fg_hold_mask = _measure_fg_cadence(
+        shot_u8, anchor_x, anchor_y, yaw_rad, anchor_type, px_per_mm, step_px=step_px_cad
+    )
+    active_idx = np.flatnonzero(~fg_hold_mask) if cadence_mode == "stepped_foreground" else np.zeros(0, dtype=np.int64)
+    has_stepped_interp = cadence_mode == "stepped_foreground" and len(active_idx) >= 2
+    all_t_c = np.arange(n, dtype=np.float64) if has_stepped_interp else np.zeros(0, dtype=np.float64)
+    act_f = active_idx.astype(np.float64) if has_stepped_interp else np.zeros(0, dtype=np.float64)
+
+    # Step 4b: Reconstruct continuous drives on active drawings BEFORE bandpassing & BEFORE tracker_noise_px!
     if not camera_stabilize:
         comp_method = "disabled"
         drive_x_px = np.cumsum(subj_vx)
         drive_y_px = np.cumsum(subj_vy)
+        if has_stepped_interp:
+            drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
+            drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
+        tracker_noise_px = _estimate_high_freq_noise_px(drive_x_px, drive_y_px, fps)
+    elif use_ransac_comp:
+        comp_method = "ransac_similarity"
+        drive_x_px = np.cumsum(subj_vx - cam_dx)
+        drive_y_px = np.cumsum(subj_vy - cam_dy)
+        if has_stepped_interp:
+            drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
+            drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
+        # Periodic-preserving horizontal pan drift stripping on lateral tracking pans:
+        # strips DC / slow parallax drift via zero-phase bandpass WITHOUT attenuating genuine periodic 2 Hz sway!
+        if n >= 12:
+            med_abs_cam_x = abs(float(np.median(cam_dx[1:])))
+            p75_abs_cam_x = float(np.percentile(np.abs(cam_dx[1:]), 75))
+            med_abs_subj_x = float(np.median(np.abs(subj_vx[1:])))
+            end_drift_x_mm = abs(float(drive_x_px[-1] - drive_x_px[0])) / max(px_per_mm, 1e-4)
+            strong_pan = (med_abs_cam_x >= 2.0 or p75_abs_cam_x >= 3.0) and (
+                med_abs_cam_x > 1.5 * max(med_abs_subj_x, 0.5)
+            )
+            drift_pan = end_drift_x_mm > 150.0 and p75_abs_cam_x >= 2.0
+            if strong_pan or drift_pan:
+                drive_x_px = _zero_phase_bandpass(drive_x_px, fps, 0.75, 4.5)
         tracker_noise_px = _estimate_high_freq_noise_px(drive_x_px, drive_y_px, fps)
     else:
-        valid_frac = float(np.mean(ransac_valid)) if n > 1 else 0.0
-        if valid_frac >= 0.60 and n > 1:
-            comp_method = "ransac_similarity"
-            # Linearly interpolate camera motion across any isolated invalid RANSAC frame pairs!
-            valid_step_idx = np.nonzero(ransac_valid)[0] + 1  # maps to cam_dx[1..n-1]
-            if len(valid_step_idx) < (n - 1) and len(valid_step_idx) >= 1:
-                all_steps = np.arange(1, n, dtype=np.float64)
-                cam_dx[1:] = np.interp(all_steps, valid_step_idx.astype(np.float64), cam_dx[valid_step_idx])
-                cam_dy[1:] = np.interp(all_steps, valid_step_idx.astype(np.float64), cam_dy[valid_step_idx])
-            drive_x_px = np.cumsum(subj_vx - cam_dx)
-            drive_y_px = np.cumsum(subj_vy - cam_dy)
-            tracker_noise_px = _estimate_high_freq_noise_px(drive_x_px, drive_y_px, fps)
-        else:
-            comp_method = "bandpass_fallback"
-            raw_x = np.cumsum(subj_vx)
-            raw_y = np.cumsum(subj_vy)
-            tracker_noise_px = _estimate_high_freq_noise_px(raw_x, raw_y, fps)
-            drive_x_px = _zero_phase_bandpass(raw_x, fps, 0.75, 4.5)
-            drive_y_px = _zero_phase_bandpass(raw_y, fps, 0.75, 4.5)
+        comp_method = "bandpass_fallback"
+        raw_x = np.cumsum(subj_vx)
+        raw_y = np.cumsum(subj_vy)
+        if has_stepped_interp:
+            raw_x = np.interp(all_t_c, act_f, raw_x[active_idx])
+            raw_y = np.interp(all_t_c, act_f, raw_y[active_idx])
+        tracker_noise_px = _estimate_high_freq_noise_px(raw_x, raw_y, fps)
+        drive_x_px = _zero_phase_bandpass(raw_x, fps, 0.75, 4.5)
+        drive_y_px = _zero_phase_bandpass(raw_y, fps, 0.75, 4.5)
+
+    obs_rel_y_cum = np.cumsum(obs_rel_vy)
+    if has_stepped_interp:
+        obs_rel_y_cum = np.interp(all_t_c, act_f, obs_rel_y_cum[active_idx])
 
     drive_x_m = (drive_x_px / max(px_per_mm, 1e-4)) * 0.001
     drive_y_m = (-drive_y_px / max(px_per_mm, 1e-4)) * 0.001
     drive_z_m = np.zeros(n, dtype=np.float64)
 
-    obs_rel_y_cum = np.cumsum(obs_rel_vy)
     observed_rel_y_px = _zero_phase_bandpass(obs_rel_y_cum, fps, 0.8, 4.5) if n >= 6 else obs_rel_y_cum
 
     # ---- Step 5: Occlusion coverage & quasi-static contact velocity check ----
@@ -3310,7 +4160,23 @@ def _analyze_single_shot(
             w_yaw = (w_yaw * w_turn).astype(np.float32)
 
     # Use detection confidence strictly as an eligibility gate (NEVER dim physics amplitude by 0.65x!)
+    # In manual mode with sustained tracking loss (textured f=0 reference completely lost >= 12 frames),
+    # smoothly fade w_track -> 0.0 so deformation suspends safely instead of warping background/wrist!
     w_track = np.ones(n, dtype=np.float32)
+    manual_tracking_lost_frames = 0
+    if manual_loss_guard and bool(np.any(manual_lost_flags)):
+        target_wt = (~manual_lost_flags).astype(np.float32)
+        wt_cur = 1.0
+        for t_wt in range(n):
+            tgt = float(target_wt[t_wt])
+            if tgt < wt_cur:
+                wt_cur = max(tgt, wt_cur - (1.0 / 6.0))
+            elif tgt > wt_cur:
+                wt_cur = min(tgt, wt_cur + (1.0 / 6.0))
+            if tgt == 0.0 and wt_cur < 0.02:
+                wt_cur = 0.0
+            w_track[t_wt] = np.float32(wt_cur)
+        manual_tracking_lost_frames = int(np.sum(w_track <= 0.05))
     if float(np.max(w_yaw)) < 0.05:
         return (
             _make_ineligible_shot(
@@ -3360,6 +4226,9 @@ def _analyze_single_shot(
         w_visible=w_visible,
         thorax_roi_f0=thorax_roi_f0,
         pose_per_frame=pose_list,
+        manual_tracking_lost_frames=manual_tracking_lost_frames,
+        cadence_mode=cadence_mode,
+        fg_hold_mask=fg_hold_mask,
         detected_people_f0=detected_people_f0
         if detected_people_f0
         else [

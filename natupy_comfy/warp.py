@@ -1329,6 +1329,40 @@ def _extract_occ_roi(
     return (True, occ_raw)
 
 
+def _check_profile_tear(
+    frame_img: np.ndarray,
+    side_bases: dict[str, _SingleSideTPSBasis],
+    deltas_by_side_mm: dict[str, tuple[np.ndarray, np.ndarray]],
+    origin_x: float,
+    origin_y: float,
+    px_per_mm: float,
+    yaw_rad: float,
+) -> bool:
+    """Lightweight side-profile silhouette tear check evaluated strictly on the CURRENT frame & scaled deltas."""
+    h, w = frame_img.shape[:2]
+    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
+    if yaw_deg >= 60.0:
+        near_sd = "R" if math.sin(yaw_rad) >= 0 else "L"
+        if near_sd in side_bases and near_sd in deltas_by_side_mm:
+            tps_n = side_bases[near_sd]
+            dx_n3_px = float(deltas_by_side_mm[near_sd][0][tps_n.n3_idx]) * float(px_per_mm)
+            dir_sign = 1.0 if math.sin(yaw_rad) >= 0 else -1.0
+            if dir_sign * dx_n3_px > 14.0:
+                n3_px = int(round(origin_x + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 0]) * px_per_mm))
+                n3_py = int(round(origin_y + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 1]) * px_per_mm))
+                in_x = max(0, min(w - 1, int(round(n3_px - dir_sign * 16.0 * px_per_mm))))
+                out_x = max(0, min(w - 1, int(round(n3_px + dir_sign * abs(dx_n3_px)))))
+                py_c = max(0, min(h - 1, n3_py))
+                p_out = frame_img[py_c, out_x].astype(np.float32)
+                p_in = frame_img[py_c, in_x].astype(np.float32)
+                if frame_img.dtype == np.uint8:
+                    p_out *= np.float32(1.0 / 255.0)
+                    p_in *= np.float32(1.0 / 255.0)
+                if float(np.linalg.norm(p_out - p_in)) > 0.25:
+                    return True
+    return False
+
+
 def _build_person_field_roi(
     frame_img: np.ndarray,
     side_bases: dict[str, _SingleSideTPSBasis],
@@ -1432,27 +1466,7 @@ def _build_person_field_roi(
             lm_s = np.clip(sampled[..., 3], np.float32(0.0), np.float32(1.0)) * sw_f32
             np.maximum(latent_roi[iy0:iy1, ix0:ix1], lm_s, out=latent_roi[iy0:iy1, ix0:ix1])
 
-    profile_tear = False
-    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-    if yaw_deg >= 60.0:
-        near_sd = "R" if math.sin(yaw_rad) >= 0 else "L"
-        if near_sd in side_bases and near_sd in deltas_by_side_mm:
-            tps_n = side_bases[near_sd]
-            dx_n3_px = float(deltas_by_side_mm[near_sd][0][tps_n.n3_idx]) * float(px_per_mm)
-            dir_sign = 1.0 if math.sin(yaw_rad) >= 0 else -1.0
-            if dir_sign * dx_n3_px > 14.0:
-                n3_px = int(round(origin_x + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 0]) * px_per_mm))
-                n3_py = int(round(origin_y + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 1]) * px_per_mm))
-                in_x = max(0, min(w - 1, int(round(n3_px - dir_sign * 16.0 * px_per_mm))))
-                out_x = max(0, min(w - 1, int(round(n3_px + dir_sign * abs(dx_n3_px)))))
-                py_c = max(0, min(h - 1, n3_py))
-                p_out = frame_img[py_c, out_x].astype(np.float32)
-                p_in = frame_img[py_c, in_x].astype(np.float32)
-                if frame_img.dtype == np.uint8:
-                    p_out *= np.float32(1.0 / 255.0)
-                    p_in *= np.float32(1.0 / 255.0)
-                if float(np.linalg.norm(p_out - p_in)) > 0.25:
-                    profile_tear = True
+    profile_tear = _check_profile_tear(frame_img, side_bases, deltas_by_side_mm, origin_x, origin_y, px_per_mm, yaw_rad)
 
     return (x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, profile_tear)
 
@@ -2328,8 +2342,13 @@ def warp_video_self_refine(
                         x_scale = float(np.clip(min(1.0, (0.28 * med_tw) / max(n3_x_abs_mm * ppm, 1.0)), 0.55, 1.0))
 
             shot_deltas_by_side: list[dict[str, tuple[np.ndarray, np.ndarray]]] = []
+            is_stepped_plan = bool(p_shot.cadence_mode == "stepped_foreground" and len(p_shot.fg_hold_mask) == n)
+            shot_deltas_unit: list[dict[str, tuple[np.ndarray, np.ndarray]]] | None = [] if is_stepped_plan else None
             shot_side_weights: list[dict[str, float]] = []
             shot_max_px = 0.0
+            plan_state_kind: str | None = None
+            plan_unit_d: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+            plan_sw_map: dict[str, float] | None = None
 
             for lt in range(n):
                 yaw_t = float(p_shot.yaw_rad[lt])
@@ -2343,6 +2362,8 @@ def warp_video_self_refine(
                     obs_sub_mm = (obs_scale * float(p_shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
 
                 per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+                per_side_u: dict[str, tuple[np.ndarray, np.ndarray]] | None = {} if is_stepped_plan else None
+                frame_raw_peak_px = 0.0
                 for sd in ("L", "R"):
                     if sw_map[sd] <= 1e-6:
                         continue
@@ -2350,6 +2371,8 @@ def warp_video_self_refine(
                     n3_dy_abs = max(abs(disp_d["N3"][1]), 1e-4)
                     du_l: list[float] = []
                     dv_l: list[float] = []
+                    du_u_l: list[float] | None = [] if is_stepped_plan else None
+                    dv_u_l: list[float] | None = [] if is_stepped_plan else None
                     for k in MOVING_CONTROL_POINTS:
                         du_mm, dv_mm = _project_3d_to_canonical_mm(disp_d[k], yaw_t, tilt_rad)
                         if x_scale < 1.0:
@@ -2357,15 +2380,59 @@ def warp_video_self_refine(
                         if use_residual and obs_sub_mm != 0.0:
                             pt_rel = 1.0 if k in ("N2", "N3", "N4", "M3", "B3") else max(0.35, min(1.0, abs(disp_d[k][1]) / n3_dy_abs))
                             dv_mm = dv_mm - obs_sub_mm * pt_rel
+                        if du_u_l is not None and dv_u_l is not None:
+                            du_u_l.append(du_mm)
+                            dv_u_l.append(dv_mm)
                         du_l.append(du_mm * wf)
                         dv_l.append(dv_mm * wf)
                     du_a = np.asarray(du_l, dtype=np.float32)
                     dv_a = np.asarray(dv_l, dtype=np.float32)
                     per_side_d[sd] = (du_a, dv_a)
+                    if per_side_u is not None and du_u_l is not None and dv_u_l is not None:
+                        per_side_u[sd] = (np.asarray(du_u_l, dtype=np.float32), np.asarray(dv_u_l, dtype=np.float32))
                     peak_f = float(np.max(np.hypot(du_a, dv_a))) * ppm * sw_map[sd]
-                    if peak_f > shot_max_px:
-                        shot_max_px = peak_f
+                    if peak_f > frame_raw_peak_px:
+                        frame_raw_peak_px = peak_f
+                if is_stepped_plan:
+                    # Mirror Stage B's exact active / zero / hold semantics so discarded held-frame
+                    # simulation deltas NEVER bypass SKIPPED_STATIC_DEADBAND or inflate max_disp_px!
+                    is_hold_p = bool(p_shot.fg_hold_mask[lt])
+                    hz_or_tiny = bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3
+                    if not is_hold_p:
+                        if hz_or_tiny or frame_raw_peak_px < 0.05:
+                            plan_state_kind = "zero"
+                            plan_unit_d = None
+                            plan_sw_map = None
+                            resolved_peak_px = 0.0
+                        else:
+                            plan_state_kind = "active"
+                            plan_unit_d = per_side_u
+                            plan_sw_map = sw_map
+                            resolved_peak_px = frame_raw_peak_px
+                    elif plan_state_kind == "zero":
+                        resolved_peak_px = 0.0
+                    elif plan_state_kind == "active" and plan_unit_d is not None and plan_sw_map is not None:
+                        if hz_or_tiny:
+                            resolved_peak_px = 0.0
+                        else:
+                            hold_peak_px = max(
+                                (
+                                    float(np.max(np.hypot(du_u, dv_u))) * wf * ppm * plan_sw_map[sd]
+                                    for sd, (du_u, dv_u) in plan_unit_d.items()
+                                ),
+                                default=0.0,
+                            )
+                            resolved_peak_px = 0.0 if hold_peak_px < 0.05 else hold_peak_px
+                    else:
+                        # Held frame preceding the first active drawing evaluates directly (matching Stage B).
+                        resolved_peak_px = 0.0 if (hz_or_tiny or frame_raw_peak_px < 0.05) else frame_raw_peak_px
+                    if resolved_peak_px > shot_max_px:
+                        shot_max_px = resolved_peak_px
+                elif frame_raw_peak_px > shot_max_px:
+                    shot_max_px = frame_raw_peak_px
                 shot_deltas_by_side.append(per_side_d)
+                if shot_deltas_unit is not None and per_side_u is not None:
+                    shot_deltas_unit.append(per_side_u)
 
             deadband_px = max(1.25 * float(h) / 768.0, 3.0 * float(p_shot.tracker_noise_px))
             if shot_max_px < deadband_px:
@@ -2399,6 +2466,7 @@ def warp_video_self_refine(
                     "tilt_rad": tilt_rad,
                     "ppm": ppm,
                     "deltas": shot_deltas_by_side,
+                    "deltas_unit": shot_deltas_unit,
                     "side_weights": shot_side_weights,
                     "shot_max_px": shot_max_px,
                     "deadband_px": deadband_px,
@@ -2419,6 +2487,9 @@ def warp_video_self_refine(
                     "bg_lock_frames": 0,
                     "bg_lock_carried_frames": 0,
                     "warped_frames": 0,
+                    "last_active_state": None,
+                    "last_render_dbg": None,
+                    "reused_hold_frames": 0,
                 }
             )
 
@@ -2433,11 +2504,6 @@ def warp_video_self_refine(
                         dbg_u8[fi_d] = np.clip(np.rint(arr[fi_d] * 255.0), 0.0, 255.0).astype(np.uint8)
             if out_buf is None:
                 out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
-            any_shot_applied = True
-            shot_any_applied = True
-            for pl in active_plans:
-                if pl["shot_max_px"] > max_disp_global_px:
-                    max_disp_global_px = pl["shot_max_px"]
 
             # Sequential Stage B preserves exact warm-started GrabCut GMM trajectory & avoids OpenCV thread oversubscription!
             for lt in range(n):
@@ -2489,6 +2555,43 @@ def warp_video_self_refine(
                         apex_y_series[f] = float(apy)
                         apex_populated[f] = True
 
+                    is_stepped_shot = bool(
+                        p_shot.cadence_mode == "stepped_foreground" and len(p_shot.fg_hold_mask) == n
+                    )
+                    is_hold_f = bool(is_stepped_shot and p_shot.fg_hold_mask[lt])
+                    pl["last_render_dbg"] = None
+
+                    # Tagged state machine:
+                    #   None -> no active drawing yet
+                    #   {"kind": "zero"} -> most recent active drawing produced zero warp / was skipped
+                    #   {"kind": "active", "unit_d": ..., "sw_map": ..., "roi_cache": ...} -> active warp applied
+                    if is_stepped_shot and not is_hold_f:
+                        pl["last_active_state"] = {"kind": "zero"}
+                    elif is_hold_f:
+                        st_prev = pl["last_active_state"]
+                        if st_prev is not None and st_prev["kind"] == "zero":
+                            # Hold frame after a zero/skipped active drawing MUST stay zero (never fall through!)
+                            continue
+
+                    wf_cur = float(pl["w_smooth"][lt]) * eff_strength
+                    wf_cur_f32 = np.float32(wf_cur)
+                    st_prev_act = pl["last_active_state"]
+                    use_cached_hold = bool(is_hold_f and st_prev_act is not None and st_prev_act["kind"] == "active")
+                    if use_cached_hold:
+                        assert st_prev_act is not None
+                        prev_unit_deltas = st_prev_act["unit_d"]
+                        sw_map = st_prev_act["sw_map"]
+                        per_side_d = {
+                            sd: (du_u * wf_cur_f32, dv_u * wf_cur_f32) for sd, (du_u, dv_u) in prev_unit_deltas.items()
+                        }
+                        if p_i == 0:
+                            apx_h, apy_h = _project_n3_apex_xy(
+                                ox, oy, sim.rest_L, sim.rest_R, sw_map, yaw_t, tilt_rad, ppm, x_scale=xs_p
+                            )
+                            apex_x_series[f] = float(apx_h)
+                            apex_y_series[f] = float(apy_h)
+                            apex_populated[f] = True
+
                     peak_frame_px = max(
                         (float(np.max(np.hypot(du, dv))) * ppm * sw_map[sd] for sd, (du, dv) in per_side_d.items()),
                         default=0.0,
@@ -2496,21 +2599,132 @@ def warp_video_self_refine(
                     if bool(pl["hard_zero"][lt]) or float(pl["w_smooth"][lt]) < 1e-3 or peak_frame_px < 0.05:
                         continue
 
-                    built = _build_person_field_roi(
-                        frame_src,
-                        tps_cache,
-                        per_side_d,
-                        sw_map,
-                        ox,
-                        oy,
-                        ppm,
-                        occ_src,
-                        has_external_matte=pl["p_has_ext"],
-                        yaw_rad=yaw_t,
-                        occ_is_u8=occ_is_u8,
-                        occ_patch=occ_patch_f,
-                        compute_latent_mask=compute_latent_mask,
-                    )
+                    # Ensure TPS bases exist for every side in sw_map (in case yaw drifted during a hold)
+                    for sd in ("L", "R"):
+                        if sw_map[sd] > 1e-6 and sd not in tps_cache:
+                            rest_s = sim.rest_L if sd == "L" else sim.rest_R
+                            tps_cache[sd] = _build_single_side_tps_basis(sd, rest_s, yaw_t, tilt_rad, x_scale=xs_p)
+                            pl["basis_rebuilds"] += 1
+
+                    built: tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool] | None
+                    if use_cached_hold:
+                        assert st_prev_act is not None
+                        rc = st_prev_act["roi_cache"]
+                        used_fast_rc = False
+                        built = None
+                        if rc is not None and abs(wf_cur - float(rc[12])) <= 1e-4:
+                            ax0, ay0, ax1, ay1, adx_r, ady_r, acm_r, alm_r, acl_r, _, prev_ox, prev_oy, _ = rc
+                            sh_x = int(round(ox - prev_ox))
+                            sh_y = int(round(oy - prev_oy))
+                            tx0, ty0, tx1, ty1 = ax0 + sh_x, ay0 + sh_y, ax1 + sh_x, ay1 + sh_y
+                            cx0_b, cy0_b = max(0, tx0), max(0, ty0)
+                            cx1_b, cy1_b = min(w, tx1), min(h, ty1)
+                            if cx1_b - cx0_b >= 8 and cy1_b - cy0_b >= 8:
+                                cur_occ_hit = _extract_occ_roi(
+                                    occ_src, occ_patch_f, cx0_b, cy0_b, cx1_b, cy1_b, occ_is_u8=occ_is_u8
+                                )[0]
+                                if not cur_occ_hit:
+                                    sx0_b, sy0_b = cx0_b - tx0, cy0_b - ty0
+                                    sx1_b, sy1_b = sx0_b + (cx1_b - cx0_b), sy0_b + (cy1_b - cy0_b)
+                                    # Re-check profile silhouette tear against CURRENT frame pixels!
+                                    tear_cur = _check_profile_tear(
+                                        frame_src, tps_cache, per_side_d, ox, oy, ppm, yaw_t
+                                    )
+                                    built = (
+                                        cx0_b,
+                                        cy0_b,
+                                        cx1_b,
+                                        cy1_b,
+                                        adx_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
+                                        ady_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
+                                        acm_r[sy0_b:sy1_b, sx0_b:sx1_b].copy(),
+                                        alm_r[sy0_b:sy1_b, sx0_b:sx1_b].copy() if alm_r.size > 0 else alm_r,
+                                        acl_r,
+                                        tear_cur,
+                                    )
+                                    used_fast_rc = True
+                        if not used_fast_rc:
+                            # Rebuild directly at the held drawing's locked (per_side_d, sw_map) with current occ & wf_cur!
+                            built = _build_person_field_roi(
+                                frame_src,
+                                tps_cache,
+                                per_side_d,
+                                sw_map,
+                                ox,
+                                oy,
+                                ppm,
+                                occ_src,
+                                has_external_matte=pl["p_has_ext"],
+                                yaw_rad=yaw_t,
+                                occ_is_u8=occ_is_u8,
+                                occ_patch=occ_patch_f,
+                                compute_latent_mask=compute_latent_mask,
+                            )
+                        if built is not None:
+                            pl["reused_hold_frames"] += 1
+                    elif is_stepped_shot and pl["deltas_unit"] is not None:
+                        # ALWAYS solve active drawing at actual current per_side_d (wf_cur) AND actual current occ!
+                        built = _build_person_field_roi(
+                            frame_src,
+                            tps_cache,
+                            per_side_d,
+                            sw_map,
+                            ox,
+                            oy,
+                            ppm,
+                            occ_src,
+                            has_external_matte=pl["p_has_ext"],
+                            yaw_rad=yaw_t,
+                            occ_is_u8=occ_is_u8,
+                            occ_patch=occ_patch_f,
+                            compute_latent_mask=compute_latent_mask,
+                        )
+                        if built is not None:
+                            bx0_c, by0_c, bx1_c, by1_c, bdx_c, bdy_c, bcm_c, blm_c, bcl_c, btear_c = built
+                            act_has_occ = _extract_occ_roi(
+                                occ_src, occ_patch_f, bx0_c, by0_c, bx1_c, by1_c, occ_is_u8=occ_is_u8
+                            )[0]
+                            roi_cache = (
+                                None
+                                if act_has_occ
+                                else (
+                                    bx0_c,
+                                    by0_c,
+                                    bx1_c,
+                                    by1_c,
+                                    bdx_c.copy(),
+                                    bdy_c.copy(),
+                                    bcm_c.copy(),
+                                    blm_c.copy() if blm_c.size > 0 else blm_c,
+                                    bcl_c,
+                                    btear_c,
+                                    ox,
+                                    oy,
+                                    wf_cur,
+                                )
+                            )
+                            pl["last_active_state"] = {
+                                "kind": "active",
+                                "unit_d": pl["deltas_unit"][lt],
+                                "sw_map": sw_map,
+                                "roi_cache": roi_cache,
+                            }
+                    else:
+                        built = _build_person_field_roi(
+                            frame_src,
+                            tps_cache,
+                            per_side_d,
+                            sw_map,
+                            ox,
+                            oy,
+                            ppm,
+                            occ_src,
+                            has_external_matte=pl["p_has_ext"],
+                            yaw_rad=yaw_t,
+                            occ_is_u8=occ_is_u8,
+                            occ_patch=occ_patch_f,
+                            compute_latent_mask=compute_latent_mask,
+                        )
                     if built is not None:
                         if bool(pl["use_bg_lock"]):
                             if frame_u8 is None:
@@ -2540,6 +2754,8 @@ def warp_video_self_refine(
                                 gc_mask_tuple = (prev_x0 + dx_sh, prev_y0 + dy_sh, prev_x1 + dx_sh, prev_y1 + dy_sh, prev_fg)
                             else:
                                 # Never revert to an unrestricted warp while background lock is enabled!
+                                if is_stepped_shot and not is_hold_f:
+                                    pl["last_active_state"] = {"kind": "zero"}
                                 continue
 
                             bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built
@@ -2551,6 +2767,7 @@ def warp_video_self_refine(
                             bdy *= keep_fg
                             bcm *= keep_fg
                             built = (bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear)
+                        pl["last_render_dbg"] = (per_side_d, sw_map)
                         pl["warped_frames"] += 1
                         frame_parts.append((pl, ox, oy, built))
                         if pl["p_has_ext"]:
@@ -2644,8 +2861,12 @@ def warp_video_self_refine(
                         p_shot = pl["p_shot"]
                         sim = pl["sim"]
                         ppm = pl["ppm"]
-                        sw_map = pl["side_weights"][lt]
-                        per_side_d = pl["deltas"][lt]
+                        dbg_pair = pl.get("last_render_dbg")
+                        if dbg_pair is not None:
+                            per_side_d, sw_map = dbg_pair
+                        else:
+                            sw_map = pl["side_weights"][lt]
+                            per_side_d = pl["deltas"][lt]
                         tps_cache = pl["tps_cache"]
                         for sd, (du_s, dv_s) in per_side_d.items():
                             tps_s = tps_cache[sd]
@@ -2682,6 +2903,31 @@ def warp_video_self_refine(
 
             for pl in active_plans:
                 p_shot = pl["p_shot"]
+                if int(pl["warped_frames"]) <= 0:
+                    shot_persons_tel.append(
+                        {
+                            "track_id": pl["p_tid"],
+                            "volume_ml": round(float(pl["p_vol"]), 2),
+                            "condition": pl["p_cond"],
+                            "applied": False,
+                            "reason": "SKIPPED_STATIC_DEADBAND",
+                            "max_disp_px": 0.0,
+                            "deadband_px": round(pl["deadband_px"], 2),
+                            "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                            "bg_lock_applied": False,
+                            "torso_x_scale": round(float(pl["x_scale"]), 3),
+                            "median_torso_recenter_px": round(float(pl["median_recenter_px"]), 2),
+                            "manual_tracking_lost_frames": int(p_shot.manual_tracking_lost_frames),
+                            "cadence_mode": p_shot.cadence_mode,
+                            "fg_hold_frames": int(np.sum(p_shot.fg_hold_mask)),
+                            "reused_hold_frames": int(pl["reused_hold_frames"]),
+                        }
+                    )
+                    continue
+                shot_any_applied = True
+                any_shot_applied = True
+                if pl["shot_max_px"] > max_disp_global_px:
+                    max_disp_global_px = pl["shot_max_px"]
                 shot_persons_tel.append(
                     {
                         "track_id": pl["p_tid"],
@@ -2711,6 +2957,10 @@ def warp_video_self_refine(
                         else 0.0,
                         "torso_x_scale": round(float(pl["x_scale"]), 3),
                         "median_torso_recenter_px": round(float(pl["median_recenter_px"]), 2),
+                        "manual_tracking_lost_frames": int(p_shot.manual_tracking_lost_frames),
+                        "cadence_mode": p_shot.cadence_mode,
+                        "fg_hold_frames": int(np.sum(p_shot.fg_hold_mask)),
+                        "reused_hold_frames": int(pl["reused_hold_frames"]),
                     }
                 )
             shot_persons_tel.sort(key=lambda d: int(d.get("track_id", 0)))
@@ -2765,6 +3015,10 @@ def warp_video_self_refine(
                     ),
                     "torso_x_scale": round(min(float(p.get("torso_x_scale", 1.0)) for p in shot_persons_tel), 3),
                     "median_torso_recenter_px": p_app.get("median_torso_recenter_px", 0.0),
+                    "manual_tracking_lost_frames": sum(int(p.get("manual_tracking_lost_frames", 0)) for p in shot_persons_tel),
+                    "cadence_mode": p_app.get("cadence_mode", "continuous"),
+                    "fg_hold_frames": int(p_app.get("fg_hold_frames", 0)),
+                    "reused_hold_frames": sum(int(p.get("reused_hold_frames", 0)) for p in shot_persons_tel),
                     "persons_applied": sum(1 for p in shot_persons_tel if p.get("applied")),
                     "persons": shot_persons_tel,
                 }
@@ -2821,6 +3075,9 @@ def warp_video_self_refine(
         ),
         "torso_x_scale": first_applied.get("torso_x_scale", 1.0),
         "median_torso_recenter_px": first_applied.get("median_torso_recenter_px", 0.0),
+        "manual_tracking_lost_frames": sum(int(st_d.get("manual_tracking_lost_frames", 0)) for st_d in shot_telemetry if st_d.get("applied")),
+        "cadence_mode": first_applied.get("cadence_mode", first_elig_shot.cadence_mode),
+        "fg_hold_frames": sum(int(st_d.get("fg_hold_frames", 0)) for st_d in shot_telemetry if st_d.get("applied")),
         "needs_stage2": needs_stage2,
         "signed_dy_series_px": [round(float(v), 3) for v in signed_dy_series],
         "apex_x_series_px": [round(float(v), 2) for v in apex_x_series] if apex_populated.any() else [],
