@@ -106,9 +106,15 @@ def _mask_to_numpy(mask: Any) -> np.ndarray | None:
     if mask is None:
         return None
     if torch is not None and isinstance(mask, torch.Tensor):
-        arr = mask.detach().to("cpu", dtype=torch.float32).numpy()
+        raw = mask.detach().to("cpu")
+        is_u8 = raw.dtype == torch.uint8
+        arr = raw.to(dtype=torch.float32).numpy()
     else:
-        arr = np.asarray(mask, dtype=np.float32)
+        raw = np.asarray(mask)
+        is_u8 = raw.dtype == np.uint8
+        arr = raw.astype(np.float32, copy=False)
+    if is_u8 and arr.size > 0 and float(arr.max()) > 1.0:
+        arr = arr * np.float32(1.0 / 255.0)
     return np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False)
 
 
@@ -456,13 +462,70 @@ class NatuPySemanticAdvisor:
             )
             return (res, res.to_json())
 
-        if track is not None and not track.has_eligible_subject:
-            res = neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK", safety_strict=bool(safety_strict))
+        if track is not None and (not track.has_eligible_subject or not any(s.eligible for s in track.shots)):
+            if safety_strict:
+                res = AdvisorResult(
+                    available=False,
+                    status="SKIPPED_UPSTREAM_INELIGIBLE_TRACK",
+                    allow=False,
+                    veto_reason="ADVISOR_STRICT_UNINSPECTED_TRACK",
+                    strength_cap=0.0,
+                    cautious_occlusion=True,
+                    safety_strict=True,
+                )
+            else:
+                res = neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK", safety_strict=False)
             return (res, res.to_json())
 
         # Slice ONLY the selected frames across ALL eligible shots before CPU/numpy conversion!
         n_frames = _batch_frame_count(images)
-        by_shot_spec, _ = select_advisor_frame_indices_by_shot(n_frames, track)
+        mismatched_shots = (
+            [
+                i
+                for i, s in enumerate(track.shots)
+                if s.eligible and (s.start < 0 or s.end <= s.start or n_frames < s.end)
+            ]
+            if track is not None
+            else ([0] if n_frames <= 0 else [])
+        )
+        if mismatched_shots and safety_strict:
+            res = AdvisorResult(
+                available=False,
+                status="ADVISOR_FRAME_RANGE_MISMATCH",
+                allow=False,
+                veto_reason=f"ADVISOR_FRAME_RANGE_MISMATCH (shots={mismatched_shots})",
+                strength_cap=0.0,
+                cautious_occlusion=True,
+                safety_strict=True,
+            )
+            return (res, res.to_json())
+
+        by_shot_spec, over_budget = select_advisor_frame_indices_by_shot(n_frames, track)
+        if over_budget and safety_strict:
+            res = AdvisorResult(
+                available=False,
+                status="UNAVAILABLE_SKIP:max_shots_budget_exceeded",
+                allow=False,
+                veto_reason=f"ADVISOR_UNAVAILABLE_FAIL_CLOSED (over_budget_shots={over_budget})",
+                strength_cap=0.0,
+                cautious_occlusion=True,
+                safety_strict=True,
+            )
+            return (res, res.to_json())
+        if not by_shot_spec and mismatched_shots:
+            if on_unavailable == "skip":
+                res = AdvisorResult(
+                    available=False,
+                    status="ADVISOR_FRAME_RANGE_MISMATCH",
+                    allow=False,
+                    veto_reason=f"ADVISOR_FRAME_RANGE_MISMATCH (shots={mismatched_shots})",
+                    strength_cap=0.0,
+                    cautious_occlusion=True,
+                    safety_strict=False,
+                )
+            else:
+                res = neutral_advice("ADVISOR_FRAME_RANGE_MISMATCH", safety_strict=False)
+            return (res, res.to_json())
         needed: set[int] = set()
         for c_ids, m_id in by_shot_spec.values():
             needed.update(c_ids)

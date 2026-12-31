@@ -75,17 +75,26 @@ def detect_ambiguous_crossing(
     other_tracks: list[list[PersonObs]],
     ppm_series: np.ndarray,
 ) -> np.ndarray:
-    """Trigger #4: flag frames where another person overlaps chest ROI (IoU>=0.20) or passes <45*ppm with similar scale."""
+    """Trigger #4: flag crossing/overlap frames across chest ROI IoU, close proximity, and jump-past intervals.
+
+    Checks (all view-independent in native coordinates):
+    - Chest ROI IoU >= 0.20 against any other person's bbox.
+    - Close 2D proximity `dist < max(45 * ppm, 0.75 * mean_bbox_w)` for similar-scale people (0.80..1.25).
+    - Segment crossing interval between `t-1` (or `t-2`) and `t` where two similar-scale tracks pass closer than
+      `max(45 * ppm, 0.75 * mean_bbox_w)` or swap horizontal order while vertically overlapping.
+    """
     n = len(selected_obs)
     flags = np.zeros(n, dtype=bool)
     if not other_tracks:
         return flags
 
-    other_by_frame: list[list[PersonObs]] = [[] for _ in range(n)]
-    for tr in other_tracks:
+    other_by_frame: list[list[tuple[int, PersonObs]]] = [[] for _ in range(n)]
+    other_lookup: dict[tuple[int, int], PersonObs] = {}
+    for tr_idx, tr in enumerate(other_tracks):
         for o in tr:
             if 0 <= o.frame_idx < n:
-                other_by_frame[o.frame_idx].append(o)
+                other_by_frame[o.frame_idx].append((tr_idx, o))
+                other_lookup[(tr_idx, o.frame_idx)] = o
 
     for t in range(n):
         obs = selected_obs[t]
@@ -94,16 +103,52 @@ def detect_ambiguous_crossing(
             continue
         chest_a = _chest_roi_box(obs)
         ppm_a = max(float(ppm_series[t]), 0.15)
-        for o_b in others:
+        bw_a = max(1.0, float(obs.bbox[2] - obs.bbox[0]))
+        bh_a = max(1.0, float(obs.bbox[3] - obs.bbox[1]))
+
+        for tr_idx, o_b in others:
             iou_chest = box_iou(chest_a, o_b.bbox)
             if iou_chest >= 0.20:
                 flags[t] = True
-                break
-            dist = math.hypot(obs.torso_xy[0] - o_b.torso_xy[0], obs.torso_xy[1] - o_b.torso_xy[1])
+                continue
             ppm_b = max(float(o_b.px_per_mm), 0.15)
             scale_ratio = ppm_a / ppm_b
-            if dist < 45.0 * ppm_a and 0.80 <= scale_ratio <= 1.25:
+            similar_scale = 0.80 <= scale_ratio <= 1.25
+            if not similar_scale:
+                continue
+
+            bw_b = max(1.0, float(o_b.bbox[2] - o_b.bbox[0]))
+            bh_b = max(1.0, float(o_b.bbox[3] - o_b.bbox[1]))
+            mean_bw = 0.5 * (bw_a + bw_b)
+            mean_bh = 0.5 * (bh_a + bh_b)
+            prox_thr = max(45.0 * ppm_a, 0.75 * mean_bw)
+
+            dist = math.hypot(obs.torso_xy[0] - o_b.torso_xy[0], obs.torso_xy[1] - o_b.torso_xy[1])
+            if dist < prox_thr:
                 flags[t] = True
+                continue
+
+            # Check predicted-crossing interval against the most recent shared step (1..2 frames back)
+            for back in (1, 2):
+                tp = t - back
+                if tp < 0:
+                    break
+                obs_p = selected_obs[tp]
+                ob_p = other_lookup.get((tr_idx, tp))
+                if obs_p is None or ob_p is None:
+                    continue
+                p0x = float(obs_p.torso_xy[0] - ob_p.torso_xy[0])
+                p0y = float(obs_p.torso_xy[1] - ob_p.torso_xy[1])
+                p1x = float(obs.torso_xy[0] - o_b.torso_xy[0])
+                p1y = float(obs.torso_xy[1] - o_b.torso_xy[1])
+                dvx = p1x - p0x
+                dvy = p1y - p0y
+                denom = dvx * dvx + dvy * dvy
+                u = 0.0 if denom < 1e-6 else max(0.0, min(1.0, -(p0x * dvx + p0y * dvy) / denom))
+                closest = math.hypot(p0x + u * dvx, p0y + u * dvy)
+                dy_mid = abs(0.5 * (p0y + p1y))
+                if closest < prox_thr or (p0x * p1x <= 0.0 and dy_mid < 0.75 * mean_bh):
+                    flags[tp : t + 1] = True
                 break
     return flags
 
@@ -247,12 +292,12 @@ def compute_fail_closed_w_track(
             w_track_raw[t] = 0.0
             reasons[t] = "ambiguous_crossing"
 
-    # ---- Asymmetric fail-closed temporal ramp (tau_down=4f, tau_up=6f after clean_streak>=2, clamp <0.02 -> 0.0) ----
+    # ---- Asymmetric fail-closed temporal ramp (tau_down=4f, tau_up=6f after clean_streak>=2, unconditional clamp <0.02 -> 0.0) ----
     w_track = np.zeros(n, dtype=np.float32)
     clean_streak = 0
     if n > 0:
         w_cur = float(w_track_raw[0])
-        if w_cur < ZERO_CLAMP_EPS and float(w_track_raw[0]) == 0.0:
+        if w_cur < ZERO_CLAMP_EPS:
             w_cur = 0.0
         clean_streak = 1 if float(w_track_raw[0]) >= 0.5 else 0
         w_track[0] = np.float32(w_cur)
@@ -266,10 +311,12 @@ def compute_fail_closed_w_track(
                 w_cur = max(raw_t, w_cur - (1.0 / TAU_DOWN_FRAMES))
             elif raw_t > w_cur and clean_streak >= RECOVERY_CLEAN_STREAK:
                 w_cur = min(raw_t, w_cur + (1.0 / TAU_UP_FRAMES))
-            if raw_t == 0.0 and w_cur < ZERO_CLAMP_EPS:
+            if w_cur < ZERO_CLAMP_EPS:
                 w_cur = 0.0
             w_track[t] = np.float32(w_cur)
 
-    # Also clamp immediate single-frame matte collapse strictly to 0.0 so a collapsed matte is NEVER warped unmasked
+    # Hard-clamp immediate matte collapse & ambiguous crossing strictly to 0.0 (never warp ambiguous/unmasked frames!)
     w_track[matte_collapse] = 0.0
+    w_track[cross_out] = 0.0
+    w_track[w_track < ZERO_CLAMP_EPS] = 0.0
     return (w_track, matte_collapse, cross_out, reasons)

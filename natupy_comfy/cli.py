@@ -240,6 +240,13 @@ def _load_media(
     return (arr_f32, fps, src_fps, False)
 
 
+def _normalize_gray_mask_u8(gray: np.ndarray) -> np.ndarray:
+    """Normalize uint8 grayscale mask: {0, 1} stays binary {0.0, 1.0}; max > 1 scales by 1/255."""
+    if gray.dtype == np.uint8 and int(gray.max()) <= 1:
+        return gray.astype(np.float32)
+    return np.clip(gray.astype(np.float32) / 255.0, 0.0, 1.0)
+
+
 def _load_occlusion_mask(
     mask_path: Path,
     *,
@@ -248,7 +255,7 @@ def _load_occlusion_mask(
     width: int,
     start_frame: int = 0,
 ) -> np.ndarray:
-    """Load an external grayscale occlusion mask (image or video) aligned to (B, H, W) float32 [0, 1]."""
+    """Load an external grayscale occlusion/person mask (image or video) aligned to (B, H, W) float32 [0, 1]."""
     if not mask_path.is_file():
         raise FileNotFoundError(f"Occlusion mask file not found: {mask_path}")
 
@@ -257,34 +264,48 @@ def _load_occlusion_mask(
         gray = cv2.imread(mask_abs, cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise ValueError(f"Failed to decode occlusion mask image: {mask_path}")
-        if gray.shape != (height, width):
-            gray = cv2.resize(gray, (width, height), interpolation=cv2.INTER_LINEAR)
-        m0 = np.clip(gray.astype(np.float32) / 255.0, 0.0, 1.0)
-        return np.repeat(m0[None, ...], num_frames, axis=0)
+        m0 = _normalize_gray_mask_u8(gray)
+        if m0.shape != (height, width):
+            m0 = cv2.resize(m0, (width, height), interpolation=cv2.INTER_LINEAR)
+        return np.repeat(np.clip(m0, 0.0, 1.0)[None, ...], num_frames, axis=0)
 
     cap = cv2.VideoCapture(mask_abs)
     if not cap.isOpened():
         raise ValueError(f"Failed to open occlusion mask video: {mask_path}")
-    frames: list[np.ndarray] = []
+    raw_frames: list[np.ndarray | None] = []
+    global_max = 0
     try:
         if start_frame > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
-        while len(frames) < num_frames:
+        while len(raw_frames) < num_frames:
             ok, bgr = cap.read()
             if not ok or bgr is None:
                 break
             g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            if g.shape != (height, width):
-                g = cv2.resize(g, (width, height), interpolation=cv2.INTER_LINEAR)
-            frames.append(np.clip(g.astype(np.float32) / 255.0, 0.0, 1.0))
+            g_max = int(g.max()) if g.size > 0 else 0
+            if g_max > global_max:
+                global_max = g_max
+            raw_frames.append(g)
     finally:
         cap.release()
 
-    if not frames:
+    if not raw_frames:
         raise ValueError(f"No readable frames in occlusion mask video: {mask_path}")
-    while len(frames) < num_frames:
-        frames.append(frames[-1].copy())
-    return np.stack(frames[:num_frames], axis=0)
+
+    is_binary_u8 = global_max <= 1
+    out = np.empty((num_frames, height, width), dtype=np.float32)
+    n_read = len(raw_frames)
+    for i in range(n_read):
+        g_i = raw_frames[i]
+        assert g_i is not None
+        f_i = g_i.astype(np.float32) if is_binary_u8 else (g_i.astype(np.float32) * np.float32(1.0 / 255.0))
+        if f_i.shape != (height, width):
+            f_i = cv2.resize(f_i, (width, height), interpolation=cv2.INTER_LINEAR)
+        out[i] = np.clip(f_i, 0.0, 1.0)
+        raw_frames[i] = None
+    for i in range(n_read, num_frames):
+        out[i] = out[n_read - 1]
+    return out
 
 
 def _parse_ffprobe_duration_sec(val: Any) -> float | None:
@@ -1244,7 +1265,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not prompt_text:
             parser.error("--prompt-only requires --prompt '...' (or a positional prompt string).")
         try:
-            _validate_non_colliding_paths({}, {"json-out": args.json_out})
+            prompt_input_path: Path | None = None
+            if args.input:
+                if (args.prompt or "").strip():
+                    prompt_input_path = Path(args.input)
+                else:
+                    try:
+                        cand_in = Path(args.input)
+                        if cand_in.exists():
+                            prompt_input_path = cand_in
+                    except (OSError, ValueError):
+                        prompt_input_path = None
+            _validate_non_colliding_paths(
+                {
+                    "input": prompt_input_path,
+                    "--pose-json": Path(args.pose_json) if args.pose_json else None,
+                    "--occlusion-mask": Path(args.occlusion_mask) if args.occlusion_mask else None,
+                    "--person-mask": Path(args.person_mask) if args.person_mask else None,
+                },
+                {
+                    "output": args.output,
+                    "debug-out": args.debug_out,
+                    "guide-out": args.guide_out,
+                    "mask-out": args.mask_out,
+                    "json-out": args.json_out,
+                },
+                video_output_labels={"output", "debug-out", "guide-out", "mask-out"},
+            )
             res = evaluate_and_inject_prompt(
                 prompt_text,
                 volume_ml=float(args.volume_ml),
@@ -1280,6 +1327,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     # ---- Modes 2 & 3 require an input video or image ----
     if not args.input:
         parser.error("An input video or image path is required (or pass --prompt-only).")
+
+    if args.multi_person == "all_confirmed_adults" and int(args.target_track) >= 0:
+        print(
+            "[natupy-warp] ERROR: --multi-person all_confirmed_adults cannot be combined with --target-track >= 0; "
+            "choose either --multi-person all_confirmed_adults (with --target-track -1) or --target-track <id>.",
+            file=sys.stderr,
+        )
+        return 2
 
     in_path = Path(args.input)
     try:
@@ -1616,6 +1671,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 view_angle=str(args.view_angle),
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 camera_stabilize=not bool(args.no_camera_stabilize),
                 manual_chest_x=float(args.manual_chest_x),

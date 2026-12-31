@@ -41,6 +41,7 @@ class AlphaROI:
     x1: int
     y1: int
     mask_f32: np.ndarray  # (h_small, w_small) float32 in [0, 1]
+    is_external: bool = False
 
     def __post_init__(self) -> None:
         m = np.asarray(self.mask_f32, dtype=np.float32)
@@ -55,6 +56,7 @@ class AlphaROI:
             x1=int(self.x1) + int(dx),
             y1=int(self.y1) + int(dy),
             mask_f32=self.mask_f32,
+            is_external=self.is_external,
         )
 
 
@@ -117,8 +119,14 @@ def person_matte_from_full_mask(
     *,
     pad_ratio: float = 0.45,
     max_side: int = 192,
+    is_external: bool = False,
+    preserve_native_res: bool = False,
 ) -> AlphaROI | None:
-    """Extract a native small AlphaROI covering a person's padded bbox from a full-frame float32 [0, 1] mask."""
+    """Extract an AlphaROI covering a person's padded bbox from a full-frame float32 [0, 1] mask.
+
+    When `is_external` or `preserve_native_res` is True, the ROI crop stays at native resolution so
+    1-pixel zero holes inside the foreground are never blurred away by downsampling.
+    """
     import cv2
 
     h, w = mask_hw.shape[:2]
@@ -136,12 +144,12 @@ def person_matte_from_full_mask(
         return None
     crop = np.clip(np.asarray(mask_hw[y0:y1, x0:x1], dtype=np.float32), 0.0, 1.0)
     ch, cw = crop.shape[:2]
-    if max(ch, cw) > max_side:
+    if not (is_external or preserve_native_res) and max(ch, cw) > max_side:
         scale = max_side / float(max(ch, cw))
         nw = max(8, int(round(cw * scale)))
         nh = max(8, int(round(ch * scale)))
         crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
-    return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop)
+    return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop, is_external=bool(is_external))
 
 
 def normalize_external_person_mask(
@@ -160,8 +168,8 @@ def normalize_external_person_mask(
         raise ValueError("person_mask must not be empty.")
     if raw.dtype == np.bool_:
         m = raw.astype(np.float32)
-    elif raw.dtype == np.uint8 and int(raw.max()) > 1:
-        m = raw.astype(np.float32) * np.float32(1.0 / 255.0)
+    elif raw.dtype == np.uint8:
+        m = raw.astype(np.float32) if int(raw.max()) <= 1 else raw.astype(np.float32) * np.float32(1.0 / 255.0)
     else:
         m = raw.astype(np.float32)
     if m.ndim == 2:
@@ -172,10 +180,11 @@ def normalize_external_person_mask(
         raise ValueError(f"Expected person_mask shape (B, H, W) or (H, W), got {m.shape}.")
     if m.shape[0] == 1 and b > 1:
         m = np.repeat(m, b, axis=0)
-    elif m.shape[0] < b:
-        m = np.concatenate([m, np.repeat(m[-1:], b - m.shape[0], axis=0)], axis=0)
-    elif m.shape[0] > b:
-        m = m[:b]
+    elif m.shape[0] != b:
+        raise ValueError(
+            f"person_mask batch length ({m.shape[0]}) does not match video frame count ({b}); "
+            "expected singleton (1 frame or 2D) or exact match B."
+        )
     if m.shape[1] != h or m.shape[2] != w:
         out = np.empty((b, h, w), dtype=np.float32)
         for t in range(b):

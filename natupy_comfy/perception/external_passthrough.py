@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from typing import Any, Callable
 
 import numpy as np
@@ -359,16 +360,21 @@ class ExternalPassthroughBackend:
         self._bg_lock_mode = bg_lock_mode
         self._seg_factory = seg_factory
         self._seg_fn: Any = None
+        self._seg_lock = threading.Lock()
 
     def _get_seg(self) -> Any:
-        if self._seg_fn is None:
-            if self._seg_factory is not None:
-                self._seg_fn = self._seg_factory()
-            else:
-                from .onnx_cpu import PPHumanSegRoi
+        seg = self._seg_fn
+        if seg is not None:
+            return seg
+        with self._seg_lock:
+            if self._seg_fn is None:
+                if self._seg_factory is not None:
+                    self._seg_fn = self._seg_factory()
+                else:
+                    from .onnx_cpu import PPHumanSegRoi
 
-                self._seg_fn = PPHumanSegRoi()
-        return self._seg_fn
+                    self._seg_fn = PPHumanSegRoi()
+            return self._seg_fn
 
     def perceive_shot(
         self,
@@ -390,7 +396,12 @@ class ExternalPassthroughBackend:
             for p in raw_people:
                 matte: AlphaROI | None = p.person_matte
                 if matte is None and external_person_mask is not None and p.has_torso_anchor:
-                    matte = person_matte_from_full_mask(external_person_mask[t], p.bbox_xyxy)
+                    matte = person_matte_from_full_mask(
+                        external_person_mask[t],
+                        p.bbox_xyxy,
+                        is_external=True,
+                        preserve_native_res=True,
+                    )
                 elif matte is None and need_onnx_seg and p.has_torso_anchor:
                     seg = self._get_seg()
                     matte = seg.segment_person_roi(frames_u8_rgb[t], p.bbox_xyxy)
@@ -409,8 +420,9 @@ class ExternalPassthroughBackend:
         return out
 
     def close(self) -> None:
-        if self._seg_fn is not None:
-            close_fn = getattr(self._seg_fn, "close", None)
-            if callable(close_fn):
-                close_fn()
-            self._seg_fn = None
+        with self._seg_lock:
+            if self._seg_fn is not None:
+                close_fn = getattr(self._seg_fn, "close", None)
+                if callable(close_fn):
+                    close_fn()
+                self._seg_fn = None

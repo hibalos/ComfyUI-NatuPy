@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import math
+import sys
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -48,15 +51,26 @@ from .occlusion import (
     compute_occ_metrics_for_shot,
     merge_occ_patch,
     normalize_external_occlusion_mask,
-    rasterize_pose_capsules,
+    rasterize_pose_capsules_patch,
 )
 from .shots import detect_shot_cuts
 from .tracklet import (
     PersonObs,
     filter_persistent_tracklets,
+    filter_safety_tracklets,
     match_tracklets,
     summarize_detected_people,
 )
+
+
+def _trim_process_heap() -> None:
+    """Release freed Python objects and ask glibc (Linux) to return arena pages to the OS."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 _ELLIPSE_3X3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -355,6 +369,15 @@ def _build_track_from_obs(
                 w_yaw_arr[o.frame_idx] = 0.0
             if o.w_pose <= 1e-6:
                 w_pose_arr[o.frame_idx] = 0.0
+        # Gentle 3-frame median smoothing on yaw_native to curb single-frame jitter (>3° TPS rebuilds),
+        # strictly preserving exact yaw on observed back-view frames (w_yaw == 0).
+        if n >= 3 and len(valid_obs) >= 3:
+            pad_y = np.pad(yaw_native, 1, mode="edge")
+            yaw_smooth = np.median(np.stack([pad_y[:-2], pad_y[1:-1], pad_y[2:]], axis=0), axis=0)
+            for o in valid_obs:
+                if o.w_yaw <= 1e-6:
+                    yaw_smooth[o.frame_idx] = float(yaw_native[o.frame_idx])
+            yaw_native = yaw_smooth
     else:
         first_o = valid_obs[0]
         yaw_native[:] = float(first_o.yaw_rad)
@@ -425,10 +448,10 @@ def _build_track_from_obs(
         anchor_x[t - 1] = anchor_x[t] - vx_m
         anchor_y[t - 1] = anchor_y[t] - vy_m
 
-    # Frame-0 explicit pose capsules
+    # Frame-0 explicit pose capsules (tight analytical bbox — zero full-frame alloc / np.nonzero!)
     occ_bboxes: list[tuple[int, int, int, int] | None] = [None] * n
     if not has_ext_occ and selected_obs[0] is not None and selected_obs[0].keypoints:
-        occ_0 = rasterize_pose_capsules(
+        occ_0_patch = rasterize_pose_capsules_patch(
             selected_obs[0].keypoints,
             float(yaw_rad[0]),
             float(anchor_x[0]),
@@ -437,16 +460,14 @@ def _build_track_from_obs(
             w,
             compact_u8=(compact_occ or use_sparse_occ),
         )
-        if occ_0 is not None:
+        if occ_0_patch is not None:
             if use_sparse_occ:
-                ny0, nx0 = np.nonzero(occ_0)
-                if ny0.size > 0:
-                    px0, px1 = int(nx0.min()), int(nx0.max()) + 1
-                    py0, py1 = int(ny0.min()), int(ny0.max()) + 1
-                    shot_occ_patches[0] = (px0, py0, px1, py1, occ_0[py0:py1, px0:px1].copy())
-                    has_occ_frame[0] = True
+                shot_occ_patches[0] = occ_0_patch
+                has_occ_frame[0] = True
             else:
-                shot_occ[0] = occ_0
+                px0, py0, px1, py1, p_arr = occ_0_patch
+                shot_occ[0, py0:py1, px0:px1] = p_arr
+                occ_bboxes[0] = (px0, py0, px1, py1)
                 has_occ_frame[0] = True
 
     # Reference-anchored multi-patch manual ROI tracker (zero Haar/Anime cascade calls!)
@@ -784,7 +805,7 @@ def _build_track_from_obs(
         chest_cy_prev = ref_prev_y
         if not has_ext_occ:
             obs_t = selected_obs[t]
-            occ_f = rasterize_pose_capsules(
+            occ_f_patch = rasterize_pose_capsules_patch(
                 obs_t.keypoints if obs_t is not None else None,
                 float(yaw_rad[t]),
                 float(anchor_x[t]),
@@ -846,17 +867,9 @@ def _build_track_from_obs(
                     if use_sparse_occ:
                         blob_sub_u8 = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(255)
                         p_blob: tuple[int, int, int, int, np.ndarray] | None = (rx0, ry0, rx1, ry1, blob_sub_u8)
-                        if occ_f is not None:
-                            ny_f, nx_f = np.nonzero(occ_f)
-                            if ny_f.size > 0:
-                                fx0, fx1 = int(nx_f.min()), int(nx_f.max()) + 1
-                                fy0, fy1 = int(ny_f.min()), int(ny_f.max()) + 1
-                                p_blob = merge_occ_patch(
-                                    (fx0, fy0, fx1, fy1, occ_f[fy0:fy1, fx0:fx1].copy()), p_blob
-                                )
-                        shot_occ_patches[t] = p_blob
+                        shot_occ_patches[t] = merge_occ_patch(occ_f_patch, p_blob)
                         has_occ_frame[t] = True
-                    elif occ_f is None:
+                    elif occ_f_patch is None:
                         if compact_occ:
                             shot_occ[t, ry0:ry1, rx0:rx1] = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(
                                 255
@@ -866,24 +879,24 @@ def _build_track_from_obs(
                         occ_bboxes[t] = (rx0, ry0, rx1, ry1)
                         has_occ_frame[t] = True
                     else:
+                        px0, py0, px1, py1, p_arr = occ_f_patch
+                        shot_occ[t, py0:py1, px0:px1] = p_arr
                         if compact_occ:
                             blob_sub = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(255)
-                            np.maximum(occ_f[ry0:ry1, rx0:rx1], blob_sub, out=occ_f[ry0:ry1, rx0:rx1])
+                            np.maximum(shot_occ[t, ry0:ry1, rx0:rx1], blob_sub, out=shot_occ[t, ry0:ry1, rx0:rx1])
                         else:
                             blob_sub_f = (blob_roi_f > np.float32(0.35)).astype(np.float32)
-                            np.maximum(occ_f[ry0:ry1, rx0:rx1], blob_sub_f, out=occ_f[ry0:ry1, rx0:rx1])
-                        shot_occ[t] = occ_f
+                            np.maximum(shot_occ[t, ry0:ry1, rx0:rx1], blob_sub_f, out=shot_occ[t, ry0:ry1, rx0:rx1])
+                        occ_bboxes[t] = (min(px0, rx0), min(py0, ry0), max(px1, rx1), max(py1, ry1))
                         has_occ_frame[t] = True
-            elif occ_f is not None:
+            elif occ_f_patch is not None:
                 if use_sparse_occ:
-                    ny_f, nx_f = np.nonzero(occ_f)
-                    if ny_f.size > 0:
-                        fx0, fx1 = int(nx_f.min()), int(nx_f.max()) + 1
-                        fy0, fy1 = int(ny_f.min()), int(ny_f.max()) + 1
-                        shot_occ_patches[t] = (fx0, fy0, fx1, fy1, occ_f[fy0:fy1, fx0:fx1].copy())
-                        has_occ_frame[t] = True
+                    shot_occ_patches[t] = occ_f_patch
+                    has_occ_frame[t] = True
                 else:
-                    shot_occ[t] = occ_f
+                    px0, py0, px1, py1, p_arr = occ_f_patch
+                    shot_occ[t, py0:py1, px0:px1] = p_arr
+                    occ_bboxes[t] = (px0, py0, px1, py1)
                     has_occ_frame[t] = True
 
         # SNR-gated observed relative vertical chest motion
@@ -1254,7 +1267,32 @@ def _analyze_single_shot(
     else:
         tracks = filter_persistent_tracklets(raw_tracks, n, min_frames=3, is_single_frame_pose=False)
 
+    # Separate conservative multi-person safety evidence from 3-frame target persistence!
+    safety_tracks = filter_safety_tracklets(
+        raw_tracks,
+        obs_by_frame,
+        tracks,
+        is_single_frame_pose=is_single_frame_pose,
+        is_manual=is_manual,
+    )
+
     if not tracks:
+        if len(safety_tracks) >= 2 and target_track < 0 and not analyze_all_people:
+            det_method_s = safety_tracks[0][0].method
+            return (
+                _make_ineligible_shot(
+                    st,
+                    en,
+                    f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {len(safety_tracks)} people in shot; set target_track >= 0.",
+                    det_method_s,
+                    len(safety_tracks),
+                    -1,
+                    has_ext_occ,
+                    detected_people_f0=summarize_detected_people(safety_tracks),
+                    bg_lock_mode=bg_lock_mode,
+                ),
+                occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+            )
         return (
             _make_ineligible_shot(
                 st,
@@ -1271,8 +1309,8 @@ def _analyze_single_shot(
 
     # Separate torso-anchored tracks vs partial face-only observations (partial still counts for multi-person fail-closed!)
     torso_tracks = [tr for tr in tracks if any(o.has_torso_anchor for o in tr)]
-    person_count = len(tracks)
-    det_people_f0 = summarize_detected_people(tracks)
+    person_count = max(len(tracks), len(safety_tracks))
+    det_people_f0 = summarize_detected_people(safety_tracks if len(safety_tracks) > len(tracks) else tracks)
     det_method = tracks[0][0].method
 
     if not torso_tracks:
@@ -1368,12 +1406,26 @@ def _analyze_single_shot(
     sub_tracks: list[ShotTrack] = []
     primary_shot: ShotTrack | None = None
     last_occ = occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8)
+    multi_sel = len(selected_indices) > 1
 
     for idx_sel, (tid, tr_obs) in enumerate(selected_indices):
-        others = [tr for j, tr in enumerate(tracks) if j != tid]
-        sub_occ_out = occ_out if idx_sel == 0 else None
-        sub_patches = occ_patches_out if idx_sel == 0 else None
-        s_t, last_occ = _build_track_from_obs(
+        orig_tr = tracks[tid]
+        others = [tr for tr in safety_tracks if tr is not orig_tr]
+        if idx_sel == 0:
+            sub_occ_out = occ_out
+            sub_sparse = sparse_occ
+            sub_patches = occ_patches_out
+        elif has_ext_occ:
+            sub_occ_out = occ_out
+            sub_sparse = False
+            sub_patches = None
+        else:
+            # Compute additional sub-tracks' occlusion as tiny sparse uint8 patches, then union into occ_out / occ_patches_out!
+            sub_occ_out = None
+            sub_sparse = True
+            sub_patches = [None] * n
+
+        s_t, sub_occ_ret = _build_track_from_obs(
             shot_u8,
             st,
             en,
@@ -1400,21 +1452,100 @@ def _analyze_single_shot(
             is_single_frame_pose=is_single_frame_pose,
             compact_occ=compact_occ,
             occ_out=sub_occ_out,
-            sparse_occ=sparse_occ,
+            sparse_occ=sub_sparse,
             occ_patches_out=sub_patches,
         )
+        if idx_sel == 0:
+            last_occ = sub_occ_ret
+        elif multi_sel and not has_ext_occ and sub_patches is not None:
+            if sparse_occ and occ_patches_out is not None:
+                for t_m, p_t in enumerate(sub_patches):
+                    if p_t is not None:
+                        occ_patches_out[t_m] = merge_occ_patch(occ_patches_out[t_m], p_t)
+            elif occ_out is not None:
+                for t_m, p_t in enumerate(sub_patches):
+                    if p_t is None:
+                        continue
+                    px0, py0, px1, py1, p_arr = p_t
+                    dst = occ_out[t_m, py0:py1, px0:px1]
+                    if compact_occ and occ_out.dtype == np.uint8:
+                        np.maximum(dst, p_arr, out=dst)
+                    else:
+                        p_f = p_arr.astype(np.float32) * np.float32(1.0 / 255.0)
+                        np.maximum(dst, p_f, out=dst)
+
         sub_tracks.append(s_t)
         if primary_shot is None and s_t.eligible:
             primary_shot = s_t
 
     grays_s.clear()
-    if primary_shot is None:
+    if not multi_sel:
         return (sub_tracks[0], last_occ)
 
-    if len(sub_tracks) > 1:
-        primary_shot.sub_tracks = sub_tracks
-        primary_shot.selected_track = -1 if (target_track < 0 and analyze_all_people) else primary_shot.selected_track
-    return (primary_shot, last_occ)
+    agg_selected = -1 if (target_track < 0 and analyze_all_people) else (
+        primary_shot.selected_track if primary_shot is not None else sub_tracks[0].selected_track
+    )
+    if primary_shot is None:
+        out_inel = _make_ineligible_shot(
+            st,
+            en,
+            sub_tracks[0].reason,
+            det_method,
+            person_count,
+            agg_selected,
+            has_ext_occ,
+            detected_people_f0=det_people_f0,
+            bg_lock_mode=bg_lock_mode,
+        )
+        out_inel.sub_tracks = sub_tracks
+        return (out_inel, last_occ)
+
+    # Construct a SEPARATE aggregate ShotTrack shell so sub_tracks keep their exact canonical track_id >= 0!
+    n_elig = sum(1 for s in sub_tracks if s.eligible)
+    agg_shot = ShotTrack(
+        start=primary_shot.start,
+        end=primary_shot.end,
+        eligible=True,
+        reason=f"ELIGIBLE_MULTI_PERSON ({n_elig}/{person_count} tracks, {det_method})",
+        detection_method=det_method,
+        person_count=person_count,
+        selected_track=agg_selected,
+        px_per_mm=primary_shot.px_per_mm,
+        anchor_type=primary_shot.anchor_type,
+        anchor_x_px=primary_shot.anchor_x_px,
+        anchor_y_px=primary_shot.anchor_y_px,
+        drive_x_m=primary_shot.drive_x_m,
+        drive_y_m=primary_shot.drive_y_m,
+        drive_z_m=primary_shot.drive_z_m,
+        yaw_rad=primary_shot.yaw_rad,
+        view_angle=primary_shot.view_angle,
+        chest_tilt_deg=primary_shot.chest_tilt_deg,
+        camera_comp_method=primary_shot.camera_comp_method,
+        tracker_noise_px=primary_shot.tracker_noise_px,
+        observed_rel_y_px=primary_shot.observed_rel_y_px,
+        observed_conf=primary_shot.observed_conf,
+        occ_coverage=primary_shot.occ_coverage,
+        is_quasi_static_occ=primary_shot.is_quasi_static_occ,
+        has_external_matte=has_ext_occ,
+        w_track=primary_shot.w_track,
+        w_yaw=primary_shot.w_yaw,
+        w_pose=primary_shot.w_pose,
+        w_visible=primary_shot.w_visible,
+        thorax_roi_f0=primary_shot.thorax_roi_f0,
+        pose_per_frame=primary_shot.pose_per_frame,
+        detected_people_f0=det_people_f0,
+        sub_tracks=sub_tracks,
+        manual_tracking_lost_frames=sum(int(s.manual_tracking_lost_frames) for s in sub_tracks),
+        cadence_mode=primary_shot.cadence_mode,
+        fg_hold_mask=primary_shot.fg_hold_mask.copy(),
+        person_mattes=list(primary_shot.person_mattes),
+        bg_lock_mode=bg_lock_mode,
+        matte_active=primary_shot.matte_active,
+        matte_collapse_flags=primary_shot.matte_collapse_flags.copy(),
+        crossing_flags=primary_shot.crossing_flags.copy(),
+        fail_closed_reasons=list(primary_shot.fail_closed_reasons),
+    )
+    return (agg_shot, last_occ)
 
 
 def analyze_video_track(
@@ -1505,7 +1636,12 @@ def analyze_video_track(
 
     ext_occ = normalize_external_occlusion_mask(occlusion_mask, b, h, w)
     has_ext_occ = ext_occ is not None
-    ext_person = normalize_external_person_mask(person_mask, b, h, w) if person_mask is not None else None
+    # Strictly ignore external person_mask when bg_lock_mode == "off"
+    ext_person = (
+        normalize_external_person_mask(person_mask, b, h, w)
+        if (person_mask is not None and bg_lock_mode != "off")
+        else None
+    )
 
     # Check external pose BEFORE touching ONNX / model_registry
     pose_provided, pose_per_frame_flag, all_pose_people, pose_err = extract_pose_per_frame_coco17(
@@ -1541,7 +1677,7 @@ def analyze_video_track(
 
     shot_bounds = detect_shot_cuts(frames_u8)
     want_onnx_seg = bool(ext_person is None and bg_lock_mode == "auto")
-    matte_required = bool(ext_person is not None or bg_lock_mode == "auto")
+    matte_required = bool(bg_lock_mode != "off" and (ext_person is not None or bg_lock_mode == "auto"))
 
     def _lazy_seg_factory() -> Any:
         from ..perception.onnx_cpu import PPHumanSegRoi
@@ -1598,13 +1734,49 @@ def analyze_video_track(
             lazy_ext_seg[0] = _lazy_seg_factory()
         return lazy_ext_seg[0]
 
+    class _ManualSegAdapter:
+        def __init__(self, mb: ManualPerceptionBackend) -> None:
+            self._mb = mb
+
+        def segment_person_roi(self, fr: np.ndarray, bbox: tuple[float, float, float, float]) -> AlphaROI | None:
+            return self._mb.segment_frame(fr, bbox)
+
+    manual_seg_adapter = (
+        _ManualSegAdapter(shared_backend)
+        if isinstance(shared_backend, ManualPerceptionBackend) and want_onnx_seg
+        else None
+    )
+    backend_closed = False
+    lazy_closed = False
+
+    def _close_lazy_seg() -> bool:
+        nonlocal lazy_closed
+        if lazy_ext_seg[0] is not None:
+            close_fn = getattr(lazy_ext_seg[0], "close", None)
+            if callable(close_fn):
+                close_fn()
+            lazy_ext_seg[0] = None
+            lazy_closed = True
+            return True
+        return False
+
+    def _close_owned_backend() -> bool:
+        nonlocal backend_closed, onnx_backend
+        if owns_backend and shared_backend is not None and not backend_closed:
+            shared_backend.close()
+            backend_closed = True
+            onnx_backend = None
+            return True
+        return False
+
+    shot_perceptions: list[tuple[int, int, np.ndarray, np.ndarray | None, list[FramePerception], bool, Any]] = []
     try:
+        # Phase 1: Layer 1 perception across ALL shots first so ORT sessions can be released
+        # BEFORE Phase 2 optical flow & track building allocate peak buffers (-122 MiB Peak RSS).
+        need_deferred_seg = False
         for s_idx, (st, en) in enumerate(shot_bounds):
             shot_u8 = frames_u8[st:en]
             ext_p_shot = ext_person[st:en] if ext_person is not None else None
-            shot_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
-                [None] * (en - st) if use_sparse_occ else None
-            )
 
             if pose_provided and perception_backend is None:
                 if pose_per_frame_flag:
@@ -1622,16 +1794,15 @@ def analyze_video_track(
                     bg_lock_mode=bg_lock_mode,
                     seg_factory=(_get_lazy_seg if want_onnx_seg else None),
                 )
-                try:
-                    perceptions = ext_backend.perceive_shot(
-                        shot_u8,
-                        run_segmentation=want_onnx_seg,
-                        external_person_mask=ext_p_shot,
-                    )
-                finally:
-                    # Do NOT close shared lazy_ext_seg inside loop; closed in outer finally!
-                    pass
-                seg_prov = _get_lazy_seg() if (want_onnx_seg and is_single_f and any(p.people for p in perceptions)) else None
+                perceptions = ext_backend.perceive_shot(
+                    shot_u8,
+                    run_segmentation=want_onnx_seg,
+                    external_person_mask=ext_p_shot,
+                )
+                wants_shot_seg = bool(want_onnx_seg and is_single_f and any(p.people for p in perceptions))
+                if wants_shot_seg:
+                    need_deferred_seg = True
+                eff_seg_prov: Any = _get_lazy_seg() if wants_shot_seg else None
             else:
                 assert shared_backend is not None
                 perceptions = shared_backend.perceive_shot(
@@ -1640,26 +1811,31 @@ def analyze_video_track(
                     external_person_mask=ext_p_shot,
                 )
                 is_single_f = False
-                if roi_mode == "manual" and want_onnx_seg:
-                    # Use backend's seg_person_roi helper (lazy loaded once) for frames 1..n-1
-                    seg_prov = _get_lazy_seg()
+                if manual_seg_adapter is not None:
+                    # Reuse ManualPerceptionBackend's single lazy PP-HumanSeg session — NEVER construct a duplicate!
+                    eff_seg_prov = manual_seg_adapter
+                    need_deferred_seg = True
+                elif roi_mode == "manual" and want_onnx_seg:
+                    eff_seg_prov = _get_lazy_seg()
+                    need_deferred_seg = True
                 else:
-                    seg_prov = None
+                    eff_seg_prov = None
 
-            # Wrap manual seg_provider adapter if ManualPerceptionBackend
-            class _ManualSegAdapter:
-                def __init__(self, mb: ManualPerceptionBackend) -> None:
-                    self._mb = mb
+            shot_perceptions.append((st, en, shot_u8, ext_p_shot, perceptions, is_single_f, eff_seg_prov))
 
-                def segment_person_roi(self, fr: np.ndarray, bbox: tuple[float, float, float, float]) -> AlphaROI | None:
-                    return self._mb.segment_frame(fr, bbox)
+        # Immediately release ALL ORT sessions before optical flow & track building when not needed in Phase 2!
+        released_any = False
+        if not need_deferred_seg:
+            released_any = _close_lazy_seg() or released_any
+            released_any = _close_owned_backend() or released_any
+            if released_any:
+                _trim_process_heap()
 
-            eff_seg_prov: Any = (
-                _ManualSegAdapter(shared_backend)
-                if isinstance(shared_backend, ManualPerceptionBackend) and want_onnx_seg
-                else seg_prov
+        # Phase 2: Layer 2 optical flow, tracking, occlusion & fail-closed analysis
+        for st, en, shot_u8, ext_p_shot, perceptions, is_single_f, eff_seg_prov in shot_perceptions:
+            shot_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
+                [None] * (en - st) if use_sparse_occ else None
             )
-
             shot, _ = _analyze_single_shot(
                 shot_u8,
                 st,
@@ -1687,15 +1863,11 @@ def analyze_video_track(
                 all_occ_patches[st:en] = shot_patches
             shots.append(shot)
     finally:
-        # Release ALL ONNX Runtime sessions immediately after Layer 1 finishes!
-        if lazy_ext_seg[0] is not None:
-            close_fn = getattr(lazy_ext_seg[0], "close", None)
-            if callable(close_fn):
-                close_fn()
-            lazy_ext_seg[0] = None
-        if owns_backend and shared_backend is not None:
-            shared_backend.close()
-        onnx_backend = None
+        # Release any remaining ONNX Runtime sessions (e.g. deferred manual/single-frame seg or error path)
+        released_end = _close_lazy_seg()
+        released_end = _close_owned_backend() or released_end
+        if released_end:
+            _trim_process_heap()
 
     ext_occ = None
     ext_person = None

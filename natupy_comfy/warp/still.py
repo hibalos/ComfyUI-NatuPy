@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from ..advisor import AdvisorResult, apply_monotonic_advice_for_shot
-from ..perception.protocol import normalize_external_person_mask, person_matte_from_full_mask
+from ..perception.protocol import normalize_external_person_mask
 from ..physics import MOVING_CONTROL_POINTS, MotionSimulationResult
 from ..prompt_gate import check_minor_guard
 from ..temporal.fail_closed import evaluate_matte_health
@@ -19,7 +19,10 @@ from .bg_lock import alpha_roi_to_full_mask
 from .pipeline import (
     WarpResult,
     _enforce_advisor_on_sim,
+    _native_person_matte_from_full_mask,
     _passthrough_result,
+    _pose_dict_to_coco17,
+    _raw_person_mask_has_non_finite,
     _validate_or_retrack_target,
 )
 from .render import (
@@ -96,7 +99,12 @@ def warp_still_image_canvas(
         return _passthrough_result(ref_batch, f"SKIPPED_BY_ADVISOR: {adv_veto}")
 
     sim = _enforce_advisor_on_sim(sim, eff_condition)
-    ext_person_1 = normalize_external_person_mask(person_mask, 1, h, w) if person_mask is not None else None
+    eff_person_mask = person_mask if bg_lock_mode != "off" else None
+    if eff_person_mask is not None and _raw_person_mask_has_non_finite(eff_person_mask):
+        return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: matte_non_finite")
+    ext_person_1 = normalize_external_person_mask(eff_person_mask, 1, h, w) if eff_person_mask is not None else None
+    if ext_person_1 is not None and not bool(np.all(np.isfinite(ext_person_1))):
+        return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: matte_non_finite")
 
     supplied_track = track is not None and track.height == h and track.width == w and track.frames >= 1
     if supplied_track:
@@ -109,7 +117,7 @@ def warp_still_image_canvas(
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occlusion_mask,
-            person_mask=person_mask,
+            person_mask=eff_person_mask,
             bg_lock_mode=bg_lock_mode,
             model_dir=model_dir,
             offline=offline,
@@ -130,7 +138,7 @@ def warp_still_image_canvas(
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occlusion_mask,
-            person_mask=person_mask,
+            person_mask=eff_person_mask,
             bg_lock_mode=bg_lock_mode,
             model_dir=model_dir,
             offline=offline,
@@ -209,11 +217,30 @@ def warp_still_image_canvas(
     ref_u8 = np.clip(np.round(ref_batch[0] * 255.0), 0, 255).astype(np.uint8)
     matte_source = "none"
     matte0 = shot.person_mattes[0] if shot.person_mattes else None
-    if ext_person_1 is not None:
-        fg_bin = ext_person_1[0]
+    k_xy0, k_cf0 = _pose_dict_to_coco17(shot.pose_per_frame[0] if shot.pose_per_frame else None)
+    if bg_lock_mode == "off":
+        fg_bin = np.ones((h, w), dtype=np.float32)
+        matte_source = "off"
+    elif ext_person_1 is not None:
+        ext_raw = ext_person_1[0]
+        if not bool(np.all(np.isfinite(ext_raw))):
+            return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: matte_non_finite")
+        ax0, ay0 = float(shot.anchor_x_px[0]), float(shot.anchor_y_px[0])
+        ppm0 = max(ppm, 0.15)
+        bb0 = (
+            max(0.0, ax0 - 260.0 * ppm0),
+            max(0.0, ay0 - 420.0 * ppm0),
+            min(float(w), ax0 + 260.0 * ppm0),
+            min(float(h), ay0 + 320.0 * ppm0),
+        )
+        ext_roi0 = _native_person_matte_from_full_mask(ext_raw, bb0, kpts_xy=k_xy0, kpts_conf=k_cf0)
+        ok_m, m_reason, _ = evaluate_matte_health(ext_roi0, k_xy0, k_cf0)
+        if not ok_m:
+            return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
+        fg_bin = ext_raw
         matte_source = "external_person_mask"
     elif matte0 is not None:
-        ok_m, m_reason, _ = evaluate_matte_health(matte0)
+        ok_m, m_reason, _ = evaluate_matte_health(matte0, k_xy0, k_cf0)
         if not ok_m:
             return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
         fg_bin = alpha_roi_to_full_mask(matte0, h, w)
@@ -229,7 +256,7 @@ def warp_still_image_canvas(
             min(float(h), ay0 + 320.0 * ppm),
         )
         matte_s = segment_person_roi(ref_u8, bb, model_dir=model_dir, offline=offline)
-        ok_m, m_reason, _ = evaluate_matte_health(matte_s)
+        ok_m, m_reason, _ = evaluate_matte_health(matte_s, k_xy0, k_cf0)
         if not ok_m:
             return _passthrough_result(ref_batch, f"SKIPPED_MATTE_COLLAPSE: {m_reason}")
         fg_bin = alpha_roi_to_full_mask(matte_s, h, w)

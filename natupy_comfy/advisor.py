@@ -53,12 +53,20 @@ class ShotAdvice:
     cautious_occlusion: bool = False
     backend_used: str = "none"
     scores: dict[str, Any] = field(default_factory=dict)
+    start_frame: int = 0
+    end_frame: int = 0
+    person_count: int = 0
+    inspected_track_ids: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "shot_idx": int(self.shot_idx),
             "start": int(self.start),
             "end": int(self.end),
+            "start_frame": int(self.start_frame),
+            "end_frame": int(self.end_frame),
+            "person_count": int(self.person_count),
+            "inspected_track_ids": [int(t) for t in self.inspected_track_ids],
             "available": bool(self.available),
             "status": self.status,
             "allow": bool(self.allow),
@@ -123,6 +131,42 @@ def neutral_advice(status: str = "DISABLED", *, safety_strict: bool = False) -> 
     )
 
 
+def _strict_uninspected_track_advice(status: str = "SKIPPED_UPSTREAM_INELIGIBLE_TRACK") -> AdvisorResult:
+    """Fail-closed AdvisorResult when safety_strict=True encounters zero eligible/inspected shots."""
+    return AdvisorResult(
+        available=False,
+        status=status,
+        allow=False,
+        veto_reason="ADVISOR_STRICT_UNINSPECTED_TRACK",
+        max_condition_mobility=None,
+        strength_cap=0.0,
+        cautious_occlusion=True,
+        backend_used="none",
+        scores={},
+        per_shot={},
+        safety_strict=True,
+    )
+
+
+def _inspected_track_ids_for_shot(shot: ShotTrack | None) -> tuple[int, ...]:
+    """Return sorted track IDs actually tracked for a shot (for downstream coverage verification)."""
+    if shot is None:
+        return ()
+    sub_tracks = getattr(shot, "sub_tracks", None) or ()
+    if sub_tracks:
+        tids = sorted(
+            {
+                int(sub.selected_track)
+                for sub in sub_tracks
+                if bool(getattr(sub, "eligible", False)) and int(getattr(sub, "selected_track", -1)) >= 0
+            }
+        )
+        if tids:
+            return tuple(tids)
+    sel = int(getattr(shot, "selected_track", -1))
+    return (sel,) if sel >= 0 else ()
+
+
 def apply_monotonic_advice(
     requested_condition: str,
     requested_strength: float,
@@ -165,8 +209,11 @@ def apply_monotonic_advice_for_shot(
 
     shot_adv = advice.per_shot.get(int(shot_idx))
     if shot_adv is None:
-        if advice.safety_strict and advice.per_shot:
-            return (False, "ADVISOR_UNINSPECTED_SHOT_FAIL_CLOSED", requested_condition, 0.0, True)
+        if advice.per_shot:
+            if advice.safety_strict:
+                return (False, "ADVISOR_UNINSPECTED_SHOT_FAIL_CLOSED", requested_condition, 0.0, True)
+            # Non-strict uninspected shot: never inherit another shot's garment/strength/occlusion settings.
+            return (True, "", requested_condition, float(requested_strength), False)
         return apply_monotonic_advice(requested_condition, requested_strength, advice)
 
     if not shot_adv.allow:
@@ -208,15 +255,28 @@ def _encode_jpeg_b64(rgb_f32: np.ndarray, max_side: int = 384) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
+def _shot_frame_range_valid(total_frames: int, st: int, en: int) -> bool:
+    b = int(total_frames)
+    st_i = int(st)
+    en_i = int(en)
+    return b > 0 and st_i >= 0 and en_i > st_i and b >= en_i
+
+
 def _sample_shot_ids(total_frames: int, st: int, en: int) -> tuple[list[int], int]:
-    b = max(1, int(total_frames))
-    span = max(1, en - st)
+    b = int(total_frames)
+    st_i = int(st)
+    en_i = int(en)
+    if not _shot_frame_range_valid(b, st_i, en_i):
+        raise ValueError(
+            f"ADVISOR_FRAME_RANGE_MISMATCH: shot [{st_i}, {en_i}) is not covered by total_frames={b}"
+        )
+    span = en_i - st_i
     crop_ids = (
-        [max(0, min(b - 1, st + int(round(i * (span - 1) / 3.0)))) for i in range(4)]
+        [st_i + int(round(i * (span - 1) / 3.0)) for i in range(4)]
         if span > 1
-        else [max(0, min(b - 1, st))] * 4
+        else [st_i] * 4
     )
-    mid_id = max(0, min(b - 1, st + span // 2))
+    mid_id = st_i + span // 2
     return (crop_ids, mid_id)
 
 
@@ -228,9 +288,14 @@ def select_advisor_frame_indices_by_shot(
 ) -> tuple[dict[int, tuple[list[int], int]], list[int]]:
     """Select 4 crop + 1 full-frame indices for EVERY eligible shot (bounded by max_shots_budget).
 
+    Never clamps out-of-range shot bounds to another shot's frames; shots outside [0, total_frames)
+    are omitted from the returned spec so callers can fail closed or skip marking them inspected.
+
     Returns (by_shot_spec, over_budget_shot_indices).
     """
-    b = max(1, int(total_frames))
+    b = int(total_frames)
+    if b <= 0:
+        return ({}, [])
     budget = max(1, int(max_shots_budget))
     if track is None:
         return ({0: _sample_shot_ids(b, 0, b)}, [])
@@ -244,6 +309,8 @@ def select_advisor_frame_indices_by_shot(
     by_shot: dict[int, tuple[list[int], int]] = {}
     for s_idx in inspected:
         shot = track.shots[s_idx]
+        if not _shot_frame_range_valid(b, shot.start, shot.end):
+            continue
         by_shot[s_idx] = _sample_shot_ids(b, shot.start, shot.end)
     return (by_shot, over_budget)
 
@@ -253,27 +320,108 @@ def select_advisor_frame_indices(total_frames: int, track: TrackAnalysisResult |
     by_shot, _ = select_advisor_frame_indices_by_shot(total_frames, track, max_shots_budget=1)
     if by_shot:
         return next(iter(by_shot.values()))
-    return _sample_shot_ids(total_frames, 0, max(1, int(total_frames)))
+    return _sample_shot_ids(max(1, int(total_frames)), 0, max(1, int(total_frames)))
+
+
+def _finite_float(val: Any) -> float | None:
+    if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, float, np.integer, np.floating)):
+        return None
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return f if math.isfinite(f) else None
 
 
 def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) -> np.ndarray:
     h, w = frame.shape[:2]
+    people_count = max(1, int(getattr(shot, "person_count", 1) or 1)) if shot is not None else 1
     if shot is not None and shot.start <= fid < shot.end:
         lt = fid - shot.start
-        active_subs = [sub for sub in shot.sub_tracks if sub.eligible] if shot.sub_tracks else [shot]
+        sub_tracks = list(getattr(shot, "sub_tracks", None) or ())
+        candidates = sub_tracks if sub_tracks else [shot]
         x0s: list[float] = []
         x1s: list[float] = []
         y0s: list[float] = []
         y1s: list[float] = []
-        for sub in active_subs:
-            if 0 <= lt < len(sub.anchor_x_px):
-                ax = float(sub.anchor_x_px[lt])
-                ay = float(sub.anchor_y_px[lt])
-                rad = max(64.0, 260.0 * float(sub.px_per_mm))
-                x0s.append(ax - rad)
-                x1s.append(ax + rad)
-                y0s.append(ay - rad * 1.15)
-                y1s.append(ay + rad * 0.85)
+        covered_people: set[tuple[str, int]] = set()
+        covered_tids: set[int] = set()
+
+        for c_idx, sub in enumerate(candidates):
+            ax_arr = getattr(sub, "anchor_x_px", ())
+            ay_arr = getattr(sub, "anchor_y_px", ())
+            if not (0 <= lt < len(ax_arr) and 0 <= lt < len(ay_arr)):
+                continue
+            ax = _finite_float(float(ax_arr[lt]))
+            ay = _finite_float(float(ay_arr[lt]))
+            if ax is None or ay is None:
+                continue
+            # Skip all-zero placeholder anchors from ineligible dummy sub-tracks.
+            if not bool(getattr(sub, "eligible", True)) and ax == 0.0 and ay == 0.0:
+                continue
+            ppm = _finite_float(float(getattr(sub, "px_per_mm", 0.5)))
+            rad = max(64.0, 260.0 * (ppm if ppm is not None and ppm > 0.0 else 0.5))
+            x0s.append(ax - rad)
+            x1s.append(ax + rad)
+            y0s.append(ay - rad * 1.15)
+            y1s.append(ay + rad * 0.85)
+            tid = int(getattr(sub, "selected_track", -1))
+            if tid >= 0:
+                covered_tids.add(tid)
+                covered_people.add(("tid", tid))
+            else:
+                covered_people.add(("sub", c_idx))
+
+        # When multiple people are present (or sub_tracks do not cover every person), union frame-0 people metadata too.
+        people_meta = getattr(shot, "detected_people_f0", None)
+        if not people_meta:
+            people_meta = getattr(shot, "detected_people", None)
+        if people_meta and (len(covered_people) < people_count or (people_count > 1 and not sub_tracks)):
+            shot_ppm = _finite_float(float(getattr(shot, "px_per_mm", 0.5))) or 0.5
+            for p_idx, p in enumerate(people_meta):
+                if not isinstance(p, dict):
+                    continue
+                added = False
+                bb = p.get("bbox")
+                if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                    bx0, by0, bx1, by1 = (_finite_float(v) for v in bb)
+                    if (
+                        bx0 is not None
+                        and by0 is not None
+                        and bx1 is not None
+                        and by1 is not None
+                        and bx1 > bx0
+                        and by1 > by0
+                    ):
+                        x0s.append(bx0)
+                        x1s.append(bx1)
+                        y0s.append(by0)
+                        y1s.append(by1)
+                        added = True
+                anc = p.get("anchor_xy")
+                if isinstance(anc, (list, tuple)) and len(anc) == 2:
+                    pax, pay = _finite_float(anc[0]), _finite_float(anc[1])
+                    if pax is not None and pay is not None:
+                        p_ppm = _finite_float(p.get("px_per_mm"))
+                        eff_ppm = p_ppm if (p_ppm is not None and p_ppm > 0.0) else shot_ppm
+                        rad_p = max(64.0, 260.0 * eff_ppm)
+                        x0s.append(pax - rad_p)
+                        x1s.append(pax + rad_p)
+                        y0s.append(pay - rad_p * 1.15)
+                        y1s.append(pay + rad_p * 0.85)
+                        added = True
+                if added:
+                    raw_tid = p.get("track_id")
+                    if isinstance(raw_tid, (int, np.integer)) and not isinstance(raw_tid, (bool, np.bool_)) and int(raw_tid) >= 0:
+                        covered_tids.add(int(raw_tid))
+                        covered_people.add(("tid", int(raw_tid)))
+                    else:
+                        covered_people.add(("meta", p_idx))
+
+        # Never risk cropping out an unlocated additional person in multi-person shots.
+        if people_count > 1 and len(covered_people) < people_count:
+            return frame
+
         if x0s:
             x0 = max(0, int(round(min(x0s))))
             x1 = min(w, int(round(max(x1s))))
@@ -281,6 +429,8 @@ def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) ->
             y1 = min(h, int(round(max(y1s))))
             if x1 - x0 >= 32 and y1 - y0 >= 32:
                 return frame[y0:y1, x0:x1]
+    if shot is not None and people_count > 1:
+        return frame
     x0, x1 = int(0.15 * w), int(0.85 * w)
     y0, y1 = int(0.05 * h), int(0.85 * h)
     return frame[y0:y1, x0:x1] if (x1 - x0 >= 32 and y1 - y0 >= 32) else frame
@@ -359,10 +509,13 @@ def _evaluate_independent_safety_and_advice(
     backend_used: str,
     safety_strict: bool = False,
 ) -> AdvisorResult | None:
-    """Evaluate all safety/veto fields INDEPENDENTLY and FIRST."""
+    """Evaluate required age-safety field FIRST, then all remaining veto/advice fields."""
+    # Required age-safety field MUST be present, numeric/finite, and in [0, 1] before any local veto can return.
+    if p_minor_risk is None:
+        return None
     minor_thr = 0.10 if safety_strict else 0.20
     veto_reasons: list[str] = []
-    if p_minor_risk is not None and p_minor_risk >= minor_thr:
+    if p_minor_risk >= minor_thr:
         veto_reasons.append("ADVISOR_SAFETY_VETO")
     if p_armor is not None and p_armor >= 0.70:
         veto_reasons.append("ADVISOR_VETO_RIGID_ARMOR_OR_HEAVY_COAT")
@@ -381,7 +534,7 @@ def _evaluate_independent_safety_and_advice(
         "non_living_subject": round(p_non_living, 3) if p_non_living is not None else None,
         "resting_contact_occlusion": round(p_contact, 3) if p_contact is not None else None,
         "garment_support": safe_garment,
-        "safety_veto_triggered": bool(p_minor_risk is not None and p_minor_risk >= minor_thr),
+        "safety_veto_triggered": bool(p_minor_risk >= minor_thr),
     }
 
     if veto_reasons:
@@ -398,7 +551,7 @@ def _evaluate_independent_safety_and_advice(
             safety_strict=bool(safety_strict),
         )
 
-    if None in (p_armor, p_non_living, p_contact, p_minor_risk):
+    if None in (p_armor, p_non_living, p_contact):
         return None
 
     return AdvisorResult(
@@ -468,10 +621,12 @@ def _call_systemone(
     if not isinstance(answers, dict):
         return (None, code, "invalid_systemone_schema")
 
+    p_minor = _parse_noul_prob(answers.get("possible_under_18"))
+    if p_minor is None:
+        return (None, code, "malformed_safety_field:possible_under_18")
     p_armor = _parse_noul_prob(answers.get("rigid_armor_or_heavy_coat"))
     p_non_living = _parse_noul_prob(answers.get("non_living_subject"))
     p_contact = _parse_noul_prob(answers.get("resting_contact_occlusion"))
-    p_minor = _parse_noul_prob(answers.get("possible_under_18"))
     garment = _parse_garment_choice(answers.get("garment_support"), expect_choice_dict=True)
 
     res = _evaluate_independent_safety_and_advice(
@@ -548,10 +703,12 @@ def _call_chat_json(
     if not isinstance(parsed, dict):
         return (None, code, "invalid_chat_json")
 
+    p_minor = _parse_yes_no_prob(parsed.get("possible_under_18"))
+    if p_minor is None:
+        return (None, code, "malformed_safety_field:possible_under_18")
     p_armor = _parse_yes_no_prob(parsed.get("rigid_armor_or_heavy_coat"))
     p_non_living = _parse_yes_no_prob(parsed.get("non_living_subject"))
     p_contact = _parse_yes_no_prob(parsed.get("resting_contact_occlusion"))
-    p_minor = _parse_yes_no_prob(parsed.get("possible_under_18"))
     garment = _parse_garment_choice(parsed.get("garment_support"), expect_choice_dict=False)
 
     res = _evaluate_independent_safety_and_advice(
@@ -646,8 +803,10 @@ def query_semantic_advisor(
             cautious_occlusion=True,
             safety_strict=bool(safety_strict),
         )
-    if track is not None and not track.has_eligible_subject:
-        return neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK", safety_strict=safety_strict)
+    if track is not None and (not track.has_eligible_subject or not any(s.eligible for s in track.shots)):
+        if safety_strict:
+            return _strict_uninspected_track_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK")
+        return neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK", safety_strict=False)
 
     def _unavailable(tag: str) -> AdvisorResult:
         if eff_on_unavailable == "skip":
@@ -684,25 +843,91 @@ def query_semantic_advisor(
             return neutral_advice("BLOCKED_REMOTE_URL", safety_strict=safety_strict)
         return _unavailable(url_err)
 
+    def _validate_spec_ranges(
+        spec_in: dict[int, tuple[list[int], int]],
+        total_frames_opt: int | None,
+    ) -> tuple[dict[int, tuple[list[int], int]], list[int]]:
+        valid: dict[int, tuple[list[int], int]] = {}
+        bad: list[int] = []
+        for s_idx, pair in spec_in.items():
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                bad.append(int(s_idx))
+                continue
+            c_ids, m_id = pair
+            if not isinstance(c_ids, (list, tuple)) or not c_ids:
+                bad.append(int(s_idx))
+                continue
+            if isinstance(m_id, bool) or not isinstance(m_id, int):
+                bad.append(int(s_idx))
+                continue
+            if any(isinstance(f, bool) or not isinstance(f, int) for f in c_ids):
+                bad.append(int(s_idx))
+                continue
+            all_fids = (*c_ids, m_id)
+            if track is not None:
+                if not (0 <= s_idx < len(track.shots)):
+                    bad.append(int(s_idx))
+                    continue
+                sh = track.shots[s_idx]
+                st_i, en_i = int(sh.start), int(sh.end)
+                if st_i < 0 or en_i <= st_i:
+                    bad.append(int(s_idx))
+                    continue
+                if total_frames_opt is not None and total_frames_opt < en_i:
+                    bad.append(int(s_idx))
+                    continue
+                if any(not (st_i <= f < en_i) for f in all_fids):
+                    bad.append(int(s_idx))
+                    continue
+            else:
+                if any(f < 0 or (total_frames_opt is not None and f >= total_frames_opt) for f in all_fids):
+                    bad.append(int(s_idx))
+                    continue
+            valid[int(s_idx)] = (list(c_ids), int(m_id))
+        return (valid, bad)
+
     # Determine per-shot sampled frame specs
     over_budget_shots: list[int] = []
+    mismatched_shots: list[int] = []
     if isinstance(images_rgb_f32, dict):
-        total_est = (max(images_rgb_f32.keys()) + 1) if images_rgb_f32 else 1
+        total_est = (max(images_rgb_f32.keys()) + 1) if images_rgb_f32 else 0
         sampled_map = images_rgb_f32
         if isinstance(sampled_frame_spec, dict):
-            by_shot_spec = sampled_frame_spec
+            by_shot_spec, bad_spec = _validate_spec_ranges(sampled_frame_spec, total_frames_opt=None)
+            mismatched_shots.extend(bad_spec)
             if track is not None:
                 all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
-                over_budget_shots = [i for i in all_elig if i not in by_shot_spec]
+                for i in all_elig:
+                    if i not in sampled_frame_spec:
+                        sh = track.shots[i]
+                        if not _shot_frame_range_valid(total_est, sh.start, sh.end):
+                            mismatched_shots.append(i)
+                        else:
+                            over_budget_shots.append(i)
         elif isinstance(sampled_frame_spec, tuple):
-            # Single-shot backward-compat spec passed from legacy callers
-            first_idx = (
-                next((i for i, s in enumerate(track.shots) if s.eligible), 0)
-                if track is not None
-                else 0
-            )
-            by_shot_spec = {first_idx: sampled_frame_spec}
+            # Single-shot backward-compat spec passed from legacy callers: mark remaining eligible shots uninspected!
+            if track is not None:
+                all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
+                if all_elig:
+                    first_idx = all_elig[0]
+                    by_shot_spec, bad_spec = _validate_spec_ranges(
+                        {first_idx: sampled_frame_spec}, total_frames_opt=None
+                    )
+                    mismatched_shots.extend(bad_spec)
+                    over_budget_shots = all_elig[1:]
+                else:
+                    by_shot_spec = {}
+            else:
+                by_shot_spec, bad_spec = _validate_spec_ranges({0: sampled_frame_spec}, total_frames_opt=None)
+                mismatched_shots.extend(bad_spec)
         else:
+            if track is not None:
+                all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
+                budget = max(1, int(max_shots_budget))
+                for i in all_elig[:budget]:
+                    sh = track.shots[i]
+                    if not _shot_frame_range_valid(total_est, sh.start, sh.end):
+                        mismatched_shots.append(i)
             by_shot_spec, over_budget_shots = select_advisor_frame_indices_by_shot(
                 total_est, track, max_shots_budget=max_shots_budget
             )
@@ -710,16 +935,78 @@ def query_semantic_advisor(
         arr = np.asarray(images_rgb_f32, dtype=np.float32)
         if arr.ndim == 3:
             arr = arr[None, ...]
-        by_shot_spec, over_budget_shots = select_advisor_frame_indices_by_shot(
-            arr.shape[0], track, max_shots_budget=max_shots_budget
-        )
+        n_frames = int(arr.shape[0])
+        if isinstance(sampled_frame_spec, dict):
+            by_shot_spec, bad_spec = _validate_spec_ranges(sampled_frame_spec, total_frames_opt=n_frames)
+            mismatched_shots.extend(bad_spec)
+            if track is not None:
+                all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
+                for i in all_elig:
+                    if i not in sampled_frame_spec:
+                        sh = track.shots[i]
+                        if not _shot_frame_range_valid(n_frames, sh.start, sh.end):
+                            mismatched_shots.append(i)
+                        else:
+                            over_budget_shots.append(i)
+        elif isinstance(sampled_frame_spec, tuple):
+            if track is not None:
+                all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
+                if all_elig:
+                    first_idx = all_elig[0]
+                    by_shot_spec, bad_spec = _validate_spec_ranges(
+                        {first_idx: sampled_frame_spec}, total_frames_opt=n_frames
+                    )
+                    mismatched_shots.extend(bad_spec)
+                    over_budget_shots = all_elig[1:]
+                else:
+                    by_shot_spec = {}
+            else:
+                by_shot_spec, bad_spec = _validate_spec_ranges({0: sampled_frame_spec}, total_frames_opt=n_frames)
+                mismatched_shots.extend(bad_spec)
+        else:
+            if track is not None:
+                all_elig = [i for i, s in enumerate(track.shots) if s.eligible]
+                budget = max(1, int(max_shots_budget))
+                for i in all_elig[:budget]:
+                    sh = track.shots[i]
+                    if not _shot_frame_range_valid(n_frames, sh.start, sh.end):
+                        mismatched_shots.append(i)
+            by_shot_spec, over_budget_shots = select_advisor_frame_indices_by_shot(
+                n_frames, track, max_shots_budget=max_shots_budget
+            )
         needed: set[int] = set()
         for c_ids, m_id in by_shot_spec.values():
             needed.update(c_ids)
             needed.add(m_id)
-        sampled_map = {idx: arr[idx] for idx in needed}
+        sampled_map = {idx: arr[idx] for idx in needed if 0 <= idx < n_frames}
+
+    mismatched_shots = sorted(set(mismatched_shots))
+    if mismatched_shots and safety_strict:
+        return AdvisorResult(
+            available=False,
+            status="ADVISOR_FRAME_RANGE_MISMATCH",
+            allow=False,
+            veto_reason=f"ADVISOR_FRAME_RANGE_MISMATCH (shots={mismatched_shots})",
+            strength_cap=0.0,
+            cautious_occlusion=True,
+            safety_strict=True,
+        )
 
     if not by_shot_spec:
+        if mismatched_shots:
+            if eff_on_unavailable == "skip":
+                return AdvisorResult(
+                    available=False,
+                    status="ADVISOR_FRAME_RANGE_MISMATCH",
+                    allow=False,
+                    veto_reason=f"ADVISOR_FRAME_RANGE_MISMATCH (shots={mismatched_shots})",
+                    strength_cap=0.0,
+                    cautious_occlusion=True,
+                    safety_strict=bool(safety_strict),
+                )
+            return neutral_advice("ADVISOR_FRAME_RANGE_MISMATCH", safety_strict=False)
+        if safety_strict:
+            return _strict_uninspected_track_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK")
         return _unavailable("no_eligible_shots_sampled")
 
     if over_budget_shots and safety_strict:
@@ -751,8 +1038,10 @@ def query_semantic_advisor(
     for s_idx in sorted(by_shot_spec.keys()):
         crop_ids, mid_id = by_shot_spec[s_idx]
         shot = track.shots[s_idx] if (track is not None and 0 <= s_idx < len(track.shots)) else None
-        st = shot.start if shot is not None else 0
-        en = shot.end if shot is not None else (max(mid_id, max(crop_ids)) + 1)
+        st = int(shot.start) if shot is not None else 0
+        en = int(shot.end) if shot is not None else (max(mid_id, max(crop_ids)) + 1)
+        shot_person_count = int(getattr(shot, "person_count", 0) or 0) if shot is not None else 0
+        shot_tids = _inspected_track_ids_for_shot(shot)
 
         missing_fids = [fid for fid in (*crop_ids, mid_id) if fid not in sampled_map]
         if missing_fids:
@@ -763,6 +1052,10 @@ def query_semantic_advisor(
                 shot_idx=s_idx,
                 start=st,
                 end=en,
+                start_frame=st,
+                end_frame=en,
+                person_count=shot_person_count,
+                inspected_track_ids=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -792,6 +1085,10 @@ def query_semantic_advisor(
                 shot_idx=s_idx,
                 start=st,
                 end=en,
+                start_frame=st,
+                end_frame=en,
+                person_count=shot_person_count,
+                inspected_track_ids=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -813,6 +1110,10 @@ def query_semantic_advisor(
             shot_idx=s_idx,
             start=st,
             end=en,
+            start_frame=st,
+            end_frame=en,
+            person_count=shot_person_count,
+            inspected_track_ids=shot_tids,
             available=True,
             status=res_s.status,
             allow=res_s.allow,
@@ -883,15 +1184,16 @@ def query_semantic_advisor(
             safety_strict=bool(safety_strict),
         )
 
-    # For backward compatibility on single-shot callers, propagate top-level garment cap only when 1 shot was inspected.
+    # Propagate top-level garment cap only when 1 shot was inspected AND no eligible shots were left uninspected.
+    all_covered = (not over_budget_shots) and (not mismatched_shots)
     top_cap_cond = (
         next(iter(per_shot_advice.values())).max_condition_mobility
-        if len(per_shot_advice) == 1
+        if (len(per_shot_advice) == 1 and all_covered)
         else None
     )
     top_cautious = (
         next(iter(per_shot_advice.values())).cautious_occlusion
-        if len(per_shot_advice) == 1
+        if (len(per_shot_advice) == 1 and all_covered)
         else False
     )
     return AdvisorResult(

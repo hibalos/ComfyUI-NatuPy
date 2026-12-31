@@ -487,6 +487,7 @@ def _finalize_and_remap_roi(
     comp_mask_dst: np.ndarray | None = None,
     latent_mask_dst: np.ndarray | None = None,
     return_full_masks: bool = True,
+    ext_person_roi: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
     h, w = frame_img.shape[:2]
     rh, rw = y1 - y0, x1 - x0
@@ -514,6 +515,15 @@ def _finalize_and_remap_roi(
         keep_px = np.clip(np.float32(1.0) - occ_feathered, np.float32(0.0), np.float32(1.0))
         dx_roi = dx_roi * keep_px
         dy_roi = dy_roi * keep_px
+
+    if ext_person_roi is not None:
+        if ext_person_roi.shape != (rh, rw) or not bool(np.all(np.isfinite(ext_person_roi))):
+            keep_ext = np.zeros((rh, rw), dtype=np.float32)
+        else:
+            keep_ext = (ext_person_roi > np.float32(0.0)).astype(np.float32)
+        dx_roi = dx_roi * keep_ext
+        dy_roi = dy_roi * keep_ext
+        chest_roi = chest_roi * keep_ext
 
     dx_roi, dy_roi, clamped_now, min_det_j_px = _clamp_pixel_det_j_roi(dx_roi, dy_roi, floor=0.20, target=0.205)
     if clamped_now:

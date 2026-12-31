@@ -25,28 +25,50 @@ def _compute_bg_lock_keep_roi(
     *,
     dx_roi: np.ndarray | None = None,
     dy_roi: np.ndarray | None = None,
+    is_external: bool = False,
+    native_mask_roi: np.ndarray | None = None,
 ) -> np.ndarray:
     """Build smooth distance-transform foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside matte)."""
     rh, rw = y1 - y0, x1 - x0
-    fg_roi = np.zeros((rh, rw), dtype=np.float32)
-    ix0, iy0 = max(x0, gc_x0), max(y0, gc_y0)
-    ix1, iy1 = min(x1, gc_x1), min(y1, gc_y1)
-    if ix1 > ix0 and iy1 > iy0:
+    if rh <= 0 or rw <= 0:
+        return np.zeros((max(0, rh), max(0, rw)), dtype=np.float32)
+
+    if native_mask_roi is not None:
+        if native_mask_roi.shape != (rh, rw) or not bool(np.all(np.isfinite(native_mask_roi))):
+            return np.zeros((rh, rw), dtype=np.float32)
+        fg_roi = np.clip(native_mask_roi.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+        px_step = 1.0
+        exact_external = True
+    else:
+        if fg_small.size == 0 or not bool(np.all(np.isfinite(fg_small))):
+            return np.zeros((rh, rw), dtype=np.float32)
+        fg_roi = np.zeros((rh, rw), dtype=np.float32)
+        ix0, iy0 = max(x0, gc_x0), max(y0, gc_y0)
+        ix1, iy1 = min(x1, gc_x1), min(y1, gc_y1)
         sh_g, sw_g = fg_small.shape[:2]
         gc_w = float(max(gc_x1 - gc_x0, 1))
         gc_h = float(max(gc_y1 - gc_y0, 1))
-        xs_g = ((np.arange(ix0, ix1, dtype=np.float32) - float(gc_x0) + 0.5) * (sw_g / gc_w)) - 0.5
-        ys_g = ((np.arange(iy0, iy1, dtype=np.float32) - float(gc_y0) + 0.5) * (sh_g / gc_h)) - 0.5
-        mx_g, my_g = np.meshgrid(xs_g, ys_g)
-        fg_roi[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = cv2.remap(
-            fg_small, mx_g, my_g, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        exact_external = bool(is_external)
+        if ix1 > ix0 and iy1 > iy0:
+            if is_external and sh_g == (gc_y1 - gc_y0) and sw_g == (gc_x1 - gc_x0):
+                fg_roi[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = np.clip(
+                    fg_small[iy0 - gc_y0 : iy1 - gc_y0, ix0 - gc_x0 : ix1 - gc_x0],
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+            else:
+                xs_g = ((np.arange(ix0, ix1, dtype=np.float32) - float(gc_x0) + 0.5) * (sw_g / gc_w)) - 0.5
+                ys_g = ((np.arange(iy0, iy1, dtype=np.float32) - float(gc_y0) + 0.5) * (sh_g / gc_h)) - 0.5
+                mx_g, my_g = np.meshgrid(xs_g, ys_g)
+                fg_roi[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = cv2.remap(
+                    fg_small, mx_g, my_g, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+                )
+        px_step = max(
+            float(gc_x1 - gc_x0) / max(float(sw_g), 1.0),
+            float(gc_y1 - gc_y0) / max(float(sh_g), 1.0),
         )
 
     bg_bin_u8 = (fg_roi < 0.80).astype(np.uint8)
-    px_step = max(
-        float(gc_x1 - gc_x0) / max(float(fg_small.shape[1]), 1.0),
-        float(gc_y1 - gc_y0) / max(float(fg_small.shape[0]), 1.0),
-    )
     yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
     if yaw_deg >= 60.0:
         k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.7)) + 1))
@@ -55,12 +77,17 @@ def _compute_bg_lock_keep_roi(
     bg_dil_u8 = cv2.dilate(bg_bin_u8, _get_ellipse_kernel(k_sz))
     dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
     if dx_roi is not None and dy_roi is not None and dx_roi.size and dy_roi.size:
-        max_d = float(max(float(np.max(np.abs(dx_roi))), float(np.max(np.abs(dy_roi))), 1.0))
+        max_dx = float(np.max(np.abs(dx_roi)))
+        max_dy = float(np.max(np.abs(dy_roi)))
+        max_d = max(max_dx, max_dy, 1.0) if (math.isfinite(max_dx) and math.isfinite(max_dy)) else 4.0
     else:
         max_d = 4.0
     ramp_px = float(np.clip(2.2 * max_d + 8.0, 14.0, 34.0))
     t = np.clip(dist * np.float32(1.0 / max(ramp_px, 1e-6)), np.float32(0.0), np.float32(1.0))
-    return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+    keep = t * t * (np.float32(3.0) - np.float32(2.0) * t)
+    if exact_external:
+        keep[fg_roi <= np.float32(0.0)] = np.float32(0.0)
+    return keep
 
 
 def compute_bg_lock_from_alpha_roi(
@@ -73,6 +100,7 @@ def compute_bg_lock_from_alpha_roi(
     *,
     dx_roi: np.ndarray | None = None,
     dy_roi: np.ndarray | None = None,
+    native_mask_roi: np.ndarray | None = None,
 ) -> np.ndarray:
     """Compute smooth distance-transform bg_lock weight directly from a Layer-1 AlphaROI."""
     return _compute_bg_lock_keep_roi(
@@ -88,17 +116,24 @@ def compute_bg_lock_from_alpha_roi(
         yaw_rad,
         dx_roi=dx_roi,
         dy_roi=dy_roi,
+        is_external=bool(getattr(matte, "is_external", False)),
+        native_mask_roi=native_mask_roi,
     )
 
 
 def alpha_roi_to_full_mask(matte: AlphaROI, height: int, width: int) -> np.ndarray:
     """Expand a native small AlphaROI to a full-frame (H, W) float32 [0, 1] alpha mask."""
     out = np.zeros((height, width), dtype=np.float32)
+    if matte.mask_f32.size == 0 or not bool(np.all(np.isfinite(matte.mask_f32))):
+        return out
     x0 = max(0, min(width, int(matte.x0)))
     y0 = max(0, min(height, int(matte.y0)))
     x1 = max(x0, min(width, int(matte.x1)))
     y1 = max(y0, min(height, int(matte.y1)))
     if x1 <= x0 or y1 <= y0:
         return out
-    out[y0:y1, x0:x1] = cv2.resize(matte.mask_f32, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+    if bool(getattr(matte, "is_external", False)) and matte.mask_f32.shape == (y1 - y0, x1 - x0):
+        out[y0:y1, x0:x1] = matte.mask_f32
+    else:
+        out[y0:y1, x0:x1] = cv2.resize(matte.mask_f32, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
     return np.clip(out, 0.0, 1.0)

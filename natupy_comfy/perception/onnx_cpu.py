@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import os
 import pathlib
+import sys
+import threading
 from typing import Any
 
 import cv2
@@ -20,6 +24,16 @@ from .protocol import (
 _CC_DILATE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _RTMPOSE_MEAN = np.array([123.675, 116.28, 103.53], dtype=np.float32)
 _RTMPOSE_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
+
+
+def trim_process_heap() -> None:
+    """Release freed Python objects and glibc arena pages back to the OS on Linux (safe no-op elsewhere)."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
 
 
 def _default_intra_threads() -> int:
@@ -270,15 +284,23 @@ class OnnxCpuBackend:
         )
         self._pose: RtmPoseSEstimator | None = RtmPoseSEstimator(pose_path, intra_threads=intra_threads)
         self._seg: PPHumanSegRoi | None = None
+        self._seg_lock = threading.Lock()
+        self._closed = False
         if load_segmentation:
             seg_path = ensure_model("pphumanseg_v2_lite", model_dir=model_dir, offline=offline)
             self._seg = PPHumanSegRoi(seg_path, intra_threads=intra_threads)
 
     def _ensure_seg(self) -> PPHumanSegRoi:
-        if self._seg is None:
-            seg_path = ensure_model("pphumanseg_v2_lite", model_dir=self._model_dir, offline=self._offline)
-            self._seg = PPHumanSegRoi(seg_path, intra_threads=self._intra_threads)
-        return self._seg
+        seg = self._seg
+        if seg is not None:
+            return seg
+        with self._seg_lock:
+            if self._closed:
+                raise RuntimeError("OnnxCpuBackend has been closed.")
+            if self._seg is None:
+                seg_path = ensure_model("pphumanseg_v2_lite", model_dir=self._model_dir, offline=self._offline)
+                self._seg = PPHumanSegRoi(seg_path, intra_threads=self._intra_threads)
+            return self._seg
 
     def segment_person_roi(self, rgb_u8: np.ndarray, bbox_xyxy: tuple[float, float, float, float]) -> AlphaROI:
         return self._ensure_seg().segment_person_roi(rgb_u8, bbox_xyxy)
@@ -304,7 +326,12 @@ class OnnxCpuBackend:
             for bbox, det_score, xy, cf in pose_items:
                 matte: AlphaROI | None = None
                 if external_person_mask is not None:
-                    matte = person_matte_from_full_mask(external_person_mask[t], bbox)
+                    matte = person_matte_from_full_mask(
+                        external_person_mask[t],
+                        bbox,
+                        is_external=True,
+                        preserve_native_res=True,
+                    )
                 elif seg is not None:
                     matte = seg.segment_person_roi(frame, bbox)
                 people.append(
@@ -322,12 +349,20 @@ class OnnxCpuBackend:
         return results
 
     def close(self) -> None:
-        if self._det is not None:
-            self._det.close()
-            self._det = None
-        if self._pose is not None:
-            self._pose.close()
-            self._pose = None
-        if self._seg is not None:
-            self._seg.close()
-            self._seg = None
+        had_session = False
+        with self._seg_lock:
+            self._closed = True
+            if self._det is not None:
+                self._det.close()
+                self._det = None
+                had_session = True
+            if self._pose is not None:
+                self._pose.close()
+                self._pose = None
+                had_session = True
+            if self._seg is not None:
+                self._seg.close()
+                self._seg = None
+                had_session = True
+        if had_session:
+            trim_process_heap()

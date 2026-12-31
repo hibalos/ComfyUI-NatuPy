@@ -197,7 +197,11 @@ def _build_single_side_tps_basis(
     L[:n_ctrl, :n_ctrl] = K
     L[:n_ctrl, n_ctrl:] = Q
     L[n_ctrl:, :n_ctrl] = Q.T
-    L_inv = np.linalg.pinv(L, rcond=1e-9)
+    rhs = np.eye(n_ctrl + 3, m, dtype=np.float64)
+    try:
+        L_sol = np.linalg.solve(L, rhs)
+    except np.linalg.LinAlgError:
+        L_sol = np.linalg.pinv(L, rcond=1e-9)[:, :m]
 
     gh = gw = int(grid_n)
     us = np.linspace(u_min, u_max, gw, dtype=np.float64)
@@ -213,7 +217,7 @@ def _build_single_side_tps_basis(
     Qg = np.concatenate([np.ones((G.shape[0], 1), dtype=np.float64), G], axis=1)
     Eg = np.concatenate([Kg, Qg], axis=1)
 
-    basis = (Eg @ L_inv[:, :m]).reshape(gh, gw, m).astype(np.float32)
+    basis = (Eg @ L_sol).reshape(gh, gw, m).astype(np.float32)
 
     nd = np.hypot((ug - cu) / max(rx, 1.0), (vg - cv) / max(ry, 1.0))
     taper_coarse = (1.0 - _smoothstep(nd, 0.85, 1.24)).astype(np.float32)

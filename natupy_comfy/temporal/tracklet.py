@@ -7,9 +7,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+from scipy.optimize import linear_sum_assignment
 
 from ..perception.protocol import AlphaROI
 from .kinematics import yaw_to_view_label
+
+_EXTERNAL_POSE_SOURCES = frozenset({"openpose_keypoints", "openpose_partial", "external_pose"})
+_HEAD_SH_HIP_COCO17 = (0, 1, 2, 3, 4, 5, 6, 11, 12)
+_UNMATCHED_COST = 10.0
+_INVALID_PAIR_COST = 1e6
 
 
 @dataclass
@@ -52,6 +58,44 @@ def box_iou(a: tuple[float, float, float, float], b: tuple[float, float, float, 
     return inter / max(aa + ab - inter, 1e-6)
 
 
+def _predict_track_state(
+    tr: list[PersonObs],
+    target_frame: int,
+) -> tuple[float, float, tuple[float, float, float, float], float, float]:
+    """Constant-velocity torso/bbox prediction + recent scale estimate for one tracklet.
+
+    Falls back to (vx=0, vy=0) when the track has only 1 observation.
+    Returns (pred_cx, pred_cy, pred_bbox, med_ppm, med_bw).
+    """
+    last = tr[-1]
+    dt = float(target_frame - last.frame_idx)
+    vx = 0.0
+    vy = 0.0
+    if len(tr) >= 2:
+        vxs: list[float] = []
+        vys: list[float] = []
+        start_i = max(1, len(tr) - 4)
+        for i in range(start_i, len(tr)):
+            gap = tr[i].frame_idx - tr[i - 1].frame_idx
+            if gap > 0:
+                vxs.append((tr[i].torso_xy[0] - tr[i - 1].torso_xy[0]) / float(gap))
+                vys.append((tr[i].torso_xy[1] - tr[i - 1].torso_xy[1]) / float(gap))
+        if vxs:
+            vx = float(np.median(vxs))
+            vy = float(np.median(vys))
+
+    eff_dt = min(dt, 5.0)
+    dx = vx * eff_dt
+    dy = vy * eff_dt
+    pred_cx = last.torso_xy[0] + dx
+    pred_cy = last.torso_xy[1] + dy
+    pred_bbox = (last.bbox[0] + dx, last.bbox[1] + dy, last.bbox[2] + dx, last.bbox[3] + dy)
+    recent = tr[-3:]
+    med_ppm = float(np.median([o.native_px_per_mm if o.native_px_per_mm > 0 else o.px_per_mm for o in recent]))
+    med_bw = float(np.median([max(1.0, o.bbox[2] - o.bbox[0]) for o in recent]))
+    return (pred_cx, pred_cy, pred_bbox, max(med_ppm, 1e-4), max(med_bw, 1.0))
+
+
 def match_tracklets(
     obs_by_frame: list[list[PersonObs]],
     width: int,
@@ -59,49 +103,59 @@ def match_tracklets(
     *,
     max_stale_frames: int = 30,
 ) -> list[list[PersonObs]]:
-    """Optimal 1-to-1 IoU + torso-center distance tracklet linking within a single shot.
+    """Optimal 1-to-1 Hungarian tracklet linking with constant-velocity prediction and scale consistency.
 
-    - Uses global best-pair matching (Hungarian when scipy available and multiple candidates, greedy fallback)
-      so crossing/adjacent people never steal each other's tracklet arbitrarily.
+    - Uses `scipy.optimize.linear_sum_assignment` on an `(n_tracks, n_obs + n_tracks)` cost matrix
+      with constant-velocity motion prediction (`pred_c = last_c + v * dt`, `v=0` on first step),
+      predicted-box IoU, and scale consistency so crossing tracks maintain identity.
     - Immediately reserves newly created track IDs so two same-frame observations NEVER merge.
     - Enforces `max_stale_frames` expiration.
     """
     tracks: list[list[PersonObs]] = []
-    max_dist = 0.25 * max(width, height)
+    max_dist = max(0.25 * max(width, height), 1.0)
 
     for frame_obs in obs_by_frame:
         if not frame_obs:
             continue
         ordered = sorted(frame_obs, key=lambda o: (round(o.torso_xy[0], 3), round(o.torso_xy[1], 3)))
+        cur_frame = ordered[0].frame_idx
         eligible_tids = [
             tid
             for tid, tr in enumerate(tracks)
-            if 0 < (ordered[0].frame_idx - tr[-1].frame_idx) <= max_stale_frames
+            if 0 < (cur_frame - tr[-1].frame_idx) <= max_stale_frames
         ]
 
         assigned_obs: dict[int, int] = {}
         if eligible_tids:
-            # Build similarity matrix (higher is better)
-            n_o = len(ordered)
             n_t = len(eligible_tids)
-            pairs: list[tuple[float, int, int]] = []
-            for oi, obs in enumerate(ordered):
-                for ti_idx, tid in enumerate(eligible_tids):
-                    last = tracks[tid][-1]
-                    iou = box_iou(last.bbox, obs.bbox)
-                    dist = math.hypot(last.torso_xy[0] - obs.torso_xy[0], last.torso_xy[1] - obs.torso_xy[1])
-                    if iou > 0.15 or dist < max_dist:
-                        score = iou * 2.0 + max(0.0, 1.0 - dist / max(max_dist, 1.0))
-                        pairs.append((score, oi, ti_idx))
-            pairs.sort(key=lambda item: (-item[0], item[1], item[2]))
-            used_o: set[int] = set()
-            used_t: set[int] = set()
-            for _, oi, ti_idx in pairs:
-                if oi in used_o or ti_idx in used_t:
-                    continue
-                assigned_obs[oi] = eligible_tids[ti_idx]
-                used_o.add(oi)
-                used_t.add(ti_idx)
+            n_o = len(ordered)
+            cost = np.full((n_t, n_o + n_t), _INVALID_PAIR_COST, dtype=np.float64)
+            for ti_idx in range(n_t):
+                cost[ti_idx, n_o + ti_idx] = _UNMATCHED_COST
+
+            preds = [_predict_track_state(tracks[tid], cur_frame) for tid in eligible_tids]
+            for ti_idx, tid in enumerate(eligible_tids):
+                last = tracks[tid][-1]
+                pred_cx, pred_cy, pred_bbox, med_ppm, med_bw = preds[ti_idx]
+                for oi, obs in enumerate(ordered):
+                    pred_iou = box_iou(pred_bbox, obs.bbox)
+                    last_iou = box_iou(last.bbox, obs.bbox)
+                    pred_dist = math.hypot(pred_cx - obs.torso_xy[0], pred_cy - obs.torso_xy[1])
+                    last_dist = math.hypot(last.torso_xy[0] - obs.torso_xy[0], last.torso_xy[1] - obs.torso_xy[1])
+                    if pred_iou > 0.15 or last_iou > 0.15 or pred_dist < max_dist or last_dist < max_dist:
+                        o_ppm = max(obs.native_px_per_mm if obs.native_px_per_mm > 0 else obs.px_per_mm, 1e-4)
+                        o_bw = max(1.0, obs.bbox[2] - obs.bbox[0])
+                        ppm_ratio = max(o_ppm, med_ppm) / min(o_ppm, med_ppm)
+                        bw_ratio = max(o_bw, med_bw) / min(o_bw, med_bw)
+                        scale_pen = min(2.0, (0.5 * (ppm_ratio + bw_ratio) - 1.0) * 1.5)
+                        dist_cost = (pred_dist / max_dist) * 2.5
+                        iou_cost = (1.0 - pred_iou) * 2.0
+                        cost[ti_idx, oi] = dist_cost + iou_cost + scale_pen
+
+            row_ind, col_ind = linear_sum_assignment(cost)
+            for ti_idx, oi in zip(row_ind.tolist(), col_ind.tolist()):
+                if oi < n_o and cost[ti_idx, oi] < _UNMATCHED_COST:
+                    assigned_obs[oi] = eligible_tids[ti_idx]
 
         for oi, obs in enumerate(ordered):
             if oi in assigned_obs:
@@ -110,6 +164,88 @@ def match_tracklets(
                 tracks.append([obs])
 
     return canonical_track_order(tracks)
+
+
+def _is_credible_onnx_secondary_obs(obs: PersonObs, same_frame_obs: list[PersonObs]) -> bool:
+    """True when an ONNX secondary detection has credible upper-body evidence (not an arm hallucination)."""
+    if obs.confidence < 0.55:
+        return False
+    if obs.kpts_conf is None or obs.kpts_conf.shape != (17,):
+        return False
+    n_upper = sum(1 for k in _HEAD_SH_HIP_COCO17 if float(obs.kpts_conf[k]) >= 0.45)
+    if n_upper < 2:
+        return False
+    # Reject tiny duplicate/arm boxes almost wholly contained inside a higher-confidence person's box
+    # unless they carry >= 3 confident head/shoulder/hip keypoints.
+    if n_upper < 3 and len(same_frame_obs) >= 2:
+        ax0, ay0, ax1, ay1 = obs.bbox
+        area_a = max(1.0, (ax1 - ax0) * (ay1 - ay0))
+        for other in same_frame_obs:
+            if other is obs:
+                continue
+            ox0, oy0, ox1, oy1 = other.bbox
+            ix0, iy0 = max(ax0, ox0), max(ay0, oy0)
+            ix1, iy1 = min(ax1, ox1), min(ay1, oy1)
+            inter = max(0.0, ix1 - ix0) * max(0.0, iy1 - iy0)
+            area_o = max(1.0, (ox1 - ox0) * (oy1 - oy0))
+            if area_o > area_a and (inter / area_a) >= 0.85 and other.confidence > obs.confidence:
+                return False
+    return True
+
+
+def filter_safety_tracklets(
+    raw_tracks: list[list[PersonObs]],
+    obs_by_frame: list[list[PersonObs]],
+    persistent_tracks: list[list[PersonObs]],
+    *,
+    is_single_frame_pose: bool = False,
+    is_manual: bool = False,
+) -> list[list[PersonObs]]:
+    """Conservative multi-person safety evidence separated from 3-frame target persistence.
+
+    - Preserves all `persistent_tracks`.
+    - For external pose (`openpose_keypoints` / `openpose_partial` / `external_pose`): ANY frame with >= 2
+      simultaneous valid people (even `[5, 6]` or intermittent `[0, 5, 10, 15, 20]`) adds those tracks.
+    - For ONNX CPU (`onnx_yolox_rtmpose` / `onnx_cpu`): ANY secondary tracklet appearing on >= 2 distinct
+      frames (consecutive OR intermittent) with `det_score >= 0.55` and >= 2 confident head/shoulder/hip
+      keypoints (`conf >= 0.45`) adds that track so `skip_if_multiple` fails closed while rejecting
+      low-anatomy arm hallucinations (e.g. `S3_Hand_Occlude`).
+    """
+    if not raw_tracks:
+        return []
+    if is_manual or is_single_frame_pose:
+        return list(persistent_tracks)
+
+    pers_ids = {id(tr) for tr in persistent_tracks}
+    obs_frame_map: dict[int, list[PersonObs]] = {}
+    has_external = False
+    for fo in obs_by_frame:
+        if not fo:
+            continue
+        fidx = fo[0].frame_idx
+        obs_frame_map[fidx] = fo
+        if any(o.method in _EXTERNAL_POSE_SOURCES for o in fo):
+            has_external = True
+
+    safety: list[list[PersonObs]] = []
+    for tr in raw_tracks:
+        if not tr:
+            continue
+        if id(tr) in pers_ids:
+            safety.append(tr)
+            continue
+        if has_external:
+            if any(len(obs_frame_map.get(o.frame_idx, ())) >= 2 for o in tr):
+                safety.append(tr)
+        else:
+            credible_frames = {
+                o.frame_idx
+                for o in tr
+                if _is_credible_onnx_secondary_obs(o, obs_frame_map.get(o.frame_idx, ()))
+            }
+            if len(credible_frames) >= 2:
+                safety.append(tr)
+    return canonical_track_order(safety)
 
 
 def _max_cluster_size(track: list[PersonObs], max_gap: int = 4) -> int:

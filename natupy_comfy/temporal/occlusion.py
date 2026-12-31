@@ -26,7 +26,7 @@ def _draw_capsule(
     )
 
 
-def rasterize_pose_capsules(
+def rasterize_pose_capsules_patch(
     kp: dict[str, tuple[float, float, float]] | None,
     yaw_rad: float,
     sternum_x: float,
@@ -35,8 +35,8 @@ def rasterize_pose_capsules(
     w: int,
     *,
     compact_u8: bool = False,
-) -> np.ndarray | None:
-    """Explicitly rasterize yaw depth-ordered forearm+hand capsules for one frame (None when no arms drawn)."""
+) -> tuple[int, int, int, int, np.ndarray] | None:
+    """Rasterize yaw depth-ordered forearm+hand capsules into a tight analytical bounding box patch."""
     if not kp:
         return None
     yaw_deg = math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
@@ -65,10 +65,53 @@ def rasterize_pose_capsules(
 
     if not arms_to_draw:
         return None
-    occ = np.zeros((h, w), dtype=np.uint8 if compact_u8 else np.float32)
+
+    r = max(3, int(round(cap_r)))
+    pad = r + 2  # +2 accounts for LINE_AA anti-aliased fringe
+    min_x = min(min(int(round(p0[0])), int(round(p1[0]))) for p0, p1 in arms_to_draw)
+    max_x = max(max(int(round(p0[0])), int(round(p1[0]))) for p0, p1 in arms_to_draw)
+    min_y = min(min(int(round(p0[1])), int(round(p1[1]))) for p0, p1 in arms_to_draw)
+    max_y = max(max(int(round(p0[1])), int(round(p1[1]))) for p0, p1 in arms_to_draw)
+    x0 = max(0, min_x - pad)
+    y0 = max(0, min_y - pad)
+    x1 = min(w, max_x + pad + 1)
+    y1 = min(h, max_y + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+
+    patch = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8 if compact_u8 else np.float32)
     col: float | int = 255 if compact_u8 else 1.0
     for p0, p1 in arms_to_draw:
-        _draw_capsule(occ, p0, p1, cap_r, color=col)
+        cv2.line(
+            patch,
+            (int(round(p0[0])) - x0, int(round(p0[1])) - y0),
+            (int(round(p1[0])) - x0, int(round(p1[1])) - y0),
+            col,
+            thickness=2 * r,
+            lineType=cv2.LINE_AA,
+        )
+    if patch.max() <= 0:
+        return None
+    return (x0, y0, x1, y1, patch)
+
+
+def rasterize_pose_capsules(
+    kp: dict[str, tuple[float, float, float]] | None,
+    yaw_rad: float,
+    sternum_x: float,
+    px_per_mm: float,
+    h: int,
+    w: int,
+    *,
+    compact_u8: bool = False,
+) -> np.ndarray | None:
+    """Explicitly rasterize yaw depth-ordered forearm+hand capsules for one frame (None when no arms drawn)."""
+    p = rasterize_pose_capsules_patch(kp, yaw_rad, sternum_x, px_per_mm, h, w, compact_u8=compact_u8)
+    if p is None:
+        return None
+    x0, y0, x1, y1, patch = p
+    occ = np.zeros((h, w), dtype=patch.dtype)
+    occ[y0:y1, x0:x1] = patch
     return occ
 
 

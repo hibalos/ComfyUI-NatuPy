@@ -10,23 +10,24 @@ from scipy.signal import butter, filtfilt, sosfiltfilt
 
 
 def zero_phase_bandpass(x: np.ndarray, fps: float, low_hz: float = 0.75, high_hz: float = 4.5) -> np.ndarray:
-    """Zero-phase Butterworth bandpass removing DC/drift and high-freq jitter with zero phase lag."""
-    n = len(x)
-    if n < 12 or fps <= 1.0:
-        return x - np.mean(x)
-    nyq = 0.5 * fps
-    lo = max(0.05, min(low_hz, nyq * 0.4))
-    hi = max(lo + 0.1, min(high_hz, nyq * 0.90))
-    if hi >= nyq:
-        return x - np.mean(x)
-    b, a = butter(2, [lo / nyq, hi / nyq], btype="bandpass")
-    padlen = min(n - 1, 3 * max(len(a), len(b)))
-    if n <= padlen:
-        return x - np.mean(x)
+    """Zero-phase Butterworth bandpass removing DC/drift and high-freq jitter with linear detrend for short shots."""
+    arr = np.asarray(x, dtype=np.float64)
+    n = len(arr)
+    if n < 6 or fps <= 0.0:
+        return arr - float(np.mean(arr)) if n > 0 else arr
+    nyq = 0.5 * float(fps)
+    hi = min(high_hz, nyq * 0.92)
+    lo = min(low_hz, hi * 0.5)
+    if hi <= lo or n < 9:
+        t = np.arange(n, dtype=np.float64)
+        return arr - np.polyval(np.polyfit(t, arr, 1), t)
+    sos = butter(2, [lo / nyq, hi / nyq], btype="bandpass", output="sos")
+    padlen = min(n - 1, 15)
     try:
-        return filtfilt(b, a, x, padlen=padlen)
+        return sosfiltfilt(sos, arr, padlen=padlen)
     except ValueError:
-        return x - np.mean(x)
+        t = np.arange(n, dtype=np.float64)
+        return arr - np.polyval(np.polyfit(t, arr, 1), t)
 
 
 def estimate_high_freq_noise_px(

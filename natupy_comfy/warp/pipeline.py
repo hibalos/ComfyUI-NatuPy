@@ -17,7 +17,7 @@ from ..advisor import (
     apply_monotonic_advice,
     apply_monotonic_advice_for_shot,
 )
-from ..perception.protocol import normalize_external_person_mask, person_matte_from_full_mask
+from ..perception.protocol import AlphaROI, normalize_external_person_mask
 from ..physics import (
     ACTIVITIES,
     CONDITIONS,
@@ -345,6 +345,193 @@ def _merge_explicit_occlusion_into_track(
     return (merged, per_shot_occ)
 
 
+_COCO17_NAME_TO_IDX: tuple[tuple[str, int], ...] = (
+    ("nose", 0),
+    ("l_eye", 1),
+    ("r_eye", 2),
+    ("l_ear", 3),
+    ("r_ear", 4),
+    ("l_sh", 5),
+    ("r_sh", 6),
+    ("l_elb", 7),
+    ("r_elb", 8),
+    ("l_wri", 9),
+    ("r_wri", 10),
+    ("l_hip", 11),
+    ("r_hip", 12),
+    ("l_knee", 13),
+    ("r_knee", 14),
+    ("l_ank", 15),
+    ("r_ank", 16),
+)
+
+
+def _pose_dict_to_coco17(
+    pose_dict: dict[str, tuple[float, float, float]] | None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Reconstruct (17, 2) kpts_xy and (17,) kpts_conf from ShotTrack.pose_per_frame[lt]."""
+    if not pose_dict:
+        return (None, None)
+    xy = np.zeros((17, 2), dtype=np.float32)
+    cf = np.zeros(17, dtype=np.float32)
+    found = False
+    for name, idx in _COCO17_NAME_TO_IDX:
+        pt = pose_dict.get(name)
+        if pt is None or len(pt) < 3:
+            continue
+        x, y, c = float(pt[0]), float(pt[1]), float(pt[2])
+        if math.isfinite(x) and math.isfinite(y) and math.isfinite(c):
+            xy[idx, 0] = x
+            xy[idx, 1] = y
+            cf[idx] = c
+            found = True
+    return (xy, cf) if found else (None, None)
+
+
+def _raw_person_mask_has_non_finite(mask: Any) -> bool:
+    """Detect NaN/Inf in raw person_mask before clipping or resizing can mask them."""
+    raw_pm = np.asarray(mask)
+    if raw_pm.size == 0:
+        return False
+    if np.issubdtype(raw_pm.dtype, np.floating):
+        if not bool(np.all(np.isfinite(raw_pm))):
+            return True
+        if raw_pm.dtype == np.float64 and not bool(np.all(np.isfinite(raw_pm.astype(np.float32)))):
+            return True
+    return False
+
+
+def _native_person_matte_from_full_mask(
+    mask_hw: np.ndarray,
+    bbox_xyxy: tuple[float, float, float, float],
+    *,
+    kpts_xy: np.ndarray | None = None,
+    kpts_conf: np.ndarray | None = None,
+) -> AlphaROI | None:
+    """Build a native-resolution external AlphaROI crop without downsampling."""
+    h, w = mask_hw.shape[:2]
+    bx0, by0, bx1, by1 = bbox_xyxy
+    bw = max(32.0, float(bx1 - bx0))
+    bh = max(32.0, float(by1 - by0))
+    cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+    pad_w = max(bw * 1.45, bh * 0.65)
+    pad_h = bh * 1.2475
+    x0 = max(0, int(round(cx - 0.5 * pad_w)))
+    x1 = min(w, int(round(cx + 0.5 * pad_w)))
+    y0 = max(0, int(round(cy - 0.5 * pad_h)))
+    y1 = min(h, int(round(cy + 0.5 * pad_h)))
+    if kpts_xy is not None and kpts_conf is not None and kpts_xy.shape == (17, 2) and kpts_conf.shape == (17,):
+        pts = [kpts_xy[i] for i in (5, 6, 11, 12) if float(kpts_conf[i]) >= 0.25]
+        if pts:
+            arr_p = np.asarray(pts, dtype=np.float32)
+            x0 = max(0, min(x0, int(math.floor(float(arr_p[:, 0].min())))))
+            x1 = min(w, max(x1, int(math.ceil(float(arr_p[:, 0].max()))) + 1))
+            y0 = max(0, min(y0, int(math.floor(float(arr_p[:, 1].min())))))
+            y1 = min(h, max(y1, int(math.ceil(float(arr_p[:, 1].max()))) + 1))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    crop = np.asarray(mask_hw[y0:y1, x0:x1], dtype=np.float32).copy()
+    try:
+        return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop, is_external=True)
+    except TypeError:
+        roi = AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop)
+        try:
+            setattr(roi, "is_external", True)
+        except Exception:
+            pass
+        return roi
+
+
+def _canonical_track_id(p_shot: ShotTrack) -> int:
+    """Return canonical track_id without coercing -1 to 0."""
+    raw_tid = getattr(p_shot, "track_id", None)
+    if raw_tid is not None and int(raw_tid) >= 0:
+        return int(raw_tid)
+    sel = int(p_shot.selected_track)
+    return sel if sel >= 0 else -1
+
+
+def _resolve_shot_advice(
+    s_idx: int,
+    requested_condition: str,
+    requested_strength: float,
+    advice: AdvisorResult | None,
+) -> tuple[bool, str, str, float, bool]:
+    """Per-shot advisor lookup that honors global vetoes without leaking other shots' caps on uninspected shots."""
+    if advice is None or getattr(advice, "status", "") == "DISABLED":
+        return (True, "", requested_condition, float(requested_strength), False)
+    if not bool(getattr(advice, "allow", False)):
+        return (False, getattr(advice, "veto_reason", "") or "ADVISOR_VETO", requested_condition, 0.0, True)
+    per_shot = getattr(advice, "per_shot", None) or {}
+    if per_shot and int(s_idx) not in per_shot:
+        if bool(getattr(advice, "safety_strict", False)):
+            return (False, "ADVISOR_STRICT_COVERAGE_INCOMPLETE", requested_condition, 0.0, True)
+        return (True, "", requested_condition, float(requested_strength), False)
+    return apply_monotonic_advice_for_shot(s_idx, requested_condition, float(requested_strength), advice)
+
+
+def _check_strict_advisor_coverage(
+    track: TrackAnalysisResult,
+    advice: AdvisorResult | None,
+    *,
+    want_all_people: bool,
+) -> str | None:
+    """Validate strict advisor coverage against final shots/bounds/canonical track IDs after any retracking."""
+    if advice is None or getattr(advice, "status", "") == "DISABLED":
+        return None
+    if not bool(getattr(advice, "safety_strict", False)):
+        return None
+    if not bool(getattr(advice, "allow", False)):
+        return "ADVISOR_STRICT_COVERAGE_INCOMPLETE: advisor_result.allow is False."
+    per_shot = getattr(advice, "per_shot", None)
+    if not per_shot:
+        return "ADVISOR_STRICT_COVERAGE_INCOMPLETE: advisor_result.per_shot is empty under safety_strict=True."
+    for s_idx, shot in enumerate(track.shots):
+        if not shot.eligible or shot.length < 3:
+            continue
+        sa = per_shot.get(s_idx)
+        if sa is None:
+            return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: eligible shot {s_idx} missing from advisor_result.per_shot."
+        if not bool(getattr(sa, "available", True)):
+            return f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} advisor entry is unavailable."
+        sa_end = int(getattr(sa, "end_frame", 0) or 0)
+        sa_start = int(getattr(sa, "start_frame", 0) or 0)
+        if sa_end <= 0:
+            sa_end = int(getattr(sa, "end", 0) or 0)
+            sa_start = int(getattr(sa, "start", 0) or 0)
+        sh_start = int(getattr(shot, "start_frame", getattr(shot, "start", 0)))
+        sh_end = int(getattr(shot, "end_frame", getattr(shot, "end", 0)))
+        if sa_end > 0 and (sa_start, sa_end) != (sh_start, sh_end):
+            return (
+                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} bounds mismatch "
+                f"(advisor=({sa_start}, {sa_end}) vs track=({sh_start}, {sh_end}))."
+            )
+        if want_all_people and shot.sub_tracks:
+            final_subs = [sub for sub in shot.sub_tracks if sub.eligible]
+        elif (not want_all_people) and (shot.person_count > 1 or len(shot.sub_tracks) > 1) and shot.selected_track < 0:
+            final_subs = []
+        else:
+            final_subs = [shot]
+        inspected_ids = getattr(sa, "inspected_track_ids", ()) or ()
+        sa_pc = int(getattr(sa, "person_count", 0) or 0)
+        if inspected_ids:
+            inspected_set = {int(t) for t in inspected_ids}
+            active_tids = [_canonical_track_id(sub) for sub in final_subs]
+            covered_by_ids = all(tid >= 0 and tid in inspected_set for tid in active_tids)
+            whole_union_ok = (-1 in inspected_set) and (sa_pc >= int(shot.person_count))
+            if active_tids and not (covered_by_ids or whole_union_ok):
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track coverage mismatch "
+                    f"(inspected={sorted(inspected_set)} vs active={active_tids}, person_count={shot.person_count})."
+                )
+        elif sa_pc > 0 and sa_pc < int(shot.person_count):
+            return (
+                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} person_count mismatch "
+                f"(advisor={sa_pc} < track={shot.person_count})."
+            )
+    return None
+
+
 def _validate_or_retrack_target(
     track: TrackAnalysisResult,
     target_track: int,
@@ -399,6 +586,7 @@ def _validate_or_retrack_target(
             manual_px_per_mm=manual_px_per_mm,
             chest_tilt_deg=chest_tilt_deg,
             render_debug=False,
+            sparse_occlusion=(occlusion_mask is None),
         )
         return (retracked, False, None)
 
@@ -428,7 +616,8 @@ def _attach_override_person_mask(
             min(float(w), ax + 260.0 * ppm),
             min(float(h), ay + 320.0 * ppm),
         )
-        out.append(person_matte_from_full_mask(ext_person_shot[lt], bb))
+        k_xy, k_cf = _pose_dict_to_coco17(p_shot.pose_per_frame[lt] if lt < len(p_shot.pose_per_frame) else None)
+        out.append(_native_person_matte_from_full_mask(ext_person_shot[lt], bb, kpts_xy=k_xy, kpts_conf=k_cf))
     return out
 
 
@@ -515,8 +704,9 @@ def warp_video_self_refine(
 
     # Global advisor veto (e.g. under-18 in ANY shot or safety_strict failure) stops entire video immediately!
     base_condition = motion_override.condition if motion_override is not None else condition
-    adv_allow, adv_veto_reason, eff_condition, eff_strength, _ = apply_monotonic_advice(
-        base_condition, float(warp_strength), eff_advice
+    advisor_active = eff_advice is not None and getattr(eff_advice, "status", "") != "DISABLED"
+    adv_allow, adv_veto_reason, _, eff_strength, _ = apply_monotonic_advice(
+        base_condition, float(warp_strength), eff_advice if advisor_active else None
     )
     if not adv_allow:
         return _pass(
@@ -524,7 +714,7 @@ def warp_video_self_refine(
             {"advisor": eff_advice.to_dict() if eff_advice else None},
         )
 
-    per_track_map, pt_err = _parse_per_track_volumes_json(per_track_volumes_json, eff_condition, volume_mode=volume_mode)
+    per_track_map, pt_err = _parse_per_track_volumes_json(per_track_volumes_json, base_condition, volume_mode=volume_mode)
     if pt_err or per_track_map is None:
         return _pass(pt_err or "SKIPPED_INVALID_PER_TRACK_VOLUMES")
 
@@ -541,7 +731,12 @@ def warp_video_self_refine(
     if occlusion_mask is not None and np.asarray(occlusion_mask).size == 0:
         return _pass("SKIPPED_EMPTY_OCCLUSION_MASK: occlusion_mask has zero elements.")
 
-    ext_person_full = normalize_external_person_mask(person_mask, b, h, w) if person_mask is not None else None
+    eff_person_mask = person_mask if bg_lock_mode != "off" else None
+    if eff_person_mask is not None and _raw_person_mask_has_non_finite(eff_person_mask):
+        return _pass("SKIPPED_MATTE_COLLAPSE: matte_non_finite")
+    ext_person_full = normalize_external_person_mask(eff_person_mask, b, h, w) if eff_person_mask is not None else None
+    if ext_person_full is not None and not bool(np.all(np.isfinite(ext_person_full))):
+        return _pass("SKIPPED_MATTE_COLLAPSE: matte_non_finite")
     want_all_people = multi_person_mode == "all_confirmed_adults"
 
     # ---- Step 1: Obtain & validate TrackAnalysisResult ----
@@ -562,7 +757,7 @@ def warp_video_self_refine(
                 pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
                 occlusion_mask=retrack_occ,
-                person_mask=person_mask,
+                person_mask=eff_person_mask,
                 bg_lock_mode=bg_lock_mode,
                 model_dir=model_dir,
                 offline=offline,
@@ -577,6 +772,7 @@ def warp_video_self_refine(
                 render_debug=False,
                 analyze_all_people=True,
                 compact_output=use_u8_compact,
+                sparse_occlusion=(retrack_occ is None),
             )
             supplied_track = False
     elif supplied_track:
@@ -589,7 +785,7 @@ def warp_video_self_refine(
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occlusion_mask,
-            person_mask=person_mask,
+            person_mask=eff_person_mask,
             bg_lock_mode=bg_lock_mode,
             model_dir=model_dir,
             offline=offline,
@@ -610,7 +806,7 @@ def warp_video_self_refine(
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occlusion_mask,
-            person_mask=person_mask,
+            person_mask=eff_person_mask,
             bg_lock_mode=bg_lock_mode,
             model_dir=model_dir,
             offline=offline,
@@ -625,10 +821,15 @@ def warp_video_self_refine(
             render_debug=False,
             analyze_all_people=want_all_people,
             compact_output=use_u8_compact,
+            sparse_occlusion=(occlusion_mask is None),
         )
 
     if not track.has_eligible_subject:
         return _pass(track.reason, {"track": track.to_summary_dict()})
+
+    strict_cov_err = _check_strict_advisor_coverage(track, eff_advice, want_all_people=want_all_people)
+    if strict_cov_err is not None:
+        return _pass(strict_cov_err, {"advisor": eff_advice.to_dict() if eff_advice else None})
 
     if supplied_track and occlusion_mask is not None:
         eff_occ_full, per_shot_occ_override = _merge_explicit_occlusion_into_track(track, occlusion_mask)
@@ -686,7 +887,7 @@ def warp_video_self_refine(
             continue
 
         # Per-shot semantic advisor isolation (armor/non-living veto applies ONLY to this shot!)
-        sh_allow, sh_veto, sh_cond, sh_strength, sh_cautious_occ = apply_monotonic_advice_for_shot(
+        sh_allow, sh_veto, sh_cond, sh_strength, sh_cautious_occ = _resolve_shot_advice(
             s_idx, base_condition, float(warp_strength), eff_advice
         )
         if not sh_allow:
@@ -725,9 +926,42 @@ def warp_video_self_refine(
         # Stage A: simulate & gate every person in the shot
         active_plans: list[dict[str, Any]] = []
         for p_shot in person_tracks:
-            p_tid = int(p_shot.selected_track) if p_shot.selected_track >= 0 else 0
-            p_vol, p_raw_cond = per_track_map.get(p_tid, (volume_ml, sh_cond))
-            _, _, p_cond, _, _ = apply_monotonic_advice_for_shot(s_idx, p_raw_cond, sh_strength, eff_advice)
+            p_tid = _canonical_track_id(p_shot)
+            if p_tid >= 0 and p_tid in per_track_map:
+                p_vol, p_raw_cond = per_track_map[p_tid]
+            elif p_tid < 0 and per_track_map:
+                shot_persons_tel.append(
+                    {
+                        "track_id": p_tid,
+                        "volume_ml": 0.0,
+                        "condition": sh_cond,
+                        "applied": False,
+                        "reason": "SKIPPED_MISSING_CANONICAL_TRACK_ID",
+                        "max_disp_px": 0.0,
+                        "deadband_px": 0.0,
+                        "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                        "bg_lock_applied": False,
+                    }
+                )
+                continue
+            else:
+                p_vol, p_raw_cond = (volume_ml, sh_cond)
+            _, _, p_cond, _, _ = _resolve_shot_advice(s_idx, p_raw_cond, sh_strength, eff_advice)
+            if float(p_vol) <= 0.0:
+                shot_persons_tel.append(
+                    {
+                        "track_id": p_tid,
+                        "volume_ml": 0.0,
+                        "condition": p_cond,
+                        "applied": False,
+                        "reason": "SKIPPED_ZERO_VOLUME",
+                        "max_disp_px": 0.0,
+                        "deadband_px": 0.0,
+                        "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                        "bg_lock_applied": False,
+                    }
+                )
+                continue
 
             if (
                 motion_override is not None
@@ -797,7 +1031,10 @@ def warp_video_self_refine(
             ppm = float(p_shot.px_per_mm)
 
             # Pure AlphaROI background lock (ZERO GrabCut, ZERO YCrCb, ZERO GMM, ZERO RNG!)
-            if ext_person_full is not None and supplied_track:
+            if bg_lock_mode == "off":
+                mattes_list = []
+                use_bg_lock = False
+            elif ext_person_full is not None and supplied_track:
                 mattes_list = _attach_override_person_mask(p_shot, ext_person_full[st:en])
                 use_bg_lock = True
             else:
@@ -1051,7 +1288,10 @@ def warp_video_self_refine(
                     if bool(pl["use_bg_lock"]):
                         mattes_lt_list = pl["mattes"]
                         matte_lt = mattes_lt_list[lt] if lt < len(mattes_lt_list) else None
-                        ok_m, _, _ = evaluate_matte_health(matte_lt)
+                        k_xy_lt, k_cf_lt = _pose_dict_to_coco17(
+                            p_shot.pose_per_frame[lt] if lt < len(p_shot.pose_per_frame) else None
+                        )
+                        ok_m, _, _ = evaluate_matte_health(matte_lt, k_xy_lt, k_cf_lt)
                         if not ok_m or matte_lt is None:
                             pl["bg_lock_skipped_matte"] += 1
                             if is_stepped_shot and not is_hold_f:
@@ -1184,8 +1424,9 @@ def warp_video_self_refine(
                     if built is not None:
                         if bool(pl["use_bg_lock"]) and matte_lt is not None:
                             bx0, by0, bx1, by1, bdx, bdy, bcm, blm, bcl, btear = built
+                            native_roi = ext_person_full[f, by0:by1, bx0:bx1] if ext_person_full is not None else None
                             keep_fg = compute_bg_lock_from_alpha_roi(
-                                matte_lt, bx0, by0, bx1, by1, yaw_t, dx_roi=bdx, dy_roi=bdy
+                                matte_lt, bx0, by0, bx1, by1, yaw_t, dx_roi=bdx, dy_roi=bdy, native_mask_roi=native_roi
                             )
                             bdx *= keep_fg
                             bdy *= keep_fg
@@ -1230,6 +1471,9 @@ def warp_video_self_refine(
                         tear_u = tear_u or ptear
 
                 sdy_box: list[float] = []
+                ext_p_union_roi = (
+                    ext_person_full[f, y0:y1, x0:x1] if (ext_person_full is not None and bg_lock_mode != "off") else None
+                )
                 _, _, clamped_f, hfrac_f, tear_f, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
                     frame_src,
                     out_buf[f],
@@ -1254,6 +1498,7 @@ def warp_video_self_refine(
                     comp_mask_dst=(comp_masks[f] if return_bust_mask else None),
                     latent_mask_dst=(latent_masks[f] if compute_latent_mask else None),
                     return_full_masks=False,
+                    ext_person_roi=ext_p_union_roi,
                 )
                 if sdy_box:
                     signed_dy_series[f] = float(sdy_box[0])
@@ -1451,8 +1696,18 @@ def warp_video_self_refine(
             )
 
     if not any_shot_applied or out_buf is None:
+        if any(st_d.get("reason") == "SKIPPED_MATTE_COLLAPSE" for st_d in shot_telemetry):
+            pass_reason = (
+                "SKIPPED_MATTE_COLLAPSE: effective person matte failed health gate; "
+                "returning bit-identical input."
+            )
+        else:
+            pass_reason = (
+                "SKIPPED_STATIC_DEADBAND: motion below visibility/tracker noise floor; "
+                "returning bit-identical input."
+            )
         return _pass(
-            "SKIPPED_STATIC_DEADBAND: motion below visibility/tracker noise floor; returning bit-identical input.",
+            pass_reason,
             {"shots": shot_telemetry, "track": track.to_summary_dict()},
         )
 
@@ -1483,7 +1738,7 @@ def warp_video_self_refine(
         "detection_method": first_elig_shot.detection_method,
         "view_angle": first_elig_shot.view_angle,
         "px_per_mm": round(float(first_elig_shot.px_per_mm), 3),
-        "effective_condition": primary_sim.condition if primary_sim is not None else eff_condition,
+        "effective_condition": primary_sim.condition if primary_sim is not None else base_condition,
         "effective_strength": round(eff_strength, 3),
         "max_disp_px": round(max_disp_global_px, 2),
         "effective_disp_px": round(eff_disp_global_px, 2),
