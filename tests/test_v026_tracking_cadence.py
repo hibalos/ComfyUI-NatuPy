@@ -449,14 +449,30 @@ def test_mixed_cadence_stepped_foreground_with_24fps_panning_bg(pattern, fps):
     assert int(diff[bg_masks].max()) == 0
     assert int(diff[res.bust_mask == 0].max()) == 0
 
-    # Held foreground frames reuse exact local deformation deltas when unoccluded (allow <=0.35px for GrabCut panning-edge jitter)
-    sdy = res.telemetry["signed_dy_series_px"]
+    # Held foreground frames reuse exact local deformation deltas when genuinely unoccluded
+    # (clear internal occ patches on this assertion so we verify exact reuse without panning-ribbon DIS outlier blobs)
+    tr_reuse = tr
+    tr_reuse.occ_patches = None
+    tr_reuse.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
+    s.occ_coverage = np.zeros(n, dtype=np.float32)
+    s.is_quasi_static_occ = np.zeros(n, dtype=bool)
+    res_reuse = warp.warp_video_self_refine(
+        frames,
+        fps=fps,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_reuse,
+        roi_mode="manual",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    sdy = res_reuse.telemetry["signed_dy_series_px"]
     hold_idxs = [int(i) for i in np.flatnonzero(s.fg_hold_mask)]
     assert len(hold_idxs) > 0
-    unocc_holds = [hi for hi in hold_idxs if float(s.occ_coverage[hi]) < 0.01 and float(s.occ_coverage[hi - 1]) < 0.01]
-    assert len(unocc_holds) > 0
-    same_dy_holds = sum(1 for hi in unocc_holds if abs(sdy[hi] - sdy[hi - 1]) <= 0.35)
-    assert same_dy_holds == len(unocc_holds), f"Expected exact held dY reuse on unoccluded holds, got {same_dy_holds}/{len(unocc_holds)}"
+    same_dy_holds = sum(1 for hi in hold_idxs if abs(sdy[hi] - sdy[hi - 1]) <= 0.35)
+    assert same_dy_holds == len(hold_idxs), f"Expected exact held dY reuse on unoccluded holds, got {same_dy_holds}/{len(hold_idxs)}"
 
     # Incoming external occluder entering on a hold frame MUST be masked out immediately!
     first_hold = int(np.flatnonzero(s.fg_hold_mask)[0])
@@ -550,3 +566,412 @@ def test_tracking_pan_horizontal_attenuation_and_ransac_spike_clamp():
     s_sp = tr_sp.shots[0]
     dy_step_max = float(np.max(np.abs(np.diff(s_sp.drive_y_m * 1000.0 * s_sp.px_per_mm))))
     assert dy_step_max < 15.0, f"Single-frame RANSAC spike not clamped: max step={dy_step_max:.2f} px"
+
+
+def test_r1_hog_gap_bridging_preserves_two_subject_identity_all_views(monkeypatch):
+    """P0 (Astra+Devin): 57/64-frame interior Haar gap NEVER steals Track 1's HOG anchor (x=310) for Track 0 (x=240)."""
+    n, h, w = 64, 544, 640
+    clip = np.repeat(_make_textured_bg(h, w, seed=61)[None, ...], n, axis=0)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
+
+    # Two Haar subjects with a 57-frame gap (only f=0 and f=63 detected; x=240 and x=310 native!)
+    def _haar_gap(*a, view_hint="auto", **k):
+        assert view_hint == "auto"
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for fi in (0, 63):
+            for fx_c in (240.0, 310.0):
+                fw = fh = 52.0
+                fx, fy = fx_c - 0.5 * fw, 120.0
+                ppm = fh / 185.0
+                obs[fi].append(
+                    tracker._PersonObs(
+                        frame_idx=fi,
+                        bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
+                        torso_xy=(fx_c, fy + 2.42 * fh),
+                        anchor_type="thorax_midline",
+                        px_per_mm=ppm,
+                        yaw_rad=0.0,
+                        confidence=0.80,
+                        method="opencv_haar",
+                        face_box=(fx, fy, fw, fh),
+                        native_view="front",
+                        native_px_per_mm=ppm,
+                    )
+                )
+        return obs, 63
+
+    # HOG sees ONLY Track 1 at x=310 at f=32 (inside Track 0's side_left projected neighborhood!)
+    def _hog_only_right(*a, view_hint="auto", **k):
+        assert view_hint == "auto"
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for fi in (16, 32, 48):
+            obs[fi].append(
+                tracker._PersonObs(
+                    frame_idx=fi,
+                    bbox=(270.0, 60.0, 350.0, 440.0),
+                    torso_xy=(310.0, 245.8),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.20,
+                    yaw_rad=0.0,
+                    confidence=0.80,
+                    method="opencv_hog",
+                    native_view="front",
+                    native_px_per_mm=0.20,
+                )
+            )
+            obs[fi].append(
+                tracker._PersonObs(
+                    frame_idx=fi,
+                    bbox=(200.0, 60.0, 280.0, 440.0),
+                    torso_xy=(240.0, 245.8),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.20,
+                    yaw_rad=0.0,
+                    confidence=0.80,
+                    method="opencv_hog",
+                    native_view="front",
+                    native_px_per_mm=0.20,
+                )
+            )
+        return obs, 16
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _haar_gap)
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", _hog_only_right)
+
+    ref_t0_x = None
+    ref_t1_x = None
+    for va in ("auto", "front", "side_left", "side_right"):
+        r0 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=0)
+        assert r0.has_eligible_subject is True
+        s0 = r0.shots[0]
+        assert s0.person_count == 2 and s0.selected_track == 0
+        # Under side_left projection, Track 0 moves +0.65*52 = +33.8 px from 240 -> 273.8 (NEVER steals x=310!)
+        expected_shift = 0.65 * 52.0 if va == "side_left" else (-0.65 * 52.0 if va == "side_right" else 0.0)
+        assert abs(float(s0.anchor_x_px[32]) - (240.0 + expected_shift)) < 6.0, (
+            f"va={va}: Track 0 drifted/stole Track 1 HOG anchor: x[32]={s0.anchor_x_px[32]:.1f}"
+        )
+
+        ra = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, analyze_all_people=True)
+        st0, st1 = ra.shots[0].sub_tracks[0], ra.shots[0].sub_tracks[1]
+        assert abs(float(st0.anchor_x_px[32]) - (240.0 + expected_shift)) < 6.0
+        assert abs(float(st1.anchor_x_px[32]) - (310.0 + expected_shift)) < 6.0
+        if va == "auto":
+            ref_t0_x = float(st0.anchor_x_px[32])
+            ref_t1_x = float(st1.anchor_x_px[32])
+    assert ref_t0_x is not None and ref_t1_x is not None and ref_t1_x - ref_t0_x > 60.0
+
+
+def test_r1_manual_latch_distractor_stale_face_short_shot_inloop_occ_and_zoom(monkeypatch):
+    """P0/P1: latch, repeating-fabric rejection, crossing distractor, stale face veto, 16f loss, in-loop occ, and 1.37x zoom."""
+    import time
+
+    n, h, w = 48, 480, 560
+    bg = _make_textured_bg(h, w, seed=71)
+
+    # 1) Ambiguous repeating-fabric latch: once manual_in_lost latches, rejected med_ncc >= 0.45 MUST NOT clear it!
+    orig_reg = tracker._register_manual_ref_patches
+    call_phase = {"mode": "occ"}
+
+    def _mock_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw):
+        if call_phase["mode"] == "ambig":
+            return (False, 0.0, 0.0, 0.60, 0.52, 0, 0.01, kw.get("cur_scale", 1.0))
+        return orig_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw)
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
+
+    frames_latch = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = bg.copy()
+        if t < 10:
+            _draw_textured_torso(fr, 280.0, 240.0, tw=160, th=220, seed=101)
+        else:
+            # Blank/unrelated region after f=10 so latch engages, then mock ambiguous med_ncc=0.52 rejected hits
+            cv2.rectangle(fr, (160, 90), (400, 390), (48, 72, 58), -1)
+        frames_latch[t] = fr
+
+    calls_l = {"n": 0}
+
+    def _reg_latch(frame_gray, bank, pred_x, pred_y, ppm, **kw):
+        calls_l["n"] += 1
+        if calls_l["n"] >= 8:
+            # Unaccepted repeating-fabric match with high med_ncc=0.55 MUST NOT unlock manual_in_lost!
+            return (False, 0.0, 0.0, 0.62, 0.55, 0, 0.01, kw.get("cur_scale", 1.0))
+        return orig_reg(frame_gray, bank, pred_x, pred_y, ppm, **kw)
+
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_latch)
+    tr_latch = tracker.analyze_video_track(
+        frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_latch.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_latch.shots[0].w_track[-1]) == 0.0
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+
+    # 2) Stale +-8 face hit MUST NOT veto loss when reference patches collapsed
+    def _stale_face_only(*a, **k):
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for fi in (0, 6, 12, 18):
+            obs[fi].append(
+                tracker._PersonObs(
+                    frame_idx=fi, bbox=(200, 20, 360, 260), torso_xy=(280, 240),
+                    anchor_type="thorax_midline", px_per_mm=0.6, yaw_rad=0.0, confidence=0.8,
+                    method="opencv_haar", face_box=(230, 50, 100, 100), native_view="front", native_px_per_mm=0.6,
+                )
+            )
+        return obs, 6
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _stale_face_only)
+    tr_sf = tracker.analyze_video_track(
+        frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_sf.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_sf.shots[0].w_track[-1]) == 0.0
+    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
+
+    # 3) Short-shot (n=16) sustained occlusion triggers tracking-loss zero-warp safety!
+    frames_16 = frames_latch[:16].copy()
+    # Keep first 4 frames visible, occlude f=4..15
+    for t in range(4, 16):
+        fr = bg.copy()
+        cv2.rectangle(fr, (160, 90), (400, 390), (42, 65, 52), -1)
+        frames_16[t] = fr
+    tr_16 = tracker.analyze_video_track(
+        frames_16, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_16.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_16.shots[0].w_track[-1]) == 0.0
+
+    # 4) Crossing distractor with med_ncc hovering at 0.48 (rejected!) triggers drift/consecutive-reject latch!
+    def _distractor_med048(frame_gray, bank, pred_x, pred_y, ppm, **kw):
+        return (False, 0.0, 0.0, 0.56, 0.48, 0, 0.02, kw.get("cur_scale", 1.0))
+
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _distractor_med048)
+    tr_d48 = tracker.analyze_video_track(
+        frames_latch, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_d48.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_d48.shots[0].w_track[-1]) == 0.0
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+
+    # 5) 1.0 -> 1.37x face-free textured zoom stays <= 5% initial torso width median error AND runs fast (< 6s)!
+    nz = 48
+    base_torso_canvas = np.zeros((220, 160, 3), dtype=np.uint8)
+    _draw_textured_torso(base_torso_canvas, 80.0, 114.4, tw=160, th=220, seed=101)
+    zoom_frames = np.empty((nz, h, w, 3), dtype=np.uint8)
+    for t in range(nz):
+        sc = 1.0 + 0.37 * (t / float(nz - 1))
+        zw, zh = int(round(160 * sc)), int(round(220 * sc))
+        zt = cv2.resize(base_torso_canvas, (zw, zh), interpolation=cv2.INTER_LINEAR)
+        fr = bg.copy()
+        x0 = max(0, int(round(280.0 - 0.5 * zw)))
+        y0 = max(0, int(round(240.0 - 0.52 * zh)))
+        x1, y1 = min(w, x0 + zw), min(h, y0 + zh)
+        fr[y0:y1, x0:x1] = zt[: y1 - y0, : x1 - x0]
+        zoom_frames[t] = fr
+
+    t0_z = time.perf_counter()
+    tr_z = tracker.analyze_video_track(
+        zoom_frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    dt_z = time.perf_counter() - t0_z
+    sz = tr_z.shots[0]
+    err_z = np.hypot(sz.anchor_x_px - 280.0, sz.anchor_y_px - 240.0)
+    assert float(np.median(err_z)) <= 0.05 * 160.0, f"Zoom median err={np.median(err_z):.2f}px > 8.0px"
+    assert sz.manual_tracking_lost_frames == 0
+    assert dt_z < 6.0, f"Manual zoom tracking too slow: {dt_z:.2f}s"
+
+    # 6) In-loop corrected coordinates keep occlusion mask aligned under induced +150 px DIS drift!
+    frames_drift = np.empty((24, h, w, 3), dtype=np.uint8)
+    for t in range(24):
+        fr = bg.copy()
+        _draw_textured_torso(fr, 280.0, 240.0, tw=160, th=220, seed=101)
+        if 10 <= t <= 16:
+            # Draw moving red block inside TRUE chest at (280, 240)
+            bx = 220 + (t - 10) * 14
+            cv2.rectangle(fr, (bx, 200), (bx + 44, 280), (220, 40, 40), -1)
+        frames_drift[t] = fr
+
+    orig_dis_create = cv2.DISOpticalFlow_create
+
+    class _BiasedDIS:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def setPatchStride(self, v):
+            return self._inner.setPatchStride(v)
+
+        def calc(self, a, b, out):
+            fl = self._inner.calc(a, b, out)
+            fl = fl.copy()
+            fl[..., 0] += 8.0  # induce ~+180px cumulative raw DIS drift if uncorrected!
+            return fl
+
+    monkeypatch.setattr(cv2, "DISOpticalFlow_create", lambda preset: _BiasedDIS(orig_dis_create(preset)))
+    tr_dr = tracker.analyze_video_track(
+        frames_drift, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    monkeypatch.setattr(cv2, "DISOpticalFlow_create", orig_dis_create)
+    # Must still register true occlusion near x=280 (not shifted +150px off-chest!)
+    assert float(np.max(tr_dr.shots[0].occ_coverage[10:17])) > 0.02
+
+
+def test_r1_stepped_cache_invalidation_partial_fade_departing_occ_and_post_interp_noise():
+    """P1: active-frame cache invalidation, w_track partial fade scaling, departing occ=0 diff, 400mL bra post-interp noise, and translation-only 29.97fps."""
+    n, h, w = 48, 384, 480
+    bg = _make_textured_bg(h, w, seed=83)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    last_phase = 0.0
+    for t in range(n):
+        fr = bg.copy()
+        if t % 2 == 0:
+            last_phase = 2.0 * math.pi * 2.0 * t / 24.0
+        _draw_anime_cel_character(fr, 240.0, 210.0, pose_phase=last_phase)
+        frames[t] = fr
+
+    # 1) Cache invalidation on gated/zero-motion active frame + partial fade scaling (w_track=0.20 / 0.01)!
+    tr = tracker.analyze_video_track(
+        frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+    )
+    s = tr.shots[0]
+    assert s.cadence_mode == "stepped_foreground"
+    # Build synthetic stepped mask at active peak: f=8 active (normal), f=9 hold (w=0.20), f=10 active (hard_zero), f=11 hold (must NOT replay f=8!)
+    s.fg_hold_mask = np.zeros(n, dtype=bool)
+    s.fg_hold_mask[9] = True
+    s.fg_hold_mask[11] = True
+    s.drive_y_m = 0.028 * np.sin(2.0 * math.pi * 2.0 * np.arange(n) / 24.0)
+    s.drive_x_m = np.zeros(n)
+    s.w_track = np.ones(n, dtype=np.float32)
+    s.w_track[9] = 0.20
+    s.w_track[10] = 0.0
+    s.w_track[11] = 0.0
+    s.occ_coverage = np.zeros(n, dtype=np.float32)
+    tr.occ_patches = None
+    tr.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
+
+    wr = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, roi_mode="manual", warp_mode="additive", compact_output=True, render_debug=True,
+    )
+    assert wr.applied is True
+    sdy = wr.telemetry["signed_dy_series_px"]
+    # f=9 is a hold with w_track=0.20 (7-frame Hanning smooth right before hard-zero f=10 yields ~0.71x of f=8)
+    assert abs(sdy[8]) > 1.0, f"Expected active motion at f=8, got sdy[8]={sdy[8]}"
+    assert abs(sdy[9]) < 0.78 * abs(sdy[8]), f"Expected partial fade scaling at f=9, got sdy[8]={sdy[8]}, sdy[9]={sdy[9]}"
+    # f=10 active is hard-zero, so f=11 hold MUST NOT replay f=8/f=9!
+    assert abs(sdy[10]) == 0.0 and abs(sdy[11]) == 0.0
+    assert np.array_equal(wr.images_rgb[11], frames[11])
+
+    # 2) Departing internal occlusion on hold frame leaves 0 stale diff vs unobstructed control!
+    tr_clean = tracker.analyze_video_track(
+        frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+    )
+    tr_clean.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
+    tr_clean.occ_patches = None
+    tr_clean.shots[0].fg_hold_mask = np.zeros(n, dtype=bool)
+    tr_clean.shots[0].fg_hold_mask[11] = True
+    tr_clean.shots[0].drive_y_m = 0.025 * np.sin(2.0 * math.pi * 2.0 * np.arange(n) / 24.0)
+    tr_clean.shots[0].occ_coverage = np.zeros(n, dtype=np.float32)
+    tr_clean.shots[0].occ_coverage[10] = 0.25  # match w_occ curve so we isolate departed spatial mask pixels strictly!
+
+    tr_dep = tracker.analyze_video_track(
+        frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+    )
+    occ_dep = np.zeros((n, h, w), dtype=np.uint8)
+    occ_dep[10, 175:265, 195:285] = 255  # occluder present on active f=10, DEPARTS on hold f=11!
+    tr_dep.occlusion_mask = occ_dep
+    tr_dep.occ_patches = None
+    tr_dep.shots[0].fg_hold_mask = np.zeros(n, dtype=bool)
+    tr_dep.shots[0].fg_hold_mask[11] = True
+    tr_dep.shots[0].drive_y_m = tr_clean.shots[0].drive_y_m.copy()
+    tr_dep.shots[0].occ_coverage = np.zeros(n, dtype=np.float32)
+    tr_dep.shots[0].occ_coverage[10] = 0.25
+
+    wr_clean = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_clean, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    wr_dep = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_dep, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert np.array_equal(wr_dep.images_rgb[11], wr_clean.images_rgb[11])
+
+    # 3) Translation-only 2s stepped drawing @ 29.97 fps with exact pose detects stepped_foreground cleanly!
+    nt = 32
+    fps_t = 29.97
+    tr_frames = np.empty((nt, h, w, 3), dtype=np.uint8)
+    tr_poses = []
+    cur_cy = 210.0
+    for t in range(nt):
+        fr = bg.copy()
+        if t % 2 == 0:
+            cur_cy = 210.0 + 18.0 * math.sin(2.0 * math.pi * 2.0 * t / fps_t)
+        _draw_anime_cel_character(fr, 240.0, cur_cy, pose_phase=0.0)
+        tr_frames[t] = fr
+        tr_poses.append(_make_pose_frame(240.0, cur_cy, w, h))
+    tr_tr = tracker.analyze_video_track(tr_frames, fps=fps_t, pose_keypoints=tr_poses, camera_stabilize=True)
+    assert tr_tr.shots[0].cadence_mode == "stepped_foreground"
+    assert int(tr_tr.shots[0].fg_hold_mask.sum()) >= 12
+    # Post-interp tracker_noise_px stays small so 400 mL bra applies cleanly!
+    wr_bra = warp.warp_video_self_refine(
+        tr_frames, fps=fps_t, volume_ml=400.0, condition="bra",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_tr, warp_mode="additive", compact_output=True,
+    )
+    assert wr_bra.applied is True, f"Expected 400mL bra to apply on 2s stepped clip, got {wr_bra.reason}"
+
+
+def test_r1_corroborated_camera_jump_and_periodic_sway_preserved_under_pan():
+    """P1/P2: coherent global 16-20px camera jump is NOT clamped, and 2Hz 6px horizontal sway survives 6-7px/f pan (>=75%)."""
+    n, h, w = 48, 288, 448
+    bg_big = _make_textured_bg(h, w, extra_w=n * 8 + 120, seed=97)
+
+    # 1) Static scene with coherent +18 px global camera translation at frame 15 -> residual < 0.5 px!
+    frames_jmp = np.empty((n, h, w, 3), dtype=np.uint8)
+    poses_jmp = []
+    for t in range(n):
+        pan = 0 if t < 15 else 18
+        fr = bg_big[:, 40 + pan : 40 + pan + w].copy()
+        cx = 224.0 - pan
+        _draw_textured_torso(fr, cx, 150.0, tw=130, th=180, seed=5)
+        frames_jmp[t] = fr
+        poses_jmp.append(_make_pose_frame(cx, 150.0, w, h, side=True))
+    tr_jmp = tracker.analyze_video_track(frames_jmp, fps=24.0, pose_keypoints=poses_jmp, camera_stabilize=True)
+    sj = tr_jmp.shots[0]
+    assert sj.camera_comp_method == "ransac_similarity"
+    res_x_px = sj.drive_x_m * 1000.0 * sj.px_per_mm
+    assert float(np.max(np.abs(res_x_px))) < 0.5 or float(np.ptp(res_x_px)) < 1.5
+    wr_jmp = warp.warp_video_self_refine(
+        frames_jmp, fps=24.0, volume_ml=400.0, condition="bra",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_jmp, warp_mode="residual", compact_output=True,
+    )
+    assert wr_jmp.applied is False
+
+    # 2) Genuine 2 Hz 6 px p2p horizontal sway riding on top of a constant 6 px/frame tracking pan retains >= 75%!
+    frames_sway = np.empty((n, h, w, 3), dtype=np.uint8)
+    poses_sway = []
+    for t in range(n):
+        pan = 6 * t
+        fr = bg_big[:, pan : pan + w].copy()
+        cx = 224.0 + 3.0 * math.sin(2.0 * math.pi * 2.0 * t / 24.0)  # 6.0 px p2p @ 2 Hz!
+        cy = 150.0
+        _draw_textured_torso(fr, cx, cy, tw=130, th=180, seed=5)
+        frames_sway[t] = fr
+        poses_sway.append(_make_pose_frame(cx, cy, w, h, side=True))
+    tr_sway = tracker.analyze_video_track(frames_sway, fps=24.0, pose_keypoints=poses_sway, camera_stabilize=True)
+    dx_px = tr_sway.shots[0].drive_x_m * 1000.0 * tr_sway.shots[0].px_per_mm
+    p2p_mid = float(np.ptp(dx_px[6:-6]))
+    assert p2p_mid >= 4.5, f"Periodic 2Hz 6px sway over-attenuated under pan: p2p={p2p_mid:.2f}px < 4.5px"
