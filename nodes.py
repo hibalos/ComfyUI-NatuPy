@@ -115,7 +115,9 @@ def _mask_to_numpy(mask: Any) -> np.ndarray | None:
         arr = raw.astype(np.float32, copy=False)
     if is_u8 and arr.size > 0 and float(arr.max()) > 1.0:
         arr = arr * np.float32(1.0 / 255.0)
-    return np.clip(arr, 0.0, 1.0).astype(np.float32, copy=False)
+    # Preserve non-finite values (+inf, -inf, NaN) instead of clipping ±inf to [0, 1]
+    # so downstream matte health checks always fail closed.
+    return np.where(np.isfinite(arr), np.clip(arr, 0.0, 1.0), arr).astype(np.float32, copy=False)
 
 
 def _numpy_to_images(arr: np.ndarray) -> Any:

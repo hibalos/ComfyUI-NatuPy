@@ -344,8 +344,8 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
         dy = int(round(12.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))))
         _draw_side_avatar(canvas, 170.0, 125.0 + dy, facing="right")
         ax0 = 194 + int(round(4.0 * math.sin(f * 0.5)))
-        cv2.rectangle(canvas, (ax0, 198 + dy), (ax0 + 16, 240 + dy), (30, 220, 60), -1)
-        ext_occ[f, 198 + dy : 240 + dy, ax0 : ax0 + 16] = 1.0
+        cv2.rectangle(canvas, (ax0, 186 + dy), (ax0 + 16, 228 + dy), (30, 220, 60), -1)
+        ext_occ[f, 186 + dy : 228 + dy, ax0 : ax0 + 16] = 1.0
         frames[f] = canvas.astype(np.float32) / 255.0
 
         base_kp = {
@@ -358,8 +358,8 @@ def test_gate7_occlusion_preserves_occluder_pixels_both_paths_and_external_matte
         }
         poses_clean.append(_pose_dict_18(w, h, [base_kp]))
         cap_kp = dict(base_kp)
-        cap_kp[3] = (ax0 + 8, 210 + dy, 0.9)
-        cap_kp[4] = (ax0 + 8, 242 + dy, 0.9)
+        cap_kp[3] = (ax0 + 8, 198 + dy, 0.9)
+        cap_kp[4] = (ax0 + 8, 230 + dy, 0.9)
         poses_capsule.append(_pose_dict_18(w, h, [cap_kp]))
 
     # Path A: External occlusion matte -> Normalized Convolution + paste original occluder back

@@ -18,6 +18,7 @@ from ..temporal.pipeline import BG_LOCK_MODES, TrackAnalysisResult, analyze_vide
 from .bg_lock import alpha_roi_to_full_mask
 from .pipeline import (
     WarpResult,
+    _check_strict_advisor_coverage,
     _enforce_advisor_on_sim,
     _native_person_matte_from_full_mask,
     _passthrough_result,
@@ -107,9 +108,11 @@ def warp_still_image_canvas(
         return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: matte_non_finite")
 
     supplied_track = track is not None and track.height == h and track.width == w and track.frames >= 1
+    pre_track = track if supplied_track else None
+    did_retrack = False
     if supplied_track:
         assert track is not None
-        tr, _, tt_err = _validate_or_retrack_target(
+        tr, reused_track, tt_err = _validate_or_retrack_target(
             track,
             target_track,
             arr=ref_batch,
@@ -131,6 +134,7 @@ def warp_still_image_canvas(
         )
         if tt_err is not None or tr is None:
             return _passthrough_result(ref_batch, tt_err or "SKIPPED_INVALID_TARGET_TRACK")
+        did_retrack = not reused_track
     else:
         tr = analyze_video_track(
             ref_batch,
@@ -154,6 +158,21 @@ def warp_still_image_canvas(
         )
     if not tr.has_eligible_subject:
         return _passthrough_result(ref_batch, tr.reason, {"track": tr.to_summary_dict()})
+
+    strict_cov_err = _check_strict_advisor_coverage(
+        tr,
+        eff_advice,
+        want_all_people=False,
+        min_shot_len=1,
+        retracked=did_retrack,
+        pre_track=pre_track,
+    )
+    if strict_cov_err is not None:
+        return _passthrough_result(
+            ref_batch,
+            strict_cov_err,
+            {"advisor": eff_advice.to_dict() if eff_advice else None},
+        )
 
     shot0 = next((s for s in tr.shots if s.start <= 0 < s.end), None)
     if shot0 is None or not shot0.eligible:
@@ -202,7 +221,16 @@ def warp_still_image_canvas(
             cautious_occlusion=adv_cautious_occ,
         )[0]
     )
-    w_still = float(shot.w_track[0]) * float(shot.w_yaw[0]) * float(shot.w_pose[0]) * float(shot.w_visible[0]) * w_occ0
+    eff_w_track = (
+        shot.w_track_no_matte
+        if (
+            bg_lock_mode == "off"
+            and getattr(shot, "w_track_no_matte", None) is not None
+            and len(shot.w_track_no_matte) > 0
+        )
+        else shot.w_track
+    )
+    w_still = float(eff_w_track[0]) * float(shot.w_yaw[0]) * float(shot.w_pose[0]) * float(shot.w_visible[0]) * w_occ0
     if w_still <= 1e-6:
         return _passthrough_result(
             ref_batch,

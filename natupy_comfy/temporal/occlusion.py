@@ -327,10 +327,11 @@ def normalize_external_occlusion_mask(mask: np.ndarray | None, b: int, h: int, w
         raise ValueError(f"Expected occlusion_mask shape (B, H, W) or (H, W), got {m.shape}.")
     if m.shape[0] == 1 and b > 1:
         m = np.repeat(m, b, axis=0)
-    elif m.shape[0] < b:
-        m = np.concatenate([m, np.repeat(m[-1:], b - m.shape[0], axis=0)], axis=0)
-    elif m.shape[0] > b:
-        m = m[:b]
+    elif m.shape[0] != b:
+        raise ValueError(
+            f"occlusion_mask batch length ({m.shape[0]}) does not match video frame count ({b}); "
+            "expected singleton (1 frame or 2D) or exact match B."
+        )
     if m.shape[1] != h or m.shape[2] != w:
         out = np.empty((b, h, w), dtype=np.float32)
         for t in range(b):

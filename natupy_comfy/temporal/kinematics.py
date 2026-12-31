@@ -120,7 +120,8 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
     if spine_h > 25.0:
         ppm = float(np.clip(spine_h / 440.0, 0.15, 4.0))
     elif head_neck > 10.0:
-        ppm = float(np.clip(head_neck / 155.0, 0.15, 4.0))
+        # COCO-17 ny is the shoulder-joint midpoint (below OpenPose Neck), ~190 mm below nose.
+        ppm = float(np.clip(head_neck / 190.0, 0.15, 4.0))
     elif has_l_sh and has_r_sh and abs(l_sh[0] - r_sh[0]) > 25.0:
         ppm = float(np.clip(abs(l_sh[0] - r_sh[0]) / 320.0, 0.15, 4.0))
     else:
@@ -173,7 +174,9 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
                 w_pose = min(w_pose, float(1.0 - smoothstep(rise_px, 0.0, 16.0 * ppm)))
 
     ax = nx
-    ay = ny + 165.0 * ppm
+    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~134 mm below shoulders, so N3 bust apex
+    # at ym=+14 mm lands at ny + 120 mm across photo/anime front, 3/4, side, and wide shots).
+    ay = ny + 134.0 * ppm
 
     return {
         "has_torso": has_torso,

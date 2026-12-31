@@ -47,7 +47,8 @@ class AlphaROI:
         m = np.asarray(self.mask_f32, dtype=np.float32)
         if m.ndim != 2:
             raise ValueError(f"AlphaROI.mask_f32 must be 2D, got shape {m.shape}.")
-        self.mask_f32 = np.clip(m, 0.0, 1.0)
+        # Preserve non-finite values (+inf, -inf, NaN) instead of clipping ±inf to [0, 1].
+        self.mask_f32 = np.where(np.isfinite(m), np.clip(m, 0.0, 1.0), m).astype(np.float32, copy=False)
 
     def shifted(self, dx: int, dy: int) -> "AlphaROI":
         return AlphaROI(
@@ -129,7 +130,14 @@ def person_matte_from_full_mask(
     """
     import cv2
 
-    h, w = mask_hw.shape[:2]
+    full_arr = np.asarray(mask_hw)
+    full_f32 = full_arr.astype(np.float32, copy=False)
+    has_non_finite = (
+        full_arr.size > 0
+        and np.issubdtype(full_arr.dtype, np.floating)
+        and (not bool(np.all(np.isfinite(full_arr))) or not bool(np.all(np.isfinite(full_f32))))
+    )
+    h, w = full_f32.shape[:2]
     bx0, by0, bx1, by1 = bbox_xyxy
     bw = max(32.0, float(bx1 - bx0))
     bh = max(32.0, float(by1 - by0))
@@ -142,9 +150,30 @@ def person_matte_from_full_mask(
     y1 = min(h, int(round(cy + 0.5 * pad_h)))
     if x1 - x0 < 4 or y1 - y0 < 4:
         return None
-    crop = np.clip(np.asarray(mask_hw[y0:y1, x0:x1], dtype=np.float32), 0.0, 1.0)
-    ch, cw = crop.shape[:2]
-    if not (is_external or preserve_native_res) and max(ch, cw) > max_side:
+    raw_crop = full_f32[y0:y1, x0:x1]
+    ch, cw = raw_crop.shape[:2]
+    needs_resize = not (is_external or preserve_native_res) and max(ch, cw) > max_side
+    if has_non_finite or not bool(np.all(np.isfinite(raw_crop))):
+        if needs_resize:
+            scale = max_side / float(max(ch, cw))
+            nw = max(8, int(round(cw * scale)))
+            nh = max(8, int(round(ch * scale)))
+            finite_crop = np.isfinite(raw_crop)
+            safe_crop = np.where(finite_crop, np.clip(raw_crop, 0.0, 1.0), np.float32(0.0))
+            crop = cv2.resize(safe_crop, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
+            if not bool(finite_crop.all()):
+                bad_rs = cv2.resize((~finite_crop).astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
+                crop[bad_rs] = np.nan
+            if bool(np.all(np.isfinite(crop))):
+                crop[0, 0] = np.nan
+        else:
+            crop = np.where(np.isfinite(raw_crop), np.clip(raw_crop, 0.0, 1.0), raw_crop).astype(np.float32, copy=True)
+            if bool(np.all(np.isfinite(crop))):
+                crop[0, 0] = np.nan
+        return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop, is_external=bool(is_external))
+
+    crop = np.clip(raw_crop, 0.0, 1.0).astype(np.float32, copy=False)
+    if needs_resize:
         scale = max_side / float(max(ch, cw))
         nw = max(8, int(round(cw * scale)))
         nh = max(8, int(round(ch * scale)))
@@ -158,7 +187,11 @@ def normalize_external_person_mask(
     h: int,
     w: int,
 ) -> np.ndarray | None:
-    """Normalize external person_mask ([B,H,W] or [H,W] float/uint8/bool) to (B, H, W) float32 [0, 1]."""
+    """Normalize external person_mask ([B,H,W] or [H,W] float/uint8/bool) to (B, H, W) float32 [0, 1].
+
+    Preserves non-finite values (+inf, -inf, NaN) without clipping ±inf or letting cv2.resize
+    erase them so downstream matte health checks always fail closed.
+    """
     import cv2
 
     if mask is None:
@@ -188,6 +221,18 @@ def normalize_external_person_mask(
     if m.shape[1] != h or m.shape[2] != w:
         out = np.empty((b, h, w), dtype=np.float32)
         for t in range(b):
-            out[t] = cv2.resize(m[t], (w, h), interpolation=cv2.INTER_LINEAR)
-        m = out
-    return np.clip(m, 0.0, 1.0)
+            mt = m[t]
+            finite_t = np.isfinite(mt)
+            if bool(finite_t.all()):
+                clipped_mt = np.clip(mt, 0.0, 1.0)
+                out[t] = np.clip(cv2.resize(clipped_mt, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+            else:
+                safe_mt = np.where(finite_t, np.clip(mt, 0.0, 1.0), np.float32(0.0))
+                resized = cv2.resize(safe_mt, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32, copy=False)
+                bad_rs = cv2.resize((~finite_t).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                resized[bad_rs] = np.nan
+                if bool(np.all(np.isfinite(resized))):
+                    resized[0, 0] = np.nan
+                out[t] = resized
+        return out
+    return np.where(np.isfinite(m), np.clip(m, 0.0, 1.0), m).astype(np.float32, copy=False)

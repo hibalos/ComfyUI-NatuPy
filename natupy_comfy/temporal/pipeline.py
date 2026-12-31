@@ -123,6 +123,9 @@ class ShotTrack:
     matte_collapse_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     crossing_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
     fail_closed_reasons: list[str] = field(default_factory=list)
+    observed_frame_indices: tuple[int, ...] = ()
+    all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] = field(default_factory=dict)
+    w_track_no_matte: np.ndarray | None = None
 
     @property
     def length(self) -> int:
@@ -288,6 +291,7 @@ def _build_track_from_obs(
     valid_obs: list[PersonObs],
     other_tracks: list[list[PersonObs]],
     all_people_boxes: list[list[tuple[float, float, float, float]]],
+    all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] | None = None,
     person_count: int,
     selected_tid: int,
     detected_people_f0: list[dict[str, Any]],
@@ -970,7 +974,12 @@ def _build_track_from_obs(
         for t in range(n):
             obs_t = selected_obs[t]
             bb = obs_t.bbox if obs_t is not None else manual_chest_bbox(anchor_x[t], anchor_y[t], px_per_mm, w, h)
-            person_mattes[t] = person_matte_from_full_mask(ext_person_shot[t], bb)
+            person_mattes[t] = person_matte_from_full_mask(
+                ext_person_shot[t],
+                bb,
+                is_external=True,
+                preserve_native_res=True,
+            )
     elif matte_required:
         last_valid_matte: tuple[AlphaROI, float, float] | None = None
         for t in range(n):
@@ -1126,6 +1135,24 @@ def _build_track_from_obs(
         manual_lost_flags=manual_lost_flags if manual_loss_guard else None,
         is_single_frame_pose=is_single_frame_pose,
     )
+    if matte_required and bool(np.any(matte_collapse_flags)):
+        w_track_no_matte, _, _, _ = compute_fail_closed_w_track(
+            selected_obs=selected_obs,
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+            ppm_series=ppm_series,
+            yaw_rad=yaw_rad,
+            width=w,
+            height=h,
+            det_method=det_method,
+            matte_required=False,
+            person_mattes=None,
+            crossing_flags=crossing_flags,
+            manual_lost_flags=manual_lost_flags if manual_loss_guard else None,
+            is_single_frame_pose=is_single_frame_pose,
+        )
+    else:
+        w_track_no_matte = None
     manual_tracking_lost_frames = int(np.sum(w_track <= 0.05)) if manual_loss_guard else 0
 
     if float(np.max(w_yaw_arr)) < 0.05:
@@ -1147,6 +1174,13 @@ def _build_track_from_obs(
     pose_list: list[dict[str, tuple[float, float, float]] | None] = [
         (o.keypoints if o is not None and o.keypoints else None) for o in selected_obs
     ]
+
+    observed_frame_indices = tuple(sorted({st + int(o.frame_idx) for o in valid_obs if 0 <= int(o.frame_idx) < n}))
+    boxes_by_frame_copy = (
+        {gf: list(boxes) for gf, boxes in all_people_boxes_by_frame.items()}
+        if all_people_boxes_by_frame
+        else {}
+    )
 
     shot = ShotTrack(
         start=st,
@@ -1188,6 +1222,9 @@ def _build_track_from_obs(
         matte_collapse_flags=matte_collapse_flags,
         crossing_flags=crossing_out,
         fail_closed_reasons=fc_reasons,
+        observed_frame_indices=observed_frame_indices,
+        all_people_boxes_by_frame=boxes_by_frame_copy,
+        w_track_no_matte=w_track_no_matte,
         detected_people_f0=detected_people_f0
         if detected_people_f0
         else [
@@ -1198,6 +1235,7 @@ def _build_track_from_obs(
                 "view_angle": rep_view,
                 "px_per_mm": round(float(px_per_mm), 3),
                 "has_torso_anchor": True,
+                "persistent": True,
             }
         ],
     )
@@ -1276,19 +1314,60 @@ def _analyze_single_shot(
         is_manual=is_manual,
     )
 
-    if not tracks:
-        if len(safety_tracks) >= 2 and target_track < 0 and not analyze_all_people:
-            det_method_s = safety_tracks[0][0].method
+    # Unified canonical track ID namespace across safety_tracks, detected_people_f0, target_track & sub_tracks
+    canonical_tracks = safety_tracks
+    persistent_obj_ids = {id(tr) for tr in tracks}
+    persistent_ids: set[int] = {
+        cid for cid, tr in enumerate(canonical_tracks) if id(tr) in persistent_obj_ids
+    }
+    person_count = len(canonical_tracks)
+    det_people_f0 = summarize_detected_people(canonical_tracks)
+    for rec in det_people_f0:
+        rec["persistent"] = int(rec.get("track_id", -1)) in persistent_ids
+
+    if not persistent_ids:
+        det_method_s = canonical_tracks[0][0].method if canonical_tracks else "onnx_yolox_rtmpose"
+        if target_track >= 0 and canonical_tracks:
+            if target_track >= len(canonical_tracks):
+                return (
+                    _make_ineligible_shot(
+                        st,
+                        en,
+                        f"SKIPPED_TARGET_TRACK_OUT_OF_RANGE: target_track={target_track} out of range (person_count={person_count}).",
+                        det_method_s,
+                        person_count,
+                        target_track,
+                        has_ext_occ,
+                        detected_people_f0=det_people_f0,
+                        bg_lock_mode=bg_lock_mode,
+                    ),
+                    occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+                )
             return (
                 _make_ineligible_shot(
                     st,
                     en,
-                    f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {len(safety_tracks)} people in shot; set target_track >= 0.",
+                    f"SKIPPED_TARGET_TRACK_TRANSIENT: track #{target_track} is transient/non-persistent.",
                     det_method_s,
-                    len(safety_tracks),
+                    person_count,
+                    target_track,
+                    has_ext_occ,
+                    detected_people_f0=det_people_f0,
+                    bg_lock_mode=bg_lock_mode,
+                ),
+                occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+            )
+        if person_count >= 2 and target_track < 0 and not analyze_all_people:
+            return (
+                _make_ineligible_shot(
+                    st,
+                    en,
+                    f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} people in shot; set target_track >= 0.",
+                    det_method_s,
+                    person_count,
                     -1,
                     has_ext_occ,
-                    detected_people_f0=summarize_detected_people(safety_tracks),
+                    detected_people_f0=det_people_f0,
                     bg_lock_mode=bg_lock_mode,
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
@@ -1298,28 +1377,7 @@ def _analyze_single_shot(
                 st,
                 en,
                 "SKIPPED_TRANSIENT_DETECTION: detections persisted < 3 frames.",
-                "onnx_yolox_rtmpose",
-                0,
-                target_track,
-                has_ext_occ,
-                bg_lock_mode=bg_lock_mode,
-            ),
-            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
-        )
-
-    # Separate torso-anchored tracks vs partial face-only observations (partial still counts for multi-person fail-closed!)
-    torso_tracks = [tr for tr in tracks if any(o.has_torso_anchor for o in tr)]
-    person_count = max(len(tracks), len(safety_tracks))
-    det_people_f0 = summarize_detected_people(safety_tracks if len(safety_tracks) > len(tracks) else tracks)
-    det_method = tracks[0][0].method
-
-    if not torso_tracks:
-        return (
-            _make_ineligible_shot(
-                st,
-                en,
-                "SKIPPED_NO_UPPER_BODY_KEYPOINTS: detected person lacks shoulder/neck keypoints.",
-                det_method,
+                det_method_s,
                 person_count,
                 target_track,
                 has_ext_occ,
@@ -1329,25 +1387,13 @@ def _analyze_single_shot(
             occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
         )
 
-    # Multi-person fail-closed gating
-    if person_count > 1 and target_track < 0 and not analyze_all_people:
-        return (
-            _make_ineligible_shot(
-                st,
-                en,
-                f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} people in shot; set target_track >= 0.",
-                det_method,
-                person_count,
-                -1,
-                has_ext_occ,
-                detected_people_f0=det_people_f0,
-                bg_lock_mode=bg_lock_mode,
-            ),
-            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
-        )
+    # Separate torso-anchored persistent tracks vs partial face-only observations (partial still counts for multi-person fail-closed!)
+    sorted_persistent_ids = sorted(persistent_ids)
+    torso_track_ids = [cid for cid in sorted_persistent_ids if any(o.has_torso_anchor for o in canonical_tracks[cid])]
+    det_method = canonical_tracks[sorted_persistent_ids[0]][0].method
 
     if target_track >= 0:
-        if target_track >= person_count:
+        if target_track >= len(canonical_tracks):
             return (
                 _make_ineligible_shot(
                     st,
@@ -1362,7 +1408,22 @@ def _analyze_single_shot(
                 ),
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
-        chosen_tr = [o for o in tracks[target_track] if o.has_torso_anchor]
+        if target_track not in persistent_ids:
+            return (
+                _make_ineligible_shot(
+                    st,
+                    en,
+                    f"SKIPPED_TARGET_TRACK_TRANSIENT: track #{target_track} is transient/non-persistent.",
+                    det_method,
+                    person_count,
+                    target_track,
+                    has_ext_occ,
+                    detected_people_f0=det_people_f0,
+                    bg_lock_mode=bg_lock_mode,
+                ),
+                occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+            )
+        chosen_tr = [o for o in canonical_tracks[target_track] if o.has_torso_anchor]
         if not chosen_tr:
             return (
                 _make_ineligible_shot(
@@ -1379,16 +1440,59 @@ def _analyze_single_shot(
                 occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
             )
         selected_indices = [(target_track, chosen_tr)]
+    elif not torso_track_ids:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                "SKIPPED_NO_UPPER_BODY_KEYPOINTS: detected person lacks shoulder/neck keypoints.",
+                det_method,
+                person_count,
+                target_track,
+                has_ext_occ,
+                detected_people_f0=det_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
+    elif person_count > 1 and not analyze_all_people:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} people in shot; set target_track >= 0.",
+                det_method,
+                person_count,
+                -1,
+                has_ext_occ,
+                detected_people_f0=det_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
     elif analyze_all_people:
         selected_indices = [
-            (tid, [o for o in tr if o.has_torso_anchor])
-            for tid, tr in enumerate(tracks)
-            if any(o.has_torso_anchor for o in tr)
+            (cid, [o for o in canonical_tracks[cid] if o.has_torso_anchor])
+            for cid in torso_track_ids
         ]
     else:
         # Single-person auto
-        tid0 = next(i for i, tr in enumerate(tracks) if any(o.has_torso_anchor for o in tr))
-        selected_indices = [(tid0, [o for o in tracks[tid0] if o.has_torso_anchor])]
+        tid0 = torso_track_ids[0]
+        selected_indices = [(tid0, [o for o in canonical_tracks[tid0] if o.has_torso_anchor])]
+
+    # Populate global-frame bounding boxes for ALL canonical tracks on multi-person shots (for advisor union-crop).
+    all_people_boxes_by_frame: dict[int, list[tuple[int, float, float, float, float]]] = {}
+    if person_count > 1:
+        for cid, tr in enumerate(canonical_tracks):
+            for o in tr:
+                if 0 <= o.frame_idx < n:
+                    gf = st + int(o.frame_idx)
+                    bx0_c, by0_c, bx1_c, by1_c = o.bbox
+                    all_people_boxes_by_frame.setdefault(gf, []).append(
+                        (cid, float(bx0_c), float(by0_c), float(bx1_c), float(by1_c))
+                    )
+        for boxes_gf in all_people_boxes_by_frame.values():
+            boxes_gf.sort(key=lambda item: item[0])
 
     # Precompute downscaled grayscale sequence ONCE per shot (shared across sub-tracks in multi-person mode!)
     max_side = max(h, w)
@@ -1407,10 +1511,11 @@ def _analyze_single_shot(
     primary_shot: ShotTrack | None = None
     last_occ = occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8)
     multi_sel = len(selected_indices) > 1
+    wrap_multi = multi_sel or (analyze_all_people and person_count > 1)
 
     for idx_sel, (tid, tr_obs) in enumerate(selected_indices):
-        orig_tr = tracks[tid]
-        others = [tr for tr in safety_tracks if tr is not orig_tr]
+        orig_tr = canonical_tracks[tid]
+        others = [tr for tr in canonical_tracks if tr is not orig_tr]
         if idx_sel == 0:
             sub_occ_out = occ_out
             sub_sparse = sparse_occ
@@ -1437,6 +1542,7 @@ def _analyze_single_shot(
             valid_obs=tr_obs,
             other_tracks=others,
             all_people_boxes=all_people_boxes,
+            all_people_boxes_by_frame=all_people_boxes_by_frame,
             person_count=person_count,
             selected_tid=tid,
             detected_people_f0=det_people_f0,
@@ -1479,7 +1585,7 @@ def _analyze_single_shot(
             primary_shot = s_t
 
     grays_s.clear()
-    if not multi_sel:
+    if not wrap_multi:
         return (sub_tracks[0], last_occ)
 
     agg_selected = -1 if (target_track < 0 and analyze_all_people) else (
@@ -1498,10 +1604,12 @@ def _analyze_single_shot(
             bg_lock_mode=bg_lock_mode,
         )
         out_inel.sub_tracks = sub_tracks
+        out_inel.all_people_boxes_by_frame = {gf: list(boxes) for gf, boxes in all_people_boxes_by_frame.items()}
         return (out_inel, last_occ)
 
     # Construct a SEPARATE aggregate ShotTrack shell so sub_tracks keep their exact canonical track_id >= 0!
     n_elig = sum(1 for s in sub_tracks if s.eligible)
+    obs_union = tuple(sorted({gf for s_sub in sub_tracks if s_sub.eligible for gf in s_sub.observed_frame_indices}))
     agg_shot = ShotTrack(
         start=primary_shot.start,
         end=primary_shot.end,
@@ -1544,6 +1652,11 @@ def _analyze_single_shot(
         matte_collapse_flags=primary_shot.matte_collapse_flags.copy(),
         crossing_flags=primary_shot.crossing_flags.copy(),
         fail_closed_reasons=list(primary_shot.fail_closed_reasons),
+        observed_frame_indices=obs_union,
+        all_people_boxes_by_frame={gf: list(boxes) for gf, boxes in all_people_boxes_by_frame.items()},
+        w_track_no_matte=(
+            primary_shot.w_track_no_matte.copy() if primary_shot.w_track_no_matte is not None else None
+        ),
     )
     return (agg_shot, last_occ)
 

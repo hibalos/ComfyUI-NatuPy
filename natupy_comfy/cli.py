@@ -254,8 +254,14 @@ def _load_occlusion_mask(
     height: int,
     width: int,
     start_frame: int = 0,
+    allow_longer: bool = False,
 ) -> np.ndarray:
-    """Load an external grayscale occlusion/person mask (image or video) aligned to (B, H, W) float32 [0, 1]."""
+    """Load an external grayscale occlusion/person mask (image or video) aligned to (B, H, W) float32 [0, 1].
+
+    Permits a single image, a singleton (1-frame) mask video broadcast to `num_frames`, or a mask video
+    matching `num_frames` (when `allow_longer=True`, reads the exact slice starting at `start_frame`).
+    Mismatched multi-frame mask videos raise ValueError instead of silently padding with the last frame.
+    """
     if not mask_path.is_file():
         raise FileNotFoundError(f"Occlusion mask file not found: {mask_path}")
 
@@ -274,6 +280,7 @@ def _load_occlusion_mask(
         raise ValueError(f"Failed to open occlusion mask video: {mask_path}")
     raw_frames: list[np.ndarray | None] = []
     global_max = 0
+    has_extra_frame = False
     try:
         if start_frame > 0:
             cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
@@ -286,15 +293,30 @@ def _load_occlusion_mask(
             if g_max > global_max:
                 global_max = g_max
             raw_frames.append(g)
+        if len(raw_frames) == num_frames and not allow_longer:
+            ok_extra, bgr_extra = cap.read()
+            if ok_extra and bgr_extra is not None:
+                has_extra_frame = True
     finally:
         cap.release()
 
     if not raw_frames:
         raise ValueError(f"No readable frames in occlusion mask video: {mask_path}")
 
+    n_read = len(raw_frames)
+    if n_read != 1 and n_read != num_frames:
+        raise ValueError(
+            f"Mask video {mask_path} has {n_read} readable frame(s) from start_frame={start_frame}, "
+            f"expected 1 (singleton) or {num_frames} frames."
+        )
+    if has_extra_frame:
+        raise ValueError(
+            f"Mask video {mask_path} has more than {num_frames} readable frames from start_frame={start_frame}; "
+            f"expected 1 (singleton) or exactly {num_frames} frames for an untrimmed clip."
+        )
+
     is_binary_u8 = global_max <= 1
     out = np.empty((num_frames, height, width), dtype=np.float32)
-    n_read = len(raw_frames)
     for i in range(n_read):
         g_i = raw_frames[i]
         assert g_i is not None
@@ -303,8 +325,8 @@ def _load_occlusion_mask(
             f_i = cv2.resize(f_i, (width, height), interpolation=cv2.INTER_LINEAR)
         out[i] = np.clip(f_i, 0.0, 1.0)
         raw_frames[i] = None
-    for i in range(n_read, num_frames):
-        out[i] = out[n_read - 1]
+    if n_read == 1 and num_frames > 1:
+        out[1:] = out[0]
     return out
 
 
@@ -1075,6 +1097,7 @@ def render_guided_verification_frames(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="natupy-warp",
+        allow_abbrev=False,
         description=(
             "Standalone CPU CLI for ComfyUI-NatuPy (adult AI/CG characters only; no ComfyUI or PyTorch required). "
             "Apply FEM-fitted NatuPy secondary chest physics to MP4 videos or still images, inspect #0/#1 multi-person "
@@ -1417,6 +1440,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     fps_changed = (not is_still) and (float(args.fps) > 0.0) and (abs(fps - src_fps) > 0.05)
 
     b, h, w, _ = frames_u8.shape
+    model_dir_arg = str(args.model_dir).strip() or None
+    offline_arg = bool(args.offline)
+    bg_lock_mode_arg = str(args.bg_lock_mode)
+    mask_allow_longer = (not is_still) and (
+        args.end_frame is not None or (int(args.max_frames) > 0 and b >= int(args.max_frames))
+    )
+
     occ_mask: np.ndarray | None = None
     if args.occlusion_mask:
         try:
@@ -1426,13 +1456,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 height=h,
                 width=w,
                 start_frame=int(args.start_frame),
+                allow_longer=mask_allow_longer,
             )
         except (FileNotFoundError, ValueError, OSError) as exc:
             print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
             return 2
 
     person_mask: np.ndarray | None = None
-    if args.person_mask:
+    if args.person_mask and bg_lock_mode_arg != "off":
         try:
             person_mask = _load_occlusion_mask(
                 Path(args.person_mask),
@@ -1440,14 +1471,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 height=h,
                 width=w,
                 start_frame=int(args.start_frame),
+                allow_longer=mask_allow_longer,
             )
         except (FileNotFoundError, ValueError, OSError) as exc:
             print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
             return 2
-
-    model_dir_arg = str(args.model_dir).strip() or None
-    offline_arg = bool(args.offline)
-    bg_lock_mode_arg = str(args.bg_lock_mode)
 
     # ---- Mode 2: Read-only multi-person / shot inspection (`--inspect`) ----
     if args.inspect:

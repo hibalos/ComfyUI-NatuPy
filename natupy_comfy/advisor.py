@@ -57,6 +57,7 @@ class ShotAdvice:
     end_frame: int = 0
     person_count: int = 0
     inspected_track_ids: tuple[int, ...] = ()
+    inspected_anchors: tuple[tuple[int, float, float], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,6 +68,9 @@ class ShotAdvice:
             "end_frame": int(self.end_frame),
             "person_count": int(self.person_count),
             "inspected_track_ids": [int(t) for t in self.inspected_track_ids],
+            "inspected_anchors": [
+                [int(cid), float(ax), float(ay)] for cid, ax, ay in self.inspected_anchors
+            ],
             "available": bool(self.available),
             "status": self.status,
             "allow": bool(self.allow),
@@ -148,23 +152,234 @@ def _strict_uninspected_track_advice(status: str = "SKIPPED_UPSTREAM_INELIGIBLE_
     )
 
 
-def _inspected_track_ids_for_shot(shot: ShotTrack | None) -> tuple[int, ...]:
-    """Return sorted track IDs actually tracked for a shot (for downstream coverage verification)."""
+def _canonical_track_id(track_obj: Any) -> int:
+    """Return canonical non-negative track_id without coercing -1 to 0."""
+    if track_obj is None:
+        return -1
+    raw_tid = getattr(track_obj, "track_id", None)
+    if isinstance(raw_tid, (int, np.integer)) and not isinstance(raw_tid, (bool, np.bool_)) and int(raw_tid) >= 0:
+        return int(raw_tid)
+    raw_sel = getattr(track_obj, "selected_track", -1)
+    if isinstance(raw_sel, (int, np.integer)) and not isinstance(raw_sel, (bool, np.bool_)) and int(raw_sel) >= 0:
+        return int(raw_sel)
+    return -1
+
+
+def _resolve_track_bounds(track_obj: Any, shot: ShotTrack | None) -> tuple[int, int, int]:
+    """Return (array_base_start, clip_lo, clip_hi) global frame bounds for a track within a shot."""
+    s_st = 0
+    s_en = 0
+    if shot is not None:
+        s_st = int(getattr(shot, "start", 0))
+        s_en = int(getattr(shot, "end", 0))
+        if s_en <= s_st:
+            alt_st = int(getattr(shot, "start_frame", 0) or 0)
+            alt_en = int(getattr(shot, "end_frame", 0) or 0)
+            if alt_en > alt_st:
+                s_st, s_en = alt_st, alt_en
+    if track_obj is None or track_obj is shot:
+        return (s_st, s_st, s_en)
+    t_st = int(getattr(track_obj, "start", s_st))
+    t_en = int(getattr(track_obj, "end", s_en))
+    if t_en <= t_st:
+        alt_st = int(getattr(track_obj, "start_frame", s_st) or s_st)
+        alt_en = int(getattr(track_obj, "end_frame", s_en) or s_en)
+        if alt_en > alt_st:
+            t_st, t_en = alt_st, alt_en
+    if s_en > s_st and t_en > t_st:
+        return (t_st, max(s_st, t_st), min(s_en, t_en))
+    if t_en > t_st:
+        return (t_st, t_st, t_en)
+    return (s_st, s_st, s_en)
+
+
+def _pose_entry_has_valid_kpt(entry: Any) -> bool:
+    """Return True if a pose_per_frame entry contains at least one finite keypoint with conf > 0."""
+    if entry is None:
+        return False
+    if isinstance(entry, dict):
+        for val in entry.values():
+            if isinstance(val, (list, tuple)) and len(val) >= 3:
+                x, y, c = _finite_float(val[0]), _finite_float(val[1]), _finite_float(val[2])
+                if x is not None and y is not None and c is not None and c > 0.0:
+                    return True
+            elif isinstance(val, np.ndarray) and val.ndim == 1 and val.size >= 3:
+                x, y, c = _finite_float(val[0]), _finite_float(val[1]), _finite_float(val[2])
+                if x is not None and y is not None and c is not None and c > 0.0:
+                    return True
+        return False
+    if isinstance(entry, np.ndarray):
+        if entry.size == 0:
+            return False
+        if entry.ndim == 2 and entry.shape[1] >= 3:
+            return bool(
+                np.any(
+                    np.isfinite(entry[:, 0])
+                    & np.isfinite(entry[:, 1])
+                    & np.isfinite(entry[:, 2])
+                    & (entry[:, 2] > 0.0)
+                )
+            )
+        if entry.ndim == 1 and entry.size >= 3 and entry.size % 3 == 0:
+            triples = entry.reshape(-1, 3)
+            return bool(
+                np.any(
+                    np.isfinite(triples[:, 0])
+                    & np.isfinite(triples[:, 1])
+                    & np.isfinite(triples[:, 2])
+                    & (triples[:, 2] > 0.0)
+                )
+            )
+        return False
+    if isinstance(entry, (list, tuple)):
+        for val in entry:
+            if isinstance(val, (list, tuple, np.ndarray)) and len(val) >= 3:
+                x, y, c = _finite_float(val[0]), _finite_float(val[1]), _finite_float(val[2])
+                if x is not None and y is not None and c is not None and c > 0.0:
+                    return True
+        return False
+    return False
+
+
+def _observed_frames_for_track(track_obj: Any, shot: ShotTrack | None) -> set[int]:
+    """Return exact global frame indices of real (non-interpolated) observations for `track_obj`.
+
+    Priority:
+      1. `track_obj.observed_frame_indices` when non-empty (populated by perception/temporal layers).
+      2. `track_obj.pose_per_frame` when populated (frames with >= 1 finite keypoint having conf > 0).
+      3. Fallback for synthetic mocks lacking both: frames with `w_track[lt] > 0` (or full shot range if empty).
+    """
+    if track_obj is None:
+        return set()
+    arr_st, lo, hi = _resolve_track_bounds(track_obj, shot)
+
+    raw_obs = getattr(track_obj, "observed_frame_indices", None)
+    if raw_obs is not None and not isinstance(raw_obs, (str, bytes)):
+        try:
+            obs_items = list(raw_obs)
+        except TypeError:
+            obs_items = []
+        if obs_items:
+            out: set[int] = set()
+            for v in obs_items:
+                if isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_)):
+                    vi = int(v)
+                    if hi <= lo or (lo <= vi < hi):
+                        out.add(vi)
+            return out
+
+    pose_pf = getattr(track_obj, "pose_per_frame", None)
+    if pose_pf is not None and len(pose_pf) > 0:
+        out_pose: set[int] = set()
+        for lt, entry in enumerate(pose_pf):
+            fid = arr_st + lt
+            if hi > lo and fid >= hi:
+                break
+            if hi > lo and fid < lo:
+                continue
+            if _pose_entry_has_valid_kpt(entry):
+                out_pose.add(fid)
+        return out_pose
+
+    w_track = getattr(track_obj, "w_track", None)
+    if w_track is not None and len(w_track) > 0:
+        out_w: set[int] = set()
+        for lt, wv in enumerate(w_track):
+            fid = arr_st + lt
+            if hi > lo and fid >= hi:
+                break
+            if hi > lo and fid < lo:
+                continue
+            wf = _finite_float(wv)
+            if wf is not None and wf > 0.0:
+                out_w.add(fid)
+        return out_w
+
+    return set(range(lo, hi)) if hi > lo else set()
+
+
+def _eligible_tracks_for_shot(shot: ShotTrack | None) -> list[Any]:
+    """Return eligible sub-tracks for `shot`, or `[shot]` if `sub_tracks` is empty."""
     if shot is None:
-        return ()
-    sub_tracks = getattr(shot, "sub_tracks", None) or ()
+        return []
+    sub_tracks = list(getattr(shot, "sub_tracks", None) or ())
     if sub_tracks:
-        tids = sorted(
-            {
-                int(sub.selected_track)
-                for sub in sub_tracks
-                if bool(getattr(sub, "eligible", False)) and int(getattr(sub, "selected_track", -1)) >= 0
-            }
-        )
-        if tids:
-            return tuple(tids)
-    sel = int(getattr(shot, "selected_track", -1))
-    return (sel,) if sel >= 0 else ()
+        elig_subs = [sub for sub in sub_tracks if bool(getattr(sub, "eligible", False))]
+        if elig_subs:
+            return elig_subs
+        return [shot] if bool(getattr(shot, "eligible", False)) and _canonical_track_id(shot) >= 0 else []
+    return [shot] if bool(getattr(shot, "eligible", False)) else []
+
+
+def _subject_observation_coverage(
+    shot: ShotTrack | None,
+    sampled_frames: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[tuple[int, ...], tuple[tuple[int, float, float], ...], bool]:
+    """Compute observation-verified `(inspected_track_ids, inspected_anchors, has_unobserved_subject)`."""
+    if shot is None:
+        return ((), (), False)
+    sampled_set = {int(f) for f in sampled_frames} if sampled_frames is not None else None
+    elig_tracks = _eligible_tracks_for_shot(shot)
+    if not elig_tracks:
+        return ((), (), False)
+
+    inspected_ids: set[int] = set()
+    anchor_samples: dict[int, tuple[list[float], list[float]]] = {}
+    has_unobserved = False
+
+    for tr_obj in elig_tracks:
+        cid = _canonical_track_id(tr_obj)
+        obs = _observed_frames_for_track(tr_obj, shot)
+        covered = bool(obs & sampled_set) if sampled_set is not None else bool(obs)
+        if not covered:
+            has_unobserved = True
+            continue
+        if cid < 0:
+            continue
+        inspected_ids.add(cid)
+        arr_st, _, _ = _resolve_track_bounds(tr_obj, shot)
+        ax_arr = getattr(tr_obj, "anchor_x_px", ())
+        ay_arr = getattr(tr_obj, "anchor_y_px", ())
+        xs, ys = anchor_samples.setdefault(cid, ([], []))
+        for fid in sorted(obs):
+            lt = fid - arr_st
+            if 0 <= lt < len(ax_arr) and 0 <= lt < len(ay_arr):
+                ax = _finite_float(ax_arr[lt])
+                ay = _finite_float(ay_arr[lt])
+                if ax is not None and ay is not None:
+                    xs.append(ax)
+                    ys.append(ay)
+
+    anchors: list[tuple[int, float, float]] = []
+    for cid in sorted(inspected_ids):
+        xs, ys = anchor_samples.get(cid, ([], []))
+        if xs and ys:
+            anchors.append(
+                (
+                    cid,
+                    float(np.median(np.asarray(xs, dtype=np.float64))),
+                    float(np.median(np.asarray(ys, dtype=np.float64))),
+                )
+            )
+    return (tuple(sorted(inspected_ids)), tuple(anchors), has_unobserved)
+
+
+def _inspected_track_ids_for_shot(
+    shot: ShotTrack | None,
+    sampled_frames: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[int, ...]:
+    """Return sorted canonical track IDs genuinely observed in `sampled_frames`."""
+    tids, _, _ = _subject_observation_coverage(shot, sampled_frames)
+    return tids
+
+
+def _inspected_anchors_for_shot(
+    shot: ShotTrack | None,
+    sampled_frames: set[int] | list[int] | tuple[int, ...] | None = None,
+) -> tuple[tuple[int, float, float], ...]:
+    """Return `(canonical_track_id, median_anchor_x, median_anchor_y)` for genuinely observed subjects."""
+    _, anchors, _ = _subject_observation_coverage(shot, sampled_frames)
+    return anchors
 
 
 def apply_monotonic_advice(
@@ -311,7 +526,47 @@ def select_advisor_frame_indices_by_shot(
         shot = track.shots[s_idx]
         if not _shot_frame_range_valid(b, shot.start, shot.end):
             continue
-        by_shot[s_idx] = _sample_shot_ids(b, shot.start, shot.end)
+        crop_ids, mid_id = _sample_shot_ids(b, shot.start, shot.end)
+        elig_tracks = _eligible_tracks_for_shot(shot)
+        if elig_tracks:
+            st_i, en_i = int(shot.start), int(shot.end)
+            covered_obs_sets: list[set[int]] = []
+            for tr_obj in elig_tracks:
+                obs_valid = sorted(f for f in _observed_frames_for_track(tr_obj, shot) if st_i <= f < en_i and 0 <= f < b)
+                if not obs_valid:
+                    continue
+                obs_set = set(obs_valid)
+                if not (obs_set & (set(crop_ids) | {mid_id})):
+                    rep_fid = obs_valid[len(obs_valid) // 2]
+                    # Prefer replacing a duplicate slot, then a non-boundary interior slot closest to rep_fid
+                    # that does not drop coverage of any already-covered eligible track.
+                    replace_idx: int | None = None
+                    dup_candidates = [
+                        i
+                        for i in range(len(crop_ids))
+                        if crop_ids.count(crop_ids[i]) > 1
+                    ]
+                    if dup_candidates:
+                        replace_idx = min(dup_candidates, key=lambda i: (abs(crop_ids[i] - rep_fid), i))
+                    else:
+                        interior_candidates = [
+                            i
+                            for i in range(1, len(crop_ids) - 1)
+                            if all(
+                                bool(prev_obs & (set(crop_ids[:i] + crop_ids[i + 1 :]) | {mid_id}))
+                                for prev_obs in covered_obs_sets
+                            )
+                        ]
+                        if interior_candidates:
+                            replace_idx = min(interior_candidates, key=lambda i: (abs(crop_ids[i] - rep_fid), i))
+                    if replace_idx is not None:
+                        crop_ids[replace_idx] = rep_fid
+                        crop_ids.sort()
+                    else:
+                        crop_ids.append(rep_fid)
+                        crop_ids.sort()
+                covered_obs_sets.append(obs_set)
+        by_shot[s_idx] = (crop_ids, mid_id)
     return (by_shot, over_budget)
 
 
@@ -337,7 +592,7 @@ def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) ->
     h, w = frame.shape[:2]
     people_count = max(1, int(getattr(shot, "person_count", 1) or 1)) if shot is not None else 1
     if shot is not None and shot.start <= fid < shot.end:
-        lt = fid - shot.start
+        shot_st = int(shot.start)
         sub_tracks = list(getattr(shot, "sub_tracks", None) or ())
         candidates = sub_tracks if sub_tracks else [shot]
         x0s: list[float] = []
@@ -348,6 +603,13 @@ def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) ->
         covered_tids: set[int] = set()
 
         for c_idx, sub in enumerate(candidates):
+            arr_st, lo, hi = _resolve_track_bounds(sub, shot)
+            if hi > lo and not (lo <= fid < hi):
+                continue
+            # For multi-person shots with sub_tracks, require real/active frame presence (do not trust stale anchors).
+            if people_count > 1 and sub_tracks and fid not in _observed_frames_for_track(sub, shot):
+                continue
+            lt = fid - arr_st
             ax_arr = getattr(sub, "anchor_x_px", ())
             ay_arr = getattr(sub, "anchor_y_px", ())
             if not (0 <= lt < len(ax_arr) and 0 <= lt < len(ay_arr)):
@@ -365,18 +627,59 @@ def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) ->
             x1s.append(ax + rad)
             y0s.append(ay - rad * 1.15)
             y1s.append(ay + rad * 0.85)
-            tid = int(getattr(sub, "selected_track", -1))
+            tid = _canonical_track_id(sub)
             if tid >= 0:
                 covered_tids.add(tid)
                 covered_people.add(("tid", tid))
-            else:
+            elif sub_tracks:
                 covered_people.add(("sub", c_idx))
 
-        # When multiple people are present (or sub_tracks do not cover every person), union frame-0 people metadata too.
+        # 1) When multiple people are present, prefer current-frame boxes from `all_people_boxes_by_frame[fid]`.
+        cur_boxes_map = getattr(shot, "all_people_boxes_by_frame", None)
+        cur_boxes = cur_boxes_map.get(fid) if isinstance(cur_boxes_map, dict) else None
+        if people_count > 1 and cur_boxes:
+            for b_idx, entry in enumerate(cur_boxes):
+                cid = -1
+                bx0 = by0 = bx1 = by1 = None
+                if isinstance(entry, (list, tuple)) and len(entry) == 5:
+                    raw_cid = entry[0]
+                    if isinstance(raw_cid, (int, np.integer)) and not isinstance(raw_cid, (bool, np.bool_)):
+                        cid = int(raw_cid)
+                    bx0, by0, bx1, by1 = (_finite_float(v) for v in entry[1:5])
+                elif isinstance(entry, (list, tuple)) and len(entry) == 4:
+                    bx0, by0, bx1, by1 = (_finite_float(v) for v in entry)
+                elif isinstance(entry, dict):
+                    raw_cid = entry.get("track_id", -1)
+                    if isinstance(raw_cid, (int, np.integer)) and not isinstance(raw_cid, (bool, np.bool_)):
+                        cid = int(raw_cid)
+                    bb = entry.get("bbox")
+                    if isinstance(bb, (list, tuple)) and len(bb) == 4:
+                        bx0, by0, bx1, by1 = (_finite_float(v) for v in bb)
+                if (
+                    bx0 is not None
+                    and by0 is not None
+                    and bx1 is not None
+                    and by1 is not None
+                    and bx1 > bx0
+                    and by1 > by0
+                ):
+                    x0s.append(bx0)
+                    x1s.append(bx1)
+                    y0s.append(by0)
+                    y1s.append(by1)
+                    if cid >= 0:
+                        covered_tids.add(cid)
+                        covered_people.add(("tid", cid))
+                    else:
+                        covered_people.add(("cur_box", b_idx))
+
+        # 2) Static frame-0 metadata is only valid at `fid == shot.start` (never on later frames where secondary
+        # people may have moved away from their frame-0 positions!).
         people_meta = getattr(shot, "detected_people_f0", None)
         if not people_meta:
             people_meta = getattr(shot, "detected_people", None)
-        if people_meta and (len(covered_people) < people_count or (people_count > 1 and not sub_tracks)):
+        allow_f0_meta = (people_count <= 1) or (fid == shot_st)
+        if allow_f0_meta and people_meta and (len(covered_people) < people_count or (people_count > 1 and not sub_tracks)):
             shot_ppm = _finite_float(float(getattr(shot, "px_per_mm", 0.5))) or 0.5
             for p_idx, p in enumerate(people_meta):
                 if not isinstance(p, dict):
@@ -418,7 +721,7 @@ def _crop_for_shot_frame(frame: np.ndarray, fid: int, shot: ShotTrack | None) ->
                     else:
                         covered_people.add(("meta", p_idx))
 
-        # Never risk cropping out an unlocated additional person in multi-person shots.
+        # Never risk cropping out an unlocated or potentially moving additional person in multi-person shots.
         if people_count > 1 and len(covered_people) < people_count:
             return frame
 
@@ -1022,6 +1325,48 @@ def query_semantic_advisor(
             safety_strict=True,
         )
 
+    # Under safety_strict=True, verify every eligible subject in every sampled shot is genuinely observed.
+    if safety_strict:
+        incomplete_per_shot: dict[int, ShotAdvice] = {}
+        for s_idx in sorted(by_shot_spec.keys()):
+            crop_ids, mid_id = by_shot_spec[s_idx]
+            shot = track.shots[s_idx] if (track is not None and 0 <= s_idx < len(track.shots)) else None
+            shot_tids, shot_anchors, has_unobs = _subject_observation_coverage(shot, (*crop_ids, mid_id))
+            if has_unobs:
+                st = int(shot.start) if shot is not None else 0
+                en = int(shot.end) if shot is not None else (max(mid_id, max(crop_ids)) + 1)
+                shot_person_count = int(getattr(shot, "person_count", 0) or 0) if shot is not None else 0
+                incomplete_per_shot[s_idx] = ShotAdvice(
+                    shot_idx=s_idx,
+                    start=st,
+                    end=en,
+                    start_frame=st,
+                    end_frame=en,
+                    person_count=shot_person_count,
+                    inspected_track_ids=shot_tids,
+                    inspected_anchors=shot_anchors,
+                    available=False,
+                    status="ADVISOR_STRICT_COVERAGE_INCOMPLETE",
+                    allow=False,
+                    veto_reason="ADVISOR_STRICT_UNOBSERVED_SUBJECT",
+                    strength_cap=0.0,
+                    cautious_occlusion=True,
+                )
+        if incomplete_per_shot:
+            return AdvisorResult(
+                available=False,
+                status="ADVISOR_STRICT_COVERAGE_INCOMPLETE",
+                allow=False,
+                veto_reason="ADVISOR_STRICT_UNOBSERVED_SUBJECT",
+                max_condition_mobility=None,
+                strength_cap=0.0,
+                cautious_occlusion=True,
+                backend_used="none",
+                scores={},
+                per_shot=incomplete_per_shot,
+                safety_strict=True,
+            )
+
     n_shots = len(by_shot_spec)
     total_budget_s = max(0.2, float(timeout_s))
     per_shot_budget_s = max(0.2, total_budget_s / float(n_shots)) if n_shots > 1 else total_budget_s
@@ -1041,7 +1386,7 @@ def query_semantic_advisor(
         st = int(shot.start) if shot is not None else 0
         en = int(shot.end) if shot is not None else (max(mid_id, max(crop_ids)) + 1)
         shot_person_count = int(getattr(shot, "person_count", 0) or 0) if shot is not None else 0
-        shot_tids = _inspected_track_ids_for_shot(shot)
+        shot_tids, shot_anchors, _ = _subject_observation_coverage(shot, (*crop_ids, mid_id))
 
         missing_fids = [fid for fid in (*crop_ids, mid_id) if fid not in sampled_map]
         if missing_fids:
@@ -1056,6 +1401,7 @@ def query_semantic_advisor(
                 end_frame=en,
                 person_count=shot_person_count,
                 inspected_track_ids=(),
+                inspected_anchors=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -1089,6 +1435,7 @@ def query_semantic_advisor(
                 end_frame=en,
                 person_count=shot_person_count,
                 inspected_track_ids=(),
+                inspected_anchors=(),
                 available=False,
                 status=f"UNAVAILABLE:{err_s}",
                 allow=(eff_on_unavailable != "skip"),
@@ -1114,6 +1461,7 @@ def query_semantic_advisor(
             end_frame=en,
             person_count=shot_person_count,
             inspected_track_ids=shot_tids,
+            inspected_anchors=shot_anchors,
             available=True,
             status=res_s.status,
             allow=res_s.allow,
@@ -1167,8 +1515,9 @@ def query_semantic_advisor(
         return res_u
 
     # Aggregate top-level metadata conservatively while preserving exact per-shot isolation in `per_shot`!
+    all_covered = (not over_budget_shots) and (not mismatched_shots)
     all_shot_vetoed = all(not sa.allow for sa in per_shot_advice.values())
-    if all_shot_vetoed:
+    if all_shot_vetoed and (all_covered or safety_strict):
         reasons_u = [sa.veto_reason for sa in per_shot_advice.values() if sa.veto_reason]
         return AdvisorResult(
             available=True,
@@ -1185,7 +1534,6 @@ def query_semantic_advisor(
         )
 
     # Propagate top-level garment cap only when 1 shot was inspected AND no eligible shots were left uninspected.
-    all_covered = (not over_budget_shots) and (not mismatched_shots)
     top_cap_cond = (
         next(iter(per_shot_advice.values())).max_condition_mobility
         if (len(per_shot_advice) == 1 and all_covered)
