@@ -42,7 +42,7 @@
 | **`off`** | 背景ロックを無効化し `person_mask` を無視。 | 切抜き済み素材・比較検証 |
 
 > **v0.3.0 Layer 4（2D TPS ワープ）の既知の制限事項**
-> - **極端な高振幅・無拘束の横向き**（例：`743–985 mL` / `none`、上昇変位 `> 35–40 px`）では、2D Thin-Plate Spline の幾何学的限界により上部シルエットの圧縮・角張りや Jacobian クランプによる振幅飽和が生じることがあります。保守的に抑えたい場合は `--warp-strength` 調整、`--bg-lock-mode strict_interior`、または `needs_stage2=True` 時の ComfyUI `latent_mask` Stage-2 連携を使用してください。
+> - **極端な高振幅・無拘束の横向き**（例：`743–985 mL` / `none`、上昇変位 `> 35–40 px`）では、2D Thin-Plate Spline の幾何学的限界により上部シルエットの圧縮・角張りや Jacobian クランプによる振幅飽和が生じることがあります。保守的に抑えたい場合は `--strength` 調整、`--bg-lock-mode strict_interior`、または `needs_stage2=True` 時の ComfyUI `latent_mask` Stage-2 連携を使用してください。
 > - **`~45°` または `~70°` をまたぐ連続ターン動作**では、正面/横向き合成切替（`45°`）や両側/片側 TPS 基底切替（`70°`）による見え方の変化が出る場合があります。
 > - 角度分岐のない統一的な **3D 投影 SVF（定常速度場）＋時間方向クリーンプレート合成** への Layer 4 刷新は **`v0.4.0`** で実施予定です。
 

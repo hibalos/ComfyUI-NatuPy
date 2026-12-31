@@ -957,19 +957,27 @@ def _prepare_guide_context(
         except Exception:
             canon_rest_pair = None
 
-        def _select_primary_subshot(sh: Any) -> Any:
+        def _select_primary_subshot(sh: Any) -> Any | None:
+            sel_tid = int(getattr(sh, "selected_track", -1))
             subs = getattr(sh, "sub_tracks", None) or ()
             if not subs:
+                if sel_tid < 0 and int(getattr(sh, "person_count", 1) or 1) > 1:
+                    return None
                 return sh
-            sel_tid = int(getattr(sh, "selected_track", -1))
             if sel_tid >= 0:
                 for sub in subs:
                     if int(getattr(sub, "selected_track", -1)) == sel_tid and bool(getattr(sub, "eligible", True)):
                         return sub
+                return sh if int(getattr(sh, "person_count", 1) or 1) <= 1 else None
             elig_subs = [sub for sub in subs if bool(getattr(sub, "eligible", False))]
-            if elig_subs:
-                return min(elig_subs, key=lambda sub: int(getattr(sub, "selected_track", 0)))
-            return sh
+            if len(elig_subs) == 1:
+                return elig_subs[0]
+            if len(elig_subs) > 1:
+                # Multiple eligible people without a single selected target (e.g. 0 mL all_confirmed_adults
+                # passthrough): suppress ambiguous fallback REF rather than pointing at a subject that may
+                # be excluded by static deadband or per-track volume overrides in active renders.
+                return None
+            return None
 
         def _shot_n3_xy(sh: Any, lt: int, x_scale_val: float) -> tuple[float, float]:
             ax_raw = float(sh.anchor_x_px[lt])
@@ -1011,16 +1019,19 @@ def _prepare_guide_context(
             elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1 and len(sh.anchor_x_px) >= 1), None)
             if elig_s is not None:
                 sub_s = _select_primary_subshot(elig_s)
-                xs_s = compute_frontal_x_scale(sub_s)
-                ax0, ay0 = _shot_n3_xy(sub_s, 0, xs_s)
-                if math.isfinite(ay0) and math.isfinite(ax0):
-                    anchor_y[:] = ay0
-                    anchor_x[:] = ax0
-                    apex_valid[:] = True
+                if sub_s is not None and len(sub_s.anchor_y_px) >= 1 and len(sub_s.anchor_x_px) >= 1:
+                    xs_s = compute_frontal_x_scale(sub_s)
+                    ax0, ay0 = _shot_n3_xy(sub_s, 0, xs_s)
+                    if math.isfinite(ay0) and math.isfinite(ax0):
+                        anchor_y[:] = ay0
+                        anchor_x[:] = ax0
+                        apex_valid[:] = True
         else:
             for sh in track.shots:
                 if sh.eligible and sh.length > 0:
                     sub_s = _select_primary_subshot(sh)
+                    if sub_s is None:
+                        continue
                     s_end = min(b, sh.end)
                     n_s = s_end - sh.start
                     if n_s > 0 and len(sub_s.anchor_y_px) >= n_s and len(sub_s.anchor_x_px) >= n_s:

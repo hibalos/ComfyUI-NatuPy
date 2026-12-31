@@ -44,7 +44,7 @@ All classical OpenCV cascade/skin/GrabCut paths have been completely removed and
 | **`off`** | Disables background lock and ignores `person_mask`. | Pre-masked crops / ablation testing |
 
 > **Known Layer 4 (2D TPS Warp) Limitations in `v0.3.0`**
-> - **Extreme high-amplitude unrestrained side profiles** (e.g., `743–985 mL` / `none`, `> 35–40 px` upward bounce) can show upper-silhouette compression / angular contour deformation and Jacobian amplitude saturation under 2D Thin-Plate Spline warping. Use conservative `--warp-strength`, `--bg-lock-mode strict_interior`, or downstream ComfyUI `latent_mask` Stage-2 refinement when `needs_stage2=True`.
+> - **Extreme high-amplitude unrestrained side profiles** (e.g., `743–985 mL` / `none`, `> 35–40 px` upward bounce) can show upper-silhouette compression / angular contour deformation and Jacobian amplitude saturation under 2D Thin-Plate Spline warping. Use conservative `--strength`, `--bg-lock-mode strict_interior`, or downstream ComfyUI `latent_mask` Stage-2 refinement when `needs_stage2=True`.
 > - **Continuous turning shots crossing `~45°` or `~70°` yaw** can exhibit a visible transition between frontal/profile compositing (`45°`) or joint/single-side TPS bases (`70°`).
 > - A unified, zero-yaw-switch **3D-projected diffeomorphic SVF + temporal clean-plate** Layer 4 renderer is planned for **`v0.4.0`**.
 

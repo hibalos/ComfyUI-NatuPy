@@ -732,3 +732,65 @@ def test_r6_cli_zero_ml_passthrough_ref_matches_active_render_exact_px():
     rows0 = [int(round(float(v))) for v in ctx0["anchor_y"][valid]]
     rows743 = [int(round(float(v))) for v in ctx743["anchor_y"][valid]]
     assert rows0 == rows743
+
+    # Multi-person (static #0 + moving #1):
+    # - Ambiguous 0 mL all_confirmed_adults passthrough suppresses REF (no wrong-subject yellow line)
+    # - Explicit target_track=1 matches 0 mL vs 743.54 mL to 0.00 px!
+    n2, h2, w2 = 16, 384, 640
+    rng2 = np.random.default_rng(109)
+    bg2 = rng2.integers(85, 165, size=(h2, w2, 3), dtype=np.uint8)
+    frames2 = np.empty((n2, h2, w2, 3), dtype=np.uint8)
+    masks2 = np.zeros((n2, h2, w2), dtype=np.float32)
+    poses2: list[dict] = []
+    yy2, xx2 = np.mgrid[0:h2, 0:w2]
+    for f in range(n2):
+        dy1 = 15.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))
+        fr = bg2.copy()
+        fg = np.zeros((h2, w2), dtype=np.uint8)
+        people = []
+        for cx, dy in ((170.0, 0.0), (470.0, dy1)):
+            cy = 195.0 + dy
+            xy, cf = _make_coco17_pose(cx, cy, scale=0.82)
+            flat = [float(v) for i in range(17) for v in (xy[i, 0], xy[i, 1], cf[i])]
+            people.append({"pose_keypoints_2d": flat})
+            cv2.circle(fg, (int(cx), int(round(cy - 100))), 26, 1, -1)
+            cv2.ellipse(fg, (int(cx), int(round(cy + 18))), (60, 112), 0, 0, 360, 1, -1)
+        m = fg > 0
+        tex = np.clip(140 + 50 * np.sin(xx2 * 0.20) * np.cos((yy2 - 195.0 - dy1) * 0.20), 40, 230).astype(np.uint8)
+        fr[m] = np.stack([tex[m], np.clip(tex[m] // 2 + 30, 0, 255).astype(np.uint8), tex[m]], axis=-1)
+        frames2[f] = fr
+        masks2[f] = fg.astype(np.float32)
+        poses2.append({"canvas_width": w2, "canvas_height": h2, "people": people})
+
+    tr_all2 = tracker.analyze_video_track(
+        frames2, fps=24.0, pose_keypoints=poses2, person_mask=masks2, bg_lock_mode="external_only", analyze_all_people=True
+    )
+    r0_all2 = warp.warp_video_self_refine(
+        frames2, fps=24.0, volume_ml=0.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_all2, multi_person_mode="all_confirmed_adults",
+        bg_lock_mode="external_only", warp_mode="additive", compact_output=True,
+    )
+    ctx0_all2 = cli._prepare_guide_context(frames2, r0_all2, tr_all2, volume_ml=0.0, condition="none", fps=24.0)
+    assert not bool(np.any(ctx0_all2["apex_valid"])), "Ambiguous multi-person 0 mL passthrough should suppress REF!"
+
+    tr_t1 = tracker.analyze_video_track(
+        frames2, fps=24.0, pose_keypoints=poses2, person_mask=masks2, bg_lock_mode="external_only", target_track=1
+    )
+    r0_t1 = warp.warp_video_self_refine(
+        frames2, fps=24.0, volume_ml=0.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_t1, target_track=1, bg_lock_mode="external_only", warp_mode="additive", compact_output=True,
+    )
+    r743_t1 = warp.warp_video_self_refine(
+        frames2, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_t1, target_track=1, bg_lock_mode="external_only", warp_mode="additive", compact_output=True,
+    )
+    assert r743_t1.applied is True
+    ctx0_t1 = cli._prepare_guide_context(frames2, r0_t1, tr_t1, volume_ml=0.0, condition="none", fps=24.0)
+    ctx743_t1 = cli._prepare_guide_context(frames2, r743_t1, tr_t1, volume_ml=743.54, condition="none", fps=24.0)
+    v_t1 = ctx743_t1["apex_valid"]
+    assert int(v_t1.sum()) >= 12
+    assert float(np.max(np.abs(ctx0_t1["anchor_x"][v_t1] - ctx743_t1["anchor_x"][v_t1]))) == 0.0
+    assert float(np.max(np.abs(ctx0_t1["anchor_y"][v_t1] - ctx743_t1["anchor_y"][v_t1]))) == 0.0
