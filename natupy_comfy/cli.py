@@ -29,11 +29,24 @@ import cv2
 import numpy as np
 
 from . import __version__
-from .advisor import AdvisorResult, query_semantic_advisor, select_advisor_frame_indices
+from .advisor import AdvisorResult, query_semantic_advisor, select_advisor_frame_indices_by_shot
 from .physics import ACTIVITIES, CONDITIONS, simulate_from_activity
 from .prompt_gate import check_minor_guard, evaluate_and_inject_prompt, evaluate_prompt_gate
-from .tracker import TrackAnalysisResult, analyze_video_track
+from .tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
+from .warp.pipeline import _tilt_rad_for_yaw
+from .warp.tps import (
+    _side_visibility_weights_for_yaw,
+    _signed_dy_from_roi,
+    _thorax_origin_from_anchor,
+    compute_frontal_x_scale,
+    get_canonical_rest,
+    project_primary_n3_lobe_xy,
+)
+
+_BG_LOCK_CHOICES: tuple[str, ...] = tuple(
+    dict.fromkeys(("auto", "external_only", "strict_interior", "off", *BG_LOCK_MODES))
+)
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
 _VIDEO_OUT_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".m4v"}
@@ -240,6 +253,13 @@ def _load_media(
     return (arr_f32, fps, src_fps, False)
 
 
+def _normalize_gray_mask_u8(gray: np.ndarray) -> np.ndarray:
+    """Normalize uint8 grayscale mask: {0, 1} stays binary {0.0, 1.0}; max > 1 scales by 1/255."""
+    if gray.dtype == np.uint8 and int(gray.max()) <= 1:
+        return gray.astype(np.float32)
+    return np.clip(gray.astype(np.float32) / 255.0, 0.0, 1.0)
+
+
 def _load_occlusion_mask(
     mask_path: Path,
     *,
@@ -247,44 +267,118 @@ def _load_occlusion_mask(
     height: int,
     width: int,
     start_frame: int = 0,
+    allow_longer: bool = False,
 ) -> np.ndarray:
-    """Load an external grayscale occlusion mask (image or video) aligned to (B, H, W) float32 [0, 1]."""
+    """Load an external grayscale occlusion/person mask (image or video) aligned to (B, H, W) float32 [0, 1].
+
+    Permits a single image, a singleton (1-frame) mask video broadcast to `num_frames` regardless of
+    `start_frame`, or a multi-frame mask video matching `num_frames` from `start_frame` (when
+    `allow_longer=True`, reads the exact slice starting at `start_frame`).
+    Mismatched multi-frame mask videos raise ValueError instead of silently padding with the last frame.
+    """
     if not mask_path.is_file():
         raise FileNotFoundError(f"Occlusion mask file not found: {mask_path}")
+    if num_frames <= 0:
+        raise ValueError(f"Expected positive num_frames for occlusion mask, got {num_frames}.")
 
     mask_abs = str(mask_path.resolve())
     if _is_image_path(mask_path):
         gray = cv2.imread(mask_abs, cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise ValueError(f"Failed to decode occlusion mask image: {mask_path}")
-        if gray.shape != (height, width):
-            gray = cv2.resize(gray, (width, height), interpolation=cv2.INTER_LINEAR)
-        m0 = np.clip(gray.astype(np.float32) / 255.0, 0.0, 1.0)
-        return np.repeat(m0[None, ...], num_frames, axis=0)
+        m0 = _normalize_gray_mask_u8(gray)
+        if m0.shape != (height, width):
+            m0 = cv2.resize(m0, (width, height), interpolation=cv2.INTER_LINEAR)
+        return np.repeat(np.clip(m0, 0.0, 1.0)[None, ...], num_frames, axis=0)
 
+    start_idx = max(0, int(start_frame))
     cap = cv2.VideoCapture(mask_abs)
     if not cap.isOpened():
         raise ValueError(f"Failed to open occlusion mask video: {mask_path}")
-    frames: list[np.ndarray] = []
+    raw_frames: list[np.ndarray | None] = []
+    global_max = 0
+    is_singleton = False
+    has_extra_frame = False
     try:
-        if start_frame > 0:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, float(start_frame))
-        while len(frames) < num_frames:
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                break
-            g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            if g.shape != (height, width):
-                g = cv2.resize(g, (width, height), interpolation=cv2.INTER_LINEAR)
-            frames.append(np.clip(g.astype(np.float32) / 255.0, 0.0, 1.0))
+        # Read frame 0 and peek frame 1 BEFORE advancing to start_idx so truncated multi-frame
+        # mask videos are never misclassified as singletons (and true 1-frame videos still broadcast).
+        ok0, bgr0 = cap.read()
+        if not ok0 or bgr0 is None:
+            raise ValueError(f"Mask video has 0 frames: {mask_path}")
+        ok1, bgr1 = cap.read()
+        if not ok1 or bgr1 is None:
+            is_singleton = True
+            g0 = cv2.cvtColor(bgr0, cv2.COLOR_BGR2GRAY)
+            global_max = int(g0.max()) if g0.size > 0 else 0
+            raw_frames.append(g0)
+        else:
+            def _append_bgr(bgr_frame: np.ndarray) -> None:
+                nonlocal global_max
+                g = cv2.cvtColor(bgr_frame, cv2.COLOR_BGR2GRAY)
+                g_max = int(g.max()) if g.size > 0 else 0
+                if g_max > global_max:
+                    global_max = g_max
+                raw_frames.append(g)
+
+            if start_idx == 0:
+                _append_bgr(bgr0)
+            if start_idx <= 1 and len(raw_frames) < num_frames:
+                _append_bgr(bgr1)
+            elif start_idx == 0 and num_frames == 1 and not allow_longer:
+                has_extra_frame = True
+
+            skip_eof = False
+            for _ in range(2, start_idx):
+                ok_skip, bgr_skip = cap.read()
+                if not ok_skip or bgr_skip is None:
+                    skip_eof = True
+                    break
+
+            if not skip_eof:
+                while len(raw_frames) < num_frames:
+                    ok, bgr = cap.read()
+                    if not ok or bgr is None:
+                        break
+                    _append_bgr(bgr)
+
+            if len(raw_frames) == num_frames and not allow_longer and not has_extra_frame:
+                ok_extra, bgr_extra = cap.read()
+                if ok_extra and bgr_extra is not None:
+                    has_extra_frame = True
     finally:
         cap.release()
 
-    if not frames:
-        raise ValueError(f"No readable frames in occlusion mask video: {mask_path}")
-    while len(frames) < num_frames:
-        frames.append(frames[-1].copy())
-    return np.stack(frames[:num_frames], axis=0)
+    if not raw_frames:
+        raise ValueError(
+            f"Mask video {mask_path} has 0 readable frame(s) from start_frame={start_idx}, "
+            f"expected {num_frames} frames."
+        )
+
+    n_read = len(raw_frames)
+    if not is_singleton and n_read != num_frames:
+        raise ValueError(
+            f"Mask video {mask_path} has {n_read} readable frame(s) from start_frame={start_idx}, "
+            f"expected 1 (singleton) or {num_frames} frames."
+        )
+    if has_extra_frame:
+        raise ValueError(
+            f"Mask video {mask_path} has more than {num_frames} readable frames from start_frame={start_idx}; "
+            f"expected 1 (singleton) or exactly {num_frames} frames for an untrimmed clip."
+        )
+
+    is_binary_u8 = global_max <= 1
+    out = np.empty((num_frames, height, width), dtype=np.float32)
+    for i in range(n_read):
+        g_i = raw_frames[i]
+        assert g_i is not None
+        f_i = g_i.astype(np.float32) if is_binary_u8 else (g_i.astype(np.float32) * np.float32(1.0 / 255.0))
+        if f_i.shape != (height, width):
+            f_i = cv2.resize(f_i, (width, height), interpolation=cv2.INTER_LINEAR)
+        out[i] = np.clip(f_i, 0.0, 1.0)
+        raw_frames[i] = None
+    if is_singleton and num_frames > 1:
+        out[1:] = out[0]
+    return out
 
 
 def _parse_ffprobe_duration_sec(val: Any) -> float | None:
@@ -691,28 +785,63 @@ def _write_video_atomic(
 
 def _extract_signed_dy_series(
     pixel_fields: list[tuple[np.ndarray, np.ndarray]] | None,
-    bust_mask: np.ndarray,
+    bust_mask: np.ndarray | None = None,
+    *,
+    frame_indices: Sequence[int] | None = None,
+    num_frames: int | None = None,
 ) -> np.ndarray:
-    """Align ROI-cropped pixel_warp_fields to every frame 0..B-1 using non-zero bust_mask frames."""
-    n = int(bust_mask.shape[0])
+    """Align ROI-cropped pixel_warp_fields to frames 0..N-1 using explicit frame_indices or bust_mask."""
+    mask_n = int(bust_mask.shape[0]) if (bust_mask is not None and bust_mask.ndim >= 1) else 0
+    if num_frames is not None:
+        n = max(0, int(num_frames))
+    elif mask_n > 0:
+        n = mask_n
+    elif frame_indices:
+        n = max((int(fi) + 1 for fi in frame_indices), default=0)
+    else:
+        n = len(pixel_fields) if pixel_fields else 0
     out = np.zeros(n, dtype=np.float32)
-    it = iter(pixel_fields or [])
-    for f in range(n):
+    if not pixel_fields or n <= 0:
+        return out
+    if frame_indices is not None and len(frame_indices) == len(pixel_fields):
+        for fi_raw, (dx, dy) in zip(frame_indices, pixel_fields):
+            fi = int(fi_raw)
+            if 0 <= fi < n:
+                val = _signed_dy_from_roi(dx, dy)
+                if abs(val) >= abs(float(out[fi])):
+                    out[fi] = np.float32(val)
+        return out
+    if frame_indices is not None or bust_mask is None or mask_n <= 0:
+        return out
+    it = iter(pixel_fields)
+    for f in range(min(n, mask_n)):
         if float(bust_mask[f].max()) <= 1e-6:
             continue
         item = next(it, None)
         if item is None:
             break
         dx, dy = item
-        mag = np.hypot(dx, dy)
-        active = mag > 0.25
-        vals = dy[active] if active.any() else dy.ravel()
-        if vals.size == 0:
-            continue
-        pos = float(np.percentile(vals, 95))
-        neg = float(np.percentile(vals, 5))
-        out[f] = pos if abs(pos) >= abs(neg) else neg
+        out[f] = np.float32(_signed_dy_from_roi(dx, dy))
     return out
+
+
+def _max_pool_2d_u8(arr: np.ndarray, out_h: int, out_w: int) -> np.ndarray:
+    """Exact 2D max-pooling of a uint8 image (H, W) into (out_h, out_w)."""
+    h, w = arr.shape[:2]
+    if h <= 0 or w <= 0 or out_h <= 0 or out_w <= 0:
+        return np.zeros((max(0, out_h), max(0, out_w)), dtype=np.uint8)
+    pooled = arr
+    if out_h < h:
+        y_starts = np.linspace(0, h, out_h + 1, dtype=np.intp)[:-1]
+        pooled = np.maximum.reduceat(pooled, y_starts, axis=0)
+    elif out_h > h:
+        pooled = cv2.resize(pooled, (w, out_h), interpolation=cv2.INTER_NEAREST)
+    if out_w < w:
+        x_starts = np.linspace(0, w, out_w + 1, dtype=np.intp)[:-1]
+        pooled = np.maximum.reduceat(pooled, x_starts, axis=1)
+    elif out_w > w:
+        pooled = cv2.resize(pooled, (out_w, pooled.shape[0]), interpolation=cv2.INTER_NEAREST)
+    return pooled
 
 
 def _draw_dashed_hline(
@@ -799,57 +928,204 @@ def _prepare_guide_context(
     sy = ph / float(max(h, 1))
     wave_h = 128
 
+    tel = warp_res.telemetry if isinstance(warp_res.telemetry, dict) else {}
+    is_still_mode = str(tel.get("mode", "")) == "still_image_canvas"
+
     # Prefer exact simulated N3 bust-apex coordinates recorded by warp.py so the yellow REF line
     # sits directly on the actual bust apex rather than the lower thorax origin!
     anchor_y = np.full(b, 0.50 * h, dtype=np.float32)
     anchor_x = np.full(b, 0.50 * w, dtype=np.float32)
-    tel_ay = warp_res.telemetry.get("apex_y_series_px")
-    tel_ax = warp_res.telemetry.get("apex_x_series_px")
+    apex_valid = np.zeros(b, dtype=bool)
+    tel_ay = tel.get("apex_y_series_px")
+    tel_ax = tel.get("apex_x_series_px")
+    tel_apex_valid = tel.get("apex_valid_mask")
+    has_tel_valid = isinstance(tel_apex_valid, list) and len(tel_apex_valid) == b
     if isinstance(tel_ay, list) and len(tel_ay) == b and isinstance(tel_ax, list) and len(tel_ax) == b:
-        anchor_y = np.asarray(tel_ay, dtype=np.float32)
-        anchor_x = np.asarray(tel_ax, dtype=np.float32)
+        raw_ay = np.asarray(tel_ay, dtype=np.float32)
+        raw_ax = np.asarray(tel_ax, dtype=np.float32)
+        finite_apex = np.isfinite(raw_ay) & np.isfinite(raw_ax)
+        anchor_y = np.where(finite_apex, raw_ay, np.float32(0.50 * h)).astype(np.float32)
+        anchor_x = np.where(finite_apex, raw_ax, np.float32(0.50 * w)).astype(np.float32)
+        if has_tel_valid:
+            apex_valid = np.asarray([bool(v) for v in tel_apex_valid], dtype=bool) & finite_apex
+        else:
+            apex_valid = finite_apex.copy()
     elif track is not None:
+        canon_rest_pair: tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]] | None = None
+        try:
+            canon_rest_pair = get_canonical_rest()
+        except Exception:
+            canon_rest_pair = None
+
+        def _select_primary_subshot(sh: Any) -> Any | None:
+            sel_tid = int(getattr(sh, "selected_track", -1))
+            subs = getattr(sh, "sub_tracks", None) or ()
+            if not subs:
+                if sel_tid < 0 and int(getattr(sh, "person_count", 1) or 1) > 1:
+                    return None
+                return sh
+            if sel_tid >= 0:
+                for sub in subs:
+                    if int(getattr(sub, "selected_track", -1)) == sel_tid and bool(getattr(sub, "eligible", True)):
+                        return sub
+                return sh if int(getattr(sh, "person_count", 1) or 1) <= 1 else None
+            elig_subs = [sub for sub in subs if bool(getattr(sub, "eligible", False))]
+            if len(elig_subs) == 1:
+                return elig_subs[0]
+            if len(elig_subs) > 1:
+                # Multiple eligible people without a single selected target (e.g. 0 mL all_confirmed_adults
+                # passthrough): suppress ambiguous fallback REF rather than pointing at a subject that may
+                # be excluded by static deadband or per-track volume overrides in active renders.
+                return None
+            return None
+
+        def _shot_n3_xy(sh: Any, lt: int, x_scale_val: float) -> tuple[float, float]:
+            ax_raw = float(sh.anchor_x_px[lt])
+            ay_raw = float(sh.anchor_y_px[lt])
+            if not (math.isfinite(ax_raw) and math.isfinite(ay_raw)):
+                return (ax_raw, ay_raw)
+            if canon_rest_pair is None:
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
+            ppm_raw = getattr(sh, "px_per_mm", 0.0)
+            try:
+                ppm_val = float(ppm_raw)
+            except (TypeError, ValueError):
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
+            if not math.isfinite(ppm_val) or ppm_val <= 0.0:
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
+            yaw_arr = getattr(sh, "yaw_rad", ())
+            yaw_val = float(yaw_arr[lt]) if lt < len(yaw_arr) else 0.0
+            if not math.isfinite(yaw_val):
+                yaw_val = 0.0
+            try:
+                tilt_deg = float(getattr(sh, "chest_tilt_deg", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                tilt_deg = 0.0
+            if not math.isfinite(tilt_deg):
+                tilt_deg = 0.0
+            tilt_val = _tilt_rad_for_yaw(tilt_deg, yaw_val)
+            sw_map = _side_visibility_weights_for_yaw(yaw_val)
+            anchor_type = str(getattr(sh, "anchor_type", "thorax_midline"))
+            rest_l, rest_r = canon_rest_pair
+            ox, oy = _thorax_origin_from_anchor(
+                ax_raw, ay_raw, anchor_type, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val
+            )
+            px, py = project_primary_n3_lobe_xy(
+                ox, oy, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val, x_scale=x_scale_val
+            )
+            return (round(float(np.float32(px)), 2), round(float(np.float32(py)), 2))
+
         if track.frames == 1 and b > 1:
-            elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1), None)
+            elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1 and len(sh.anchor_x_px) >= 1), None)
             if elig_s is not None:
-                anchor_y[:] = float(elig_s.anchor_y_px[0])
-                anchor_x[:] = float(elig_s.anchor_x_px[0])
+                sub_s = _select_primary_subshot(elig_s)
+                if sub_s is not None and len(sub_s.anchor_y_px) >= 1 and len(sub_s.anchor_x_px) >= 1:
+                    xs_s = compute_frontal_x_scale(sub_s)
+                    ax0, ay0 = _shot_n3_xy(sub_s, 0, xs_s)
+                    if math.isfinite(ay0) and math.isfinite(ax0):
+                        anchor_y[:] = ay0
+                        anchor_x[:] = ax0
+                        apex_valid[:] = True
         else:
             for sh in track.shots:
                 if sh.eligible and sh.length > 0:
+                    sub_s = _select_primary_subshot(sh)
+                    if sub_s is None:
+                        continue
                     s_end = min(b, sh.end)
                     n_s = s_end - sh.start
-                    if n_s > 0 and len(sh.anchor_y_px) >= n_s:
-                        anchor_y[sh.start:s_end] = sh.anchor_y_px[:n_s]
-                        anchor_x[sh.start:s_end] = sh.anchor_x_px[:n_s]
+                    if n_s > 0 and len(sub_s.anchor_y_px) >= n_s and len(sub_s.anchor_x_px) >= n_s:
+                        xs_s = compute_frontal_x_scale(sub_s)
+                        proj_pts = [_shot_n3_xy(sub_s, lt, xs_s) for lt in range(n_s)]
+                        raw_ax = np.asarray([p[0] for p in proj_pts], dtype=np.float32)
+                        raw_ay = np.asarray([p[1] for p in proj_pts], dtype=np.float32)
+                        finite_s = np.isfinite(raw_ay) & np.isfinite(raw_ax)
+                        anchor_y[sh.start:s_end] = np.where(finite_s, raw_ay, np.float32(0.50 * h))
+                        anchor_x[sh.start:s_end] = np.where(finite_s, raw_ax, np.float32(0.50 * w))
+                        apex_valid[sh.start:s_end] = finite_s
+        if has_tel_valid:
+            apex_valid &= np.asarray([bool(v) for v in tel_apex_valid], dtype=bool)
 
-    tel_dy = warp_res.telemetry.get("signed_dy_series_px")
-    if isinstance(tel_dy, list) and len(tel_dy) == b:
-        dy_series = np.asarray(tel_dy, dtype=np.float32)
+    tel_eff = tel.get("frame_effective_disp_px")
+    if isinstance(tel_eff, list) and len(tel_eff) == b:
+        frame_eff: np.ndarray | None = np.nan_to_num(
+            np.asarray(tel_eff, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
     else:
-        dy_series = _extract_signed_dy_series(warp_res.pixel_warp_fields, warp_res.bust_mask)
+        frame_eff = None
+
+    tel_rendered_dy = tel.get("rendered_n3_dy_series_px")
+    tel_dy = tel.get("signed_dy_series_px")
+    if isinstance(tel_rendered_dy, list) and len(tel_rendered_dy) == b:
+        dy_series = np.nan_to_num(
+            np.asarray(tel_rendered_dy, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+    elif isinstance(tel_dy, list) and len(tel_dy) == b:
+        dy_series = np.nan_to_num(
+            np.asarray(tel_dy, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0
+        )
+    else:
+        raw_fidx = tel.get("pixel_field_frame_indices")
+        field_indices = raw_fidx if isinstance(raw_fidx, list) else None
+        dy_series = _extract_signed_dy_series(
+            warp_res.pixel_warp_fields,
+            warp_res.bust_mask,
+            frame_indices=field_indices,
+            num_frames=b,
+        )
         if (
             warp_res.applied
             and warp_res.pixel_warp_fields is None
             and warp_res.sim is not None
             and warp_res.sim.displacements
         ):
-            ppm = float(warp_res.telemetry.get("px_per_mm", 0.5))
+            ppm = float(tel.get("px_per_mm", 0.5))
             eff_str = float(
-                warp_res.telemetry.get("effective_strength", warp_res.telemetry.get("warp_strength", 1.0))
-            ) * float(warp_res.telemetry.get("still_weight", 1.0))
+                tel.get("effective_strength", tel.get("warp_strength", 1.0))
+            ) * float(tel.get("still_weight", 1.0))
+            active_mask = apex_valid.copy()
+            if track is not None:
+                if is_still_mode and track.frames == 1:
+                    elig_s = next((sh for sh in track.shots if sh.eligible), None)
+                    if elig_s is None:
+                        active_mask[:] = False
+                    else:
+                        for w_arr in (elig_s.w_yaw, elig_s.w_track, elig_s.w_pose):
+                            if len(w_arr) >= 1 and float(w_arr[0]) <= 1e-6:
+                                active_mask[:] = False
+                elif not is_still_mode:
+                    track_active = np.zeros(b, dtype=bool)
+                    for sh in track.shots:
+                        if not sh.eligible or sh.length <= 0:
+                            continue
+                        s_end = min(b, sh.end)
+                        n_s = s_end - sh.start
+                        if n_s <= 0:
+                            continue
+                        w_ok = np.ones(n_s, dtype=bool)
+                        for w_arr in (sh.w_yaw, sh.w_track, sh.w_pose):
+                            if len(w_arr) >= n_s:
+                                w_ok &= np.asarray(w_arr[:n_s], dtype=np.float32) > 1e-6
+                        track_active[sh.start:s_end] |= w_ok
+                    active_mask &= track_active
+            elif not is_still_mode and warp_res.bust_mask.shape[0] == b and warp_res.bust_mask.size > 0:
+                mask_any = np.array([float(warp_res.bust_mask[fi].max()) > 1e-6 for fi in range(b)], dtype=bool)
+                active_mask &= mask_any
             n_copy = min(b, len(warp_res.sim.displacements))
             for fi in range(n_copy):
+                if not active_mask[fi]:
+                    dy_series[fi] = 0.0
+                    continue
                 pt = warp_res.sim.displacements[fi].get("N3")
                 if pt is not None:
                     dy_series[fi] = -float(pt[1]) * 1000.0 * ppm * eff_str
 
-    det_j = float(warp_res.telemetry.get("min_det_j", 1.0))
-    eff_cond = str(warp_res.telemetry.get("effective_condition", condition))
-    is_still_mode = str(warp_res.telemetry.get("mode", "")) == "still_image_canvas"
+    det_j = float(tel.get("min_det_j", 1.0))
+    eff_cond = str(tel.get("effective_condition", condition))
     # Keep REF line stationary on the static "Original (Reference)" panel in still-image mode!
-    if is_still_mode and "apex_y_static_px" in warp_res.telemetry:
-        src_anchor_y = np.full(b, float(warp_res.telemetry["apex_y_static_px"]), dtype=np.float32)
+    if is_still_mode and "apex_y_static_px" in tel:
+        ay_static = float(tel["apex_y_static_px"])
+        src_anchor_y = np.full(b, ay_static, dtype=np.float32) if math.isfinite(ay_static) else anchor_y
     elif is_still_mode and src.shape[0] == 1:
         src_anchor_y = np.full(b, float(anchor_y[0]), dtype=np.float32)
     else:
@@ -874,6 +1150,8 @@ def _prepare_guide_context(
         "anchor_x": anchor_x,
         "anchor_y": anchor_y,
         "src_anchor_y": src_anchor_y,
+        "apex_valid": apex_valid,
+        "frame_eff": frame_eff,
         "dy_series": dy_series,
         "det_j": det_j,
         "eff_cond": eff_cond,
@@ -899,6 +1177,8 @@ def _iter_guided_verification_frames_u8(
     anchor_x = ctx["anchor_x"]
     anchor_y = ctx["anchor_y"]
     src_anchor_y = ctx.get("src_anchor_y", anchor_y)
+    apex_valid = ctx.get("apex_valid")
+    frame_eff = ctx.get("frame_eff")
     dy_series = ctx["dy_series"]
     det_j = float(ctx["det_j"])
     eff_cond = str(ctx["eff_cond"])
@@ -950,22 +1230,24 @@ def _iter_guided_verification_frames_u8(
         cv2.resize(src_f_u8, (pw, ph), dst=p_src_view, interpolation=cv2.INTER_AREA)
         cv2.resize(dst_f_u8, (pw, ph), dst=p_dst_view, interpolation=cv2.INTER_AREA)
 
-        # Compute |Diff|x6 heatmap PiP at tiny (pip_w, pip_h) BEFORE drawing overlays (44x fewer pixels than full-res!)
+        # Compute |Diff|x6 heatmap PiP at full-panel max-channel diff BEFORE drawing overlays.
+        # Blend 0.5 * INTER_AREA + 0.5 * exact max-pool so thin contour shifts stay crisp and truthful.
         pip_img: np.ndarray | None = None
         if warp_res.applied:
-            diff_small = cv2.resize(cv2.absdiff(p_dst_view, p_src_view), (pip_w, pip_h), interpolation=cv2.INTER_AREA)
-            diff_gray = np.mean(diff_small, axis=-1, dtype=np.float32)
-            diff_u8 = np.clip(diff_gray * np.float32(6.0), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
+            diff_abs = cv2.absdiff(p_dst_view, p_src_view)
+            diff_gray_u8 = cv2.max(cv2.max(diff_abs[..., 0], diff_abs[..., 1]), diff_abs[..., 2])
+            diff_area = cv2.resize(diff_gray_u8, (pip_w, pip_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+            diff_max = _max_pool_2d_u8(diff_gray_u8, pip_h, pip_w).astype(np.float32)
+            diff_blend = np.float32(0.5) * diff_area + np.float32(0.5) * diff_max
+            diff_u8 = np.clip(diff_blend * np.float32(6.0), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
             pip_img = cv2.cvtColor(cv2.applyColorMap(diff_u8, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
 
         _draw_ruler_grid(p_src_view, y_top=44)
         _draw_ruler_grid(p_dst_view, y_top=44)
 
-        y_ref_src = int(round(float(src_anchor_y[f]) * sy))
-        y_ref = int(round(float(anchor_y[f]) * sy))
-        x_ref = int(round(float(anchor_x[f]) * sx))
+        is_apex_valid = bool(apex_valid[f]) if (apex_valid is not None and len(apex_valid) > f) else True
         dy_f = float(dy_series[f])
-        y_cur = int(round(y_ref + dy_f * sy))
+        eff_f = float(frame_eff[f]) if (frame_eff is not None and len(frame_eff) > f) else None
 
         # Bust ROI green contour on warped panel
         if warp_res.applied and warp_res.bust_mask.shape[0] > f:
@@ -977,23 +1259,30 @@ def _iter_guided_verification_frames_u8(
                 cv2.drawContours(ov, cnts, -1, (100, 255, 140), 1, cv2.LINE_AA)
                 cv2.addWeighted(ov, 0.45, p_dst_view, 0.55, 0.0, dst=p_dst_view)
 
-        # Yellow dashed REF line on both panels (locked to simulated N3 bust apex)
-        _draw_dashed_hline(p_src_view, y_ref_src, 10, pw - 10, (255, 230, 80), 2)
-        _draw_dashed_hline(p_dst_view, y_ref, 10, pw - 10, (255, 230, 80), 2)
-        cv2.putText(p_src_view, "REF", (12, max(58, y_ref_src - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
-        cv2.putText(p_dst_view, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+        # Yellow dashed REF line + magenta live dY guide line & arrow (omitted on suppressed frames)
+        if is_apex_valid:
+            y_ref_src = int(round(float(src_anchor_y[f]) * sy))
+            y_ref = int(round(float(anchor_y[f]) * sy))
+            x_ref = int(round(float(anchor_x[f]) * sx))
+            y_cur = int(round(y_ref + dy_f * sy))
+            _draw_dashed_hline(p_src_view, y_ref_src, 10, pw - 10, (255, 230, 80), 2)
+            _draw_dashed_hline(p_dst_view, y_ref, 10, pw - 10, (255, 230, 80), 2)
+            cv2.putText(p_src_view, "REF", (12, max(58, y_ref_src - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+            cv2.putText(p_dst_view, "REF", (12, max(58, y_ref - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (255, 230, 80), 1, cv2.LINE_AA)
+            if warp_res.applied:
+                cv2.line(p_dst_view, (10, y_cur), (pw - 10, y_cur), (255, 90, 210), 2, cv2.LINE_AA)
+                xm = min(pw - 36, max(36, x_ref))
+                if abs(y_cur - y_ref) >= 3:
+                    cv2.arrowedLine(p_dst_view, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
+                cv2.circle(p_dst_view, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
+        else:
+            cv2.putText(p_src_view, "REF N/A (suppressed)", (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
+            cv2.putText(p_dst_view, "REF N/A (suppressed)", (12, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.38, (185, 195, 210), 1, cv2.LINE_AA)
 
-        # Magenta live dY guide line + arrow + |Diff|x6 heatmap PiP
-        if warp_res.applied:
-            cv2.line(p_dst_view, (10, y_cur), (pw - 10, y_cur), (255, 90, 210), 2, cv2.LINE_AA)
-            xm = min(pw - 36, max(36, x_ref))
-            if abs(y_cur - y_ref) >= 3:
-                cv2.arrowedLine(p_dst_view, (xm, y_ref), (xm, y_cur), (255, 90, 210), 2, cv2.LINE_AA, tipLength=0.35)
-            cv2.circle(p_dst_view, (xm, y_cur), 4, (255, 90, 210), -1, cv2.LINE_AA)
-            if pip_img is not None:
-                p_dst_view[py0_pip : py0_pip + pip_h, px0_pip : px0_pip + pip_w] = pip_img
-                cv2.rectangle(p_dst_view, (px0_pip, py0_pip), (px0_pip + pip_w, py0_pip + pip_h), (210, 220, 230), 1)
-                cv2.putText(p_dst_view, "|Diff|x6", (px0_pip + 4, py0_pip + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
+        if warp_res.applied and pip_img is not None:
+            p_dst_view[py0_pip : py0_pip + pip_h, px0_pip : px0_pip + pip_w] = pip_img
+            cv2.rectangle(p_dst_view, (px0_pip, py0_pip), (px0_pip + pip_w, py0_pip + pip_h), (210, 220, 230), 1)
+            cv2.putText(p_dst_view, "|Diff|x6", (px0_pip + 4, py0_pip + 13), cv2.FONT_HERSHEY_SIMPLEX, 0.34, (255, 255, 255), 1, cv2.LINE_AA)
 
         # Headers
         cv2.rectangle(p_src_view, (0, 0), (pw, 42), (14, 18, 24), -1)
@@ -1002,12 +1291,18 @@ def _iter_guided_verification_frames_u8(
 
         cv2.rectangle(p_dst_view, (0, 0), (pw, 42), (14, 18, 24), -1)
         cv2.putText(p_dst_view, hdr, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 90, 210), 1, cv2.LINE_AA)
+        if eff_f is not None:
+            dst_meta = f"dY={dy_f:+5.1f}px | eff={eff_f:4.1f}px | detJ>={det_j:.2f} | outMask={out_mask_str}"
+            meta_scale = 0.34 if pw < 420 else 0.38
+        else:
+            dst_meta = f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_str}"
+            meta_scale = 0.38
         cv2.putText(
             p_dst_view,
-            f"dY={dy_f:+5.1f}px | detJ>={det_j:.2f} | outMask={out_mask_str}",
+            dst_meta,
             (10, 35),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
+            meta_scale,
             (210, 220, 230),
             1,
             cv2.LINE_AA,
@@ -1054,6 +1349,7 @@ def render_guided_verification_frames(
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="natupy-warp",
+        allow_abbrev=False,
         description=(
             "Standalone CPU CLI for ComfyUI-NatuPy (adult AI/CG characters only; no ComfyUI or PyTorch required). "
             "Apply FEM-fitted NatuPy secondary chest physics to MP4 videos or still images, inspect #0/#1 multi-person "
@@ -1104,12 +1400,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Multi-person policy (default: skip_if_multiple fail-closed).",
     )
     p.add_argument("--per-track-volumes", default="", help='Optional per-track JSON map, e.g. \'{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}\'.')
-    p.add_argument("--pose-json", default="", help="Optional path to OpenPose/DWPose keypoints JSON file.")
+    p.add_argument("--pose-json", default="", help="Optional path to OpenPose/DWPose/COCO-17 keypoints JSON file.")
     p.add_argument("--occlusion-mask", default="", help="Optional external grayscale occlusion mask image/video path.")
+    p.add_argument("--person-mask", default="", help="Optional external grayscale person foreground mask image/video path (enables zero-download bg_lock).")
+    p.add_argument("--bg-lock-mode", choices=_BG_LOCK_CHOICES, default="auto", help="Background-lock matte source: auto (external mask or PP-HumanSegV2-Lite), external_only, strict_interior, or off (default: auto).")
+    p.add_argument("--model-dir", default="", help="Optional custom ONNX model cache directory (overrides $NATUPY_MODEL_DIR).")
+    p.add_argument("--offline", action="store_true", help="Never download models from the network (equivalent to NATUPY_OFFLINE=1).")
     p.add_argument("--manual-chest-x", type=float, default=0.56, help="Normalized manual chest X [0..1] when --roi-mode manual.")
     p.add_argument("--manual-chest-y", type=float, default=0.74, help="Normalized manual chest Y [0..1] when --roi-mode manual.")
     p.add_argument("--manual-px-per-mm", type=float, default=0.0, help="Manual px/mm scale (0 = auto).")
-    p.add_argument("--chest-tilt-deg", type=float, default=-12.0, help="Forward thorax tilt in degrees (default: -12.0).")
+    p.add_argument("--chest-tilt-deg", type=float, default=0.0, help="Forward thorax tilt in degrees (default: 0.0).")
 
     # Still-image & video slicing / encoding options
     p.add_argument("--frames", type=int, default=48, help="Output frame count when input is a still image (default: 48).")
@@ -1126,6 +1426,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--advisor-backend", choices=("auto", "systemone", "chat_json"), default="auto", help="Advisor API backend (default: auto).")
     p.add_argument("--advisor-timeout", type=float, default=8.0, help="Advisor wall-clock timeout in seconds (default: 8.0).")
     p.add_argument("--advisor-on-unavailable", choices=("use_rules", "skip"), default="use_rules", help="Behavior when advisor is unreachable (default: use_rules).")
+    p.add_argument("--advisor-safety-strict", action="store_true", help="Fail closed across ALL shots on advisor error/timeout/over-budget, tighten under-18 veto 0.20->0.10, and treat uncertain garments cautiously.")
 
     # Optional diagnostic / verification outputs
     p.add_argument("--debug-out", default="", help="Optional debug preview MP4 path (control points, #0/#1 labels, occlusion overlay).")
@@ -1239,7 +1540,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not prompt_text:
             parser.error("--prompt-only requires --prompt '...' (or a positional prompt string).")
         try:
-            _validate_non_colliding_paths({}, {"json-out": args.json_out})
+            prompt_input_path: Path | None = None
+            if args.input:
+                if (args.prompt or "").strip():
+                    prompt_input_path = Path(args.input)
+                else:
+                    try:
+                        cand_in = Path(args.input)
+                        if cand_in.exists():
+                            prompt_input_path = cand_in
+                    except (OSError, ValueError):
+                        prompt_input_path = None
+            _validate_non_colliding_paths(
+                {
+                    "input": prompt_input_path,
+                    "--pose-json": Path(args.pose_json) if args.pose_json else None,
+                    "--occlusion-mask": Path(args.occlusion_mask) if args.occlusion_mask else None,
+                    "--person-mask": Path(args.person_mask) if args.person_mask else None,
+                },
+                {
+                    "output": args.output,
+                    "debug-out": args.debug_out,
+                    "guide-out": args.guide_out,
+                    "mask-out": args.mask_out,
+                    "json-out": args.json_out,
+                },
+                video_output_labels={"output", "debug-out", "guide-out", "mask-out"},
+            )
             res = evaluate_and_inject_prompt(
                 prompt_text,
                 volume_ml=float(args.volume_ml),
@@ -1276,6 +1603,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not args.input:
         parser.error("An input video or image path is required (or pass --prompt-only).")
 
+    if args.multi_person == "all_confirmed_adults" and int(args.target_track) >= 0:
+        print(
+            "[natupy-warp] ERROR: --multi-person all_confirmed_adults cannot be combined with --target-track >= 0; "
+            "choose either --multi-person all_confirmed_adults (with --target-track -1) or --target-track <id>.",
+            file=sys.stderr,
+        )
+        return 2
+
     in_path = Path(args.input)
     try:
         _validate_non_colliding_paths(
@@ -1283,6 +1618,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "input": in_path,
                 "--pose-json": Path(args.pose_json) if args.pose_json else None,
                 "--occlusion-mask": Path(args.occlusion_mask) if args.occlusion_mask else None,
+                "--person-mask": Path(args.person_mask) if args.person_mask else None,
             },
             {
                 "output": args.output,
@@ -1356,6 +1692,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     fps_changed = (not is_still) and (float(args.fps) > 0.0) and (abs(fps - src_fps) > 0.05)
 
     b, h, w, _ = frames_u8.shape
+    model_dir_arg = str(args.model_dir).strip() or None
+    offline_arg = bool(args.offline)
+    bg_lock_mode_arg = str(args.bg_lock_mode)
+    mask_allow_longer = (not is_still) and (
+        args.end_frame is not None or (int(args.max_frames) > 0 and b >= int(args.max_frames))
+    )
+
     occ_mask: np.ndarray | None = None
     if args.occlusion_mask:
         try:
@@ -1365,6 +1708,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 height=h,
                 width=w,
                 start_frame=int(args.start_frame),
+                allow_longer=mask_allow_longer,
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    person_mask: np.ndarray | None = None
+    if args.person_mask and bg_lock_mode_arg != "off":
+        try:
+            person_mask = _load_occlusion_mask(
+                Path(args.person_mask),
+                num_frames=b,
+                height=h,
+                width=w,
+                start_frame=int(args.start_frame),
+                allow_longer=mask_allow_longer,
             )
         except (FileNotFoundError, ValueError, OSError) as exc:
             print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
@@ -1378,6 +1737,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 roi_mode=str(args.roi_mode),
                 view_angle=str(args.view_angle),
@@ -1472,6 +1835,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 roi_mode=str(args.roi_mode),
                 view_angle=str(args.view_angle),
@@ -1487,8 +1854,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             _trim_process_heap()
             if (args.advisor_url or "").strip():
-                crop_ids, mid_id = select_advisor_frame_indices(b, track)
-                needed_ids = set(crop_ids) | {mid_id}
+                by_shot_spec, _ = select_advisor_frame_indices_by_shot(b, track)
+                needed_ids: set[int] = set()
+                for c_ids, m_id in by_shot_spec.values():
+                    needed_ids.update(c_ids)
+                    needed_ids.add(m_id)
                 sampled_f32 = {
                     fi: frames_u8[fi].astype(np.float32) * (1.0 / 255.0)
                     for fi in needed_ids
@@ -1504,7 +1874,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     enabled=True,
                     timeout_s=float(args.advisor_timeout),
                     on_unavailable=str(args.advisor_on_unavailable),
-                    sampled_frame_spec=(crop_ids, mid_id),
+                    safety_strict=bool(args.advisor_safety_strict),
+                    sampled_frame_spec=by_shot_spec,
                 )
 
         if is_still:
@@ -1542,6 +1913,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 track=track,
                 advice=advice,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 warp_strength=float(args.strength),
                 roi_mode=str(args.roi_mode),
@@ -1576,6 +1951,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 view_angle=str(args.view_angle),
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 camera_stabilize=not bool(args.no_camera_stabilize),
                 manual_chest_x=float(args.manual_chest_x),

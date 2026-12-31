@@ -164,6 +164,7 @@ def test_warp_self_refine_preserves_outside_mask_and_scales_with_ml():
         confirm_generated_or_cg=True,
         pose_keypoints_json=pose_side,
         warp_mode="additive",
+        bg_lock_mode="off",
     )
     r_large = warp_video_self_refine(
         batch,
@@ -174,6 +175,7 @@ def test_warp_self_refine_preserves_outside_mask_and_scales_with_ml():
         confirm_generated_or_cg=True,
         pose_keypoints_json=pose_side,
         warp_mode="additive",
+        bg_lock_mode="off",
         render_debug=True,
     )
     assert r_large.applied is True
@@ -213,6 +215,7 @@ def test_warp_front_view_and_still_canvas_via_comfy_nodes():
         pose_keypoints_json=_sample_openpose_json("front"),
         warp_mode="additive",
         video_vae_stride="wan_4x",
+        bg_lock_mode="off",
     )
     assert applied is True
     tel = json.loads(tel_json)
@@ -236,6 +239,7 @@ def test_warp_front_view_and_still_canvas_via_comfy_nodes():
         view_angle="side_right",
         manual_chest_x=0.56,
         manual_chest_y=0.66,
+        bg_lock_mode="off",
     )
     assert c_applied is True
     assert c_s2 is True

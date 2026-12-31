@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "comfyui-natupy"
-description = "ComfyUI custom nodes for adult-only NatuPy FEM-fitted secondary chest physics: auto-gated prompt translation, dual-side mL simulation, shot-aware thorax tracking, optional semantic advisor, and prompt-preserving V2V physics warping."
-version = "0.2.6"
+description = "ComfyUI custom nodes for adult-only NatuPy FEM-fitted secondary chest physics: 4-layer pure-CPU ONNX perception (Apache-2.0, zero PyTorch), auto-gated prompt translation, dual-side mL simulation, shot-aware tracking, optional multi-shot semantic advisor, and prompt-preserving V2V physics warping."
+version = "0.3.0"
 license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 readme = "README.md"
@@ -13,7 +13,8 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24.0",
     "scipy>=1.11.0",
-    "opencv-python>=4.8.0,<5.0.0",
+    "opencv-python-headless>=4.8.0",
+    "onnxruntime>=1.16.0",
     "NatuPy @ git+https://github.com/mino-minomushi/NatuPy.git@dfc65a6",
 ]
 
@@ -35,9 +36,6 @@ Icon = ""
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["natupy_comfy*"]
-
-[tool.setuptools.package-data]
-natupy_comfy = ["data/*.xml"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

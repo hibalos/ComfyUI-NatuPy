@@ -397,6 +397,23 @@
             "name": "track_all_people"
           },
           "link": null
+        },
+        {
+          "localized_name": "person_mask",
+          "name": "person_mask",
+          "shape": 7,
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "localized_name": "bg_lock_mode",
+          "name": "bg_lock_mode",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "bg_lock_mode"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -445,7 +462,8 @@
         0,
         -12,
         false,
-        false
+        false,
+        "auto"
       ],
       "widgets_values_named": {
         "fps": 24,
@@ -459,7 +477,8 @@
         "manual_px_per_mm": 0,
         "chest_tilt_deg": -12,
         "render_debug": false,
-        "track_all_people": false
+        "track_all_people": false,
+        "bg_lock_mode": "auto"
       },
       "color": "#304b68",
       "bgcolor": "#273647"
@@ -787,6 +806,23 @@
             "name": "per_track_volumes_json"
           },
           "link": null
+        },
+        {
+          "localized_name": "person_mask",
+          "name": "person_mask",
+          "shape": 7,
+          "type": "MASK",
+          "link": null
+        },
+        {
+          "localized_name": "bg_lock_mode",
+          "name": "bg_lock_mode",
+          "shape": 7,
+          "type": "COMBO",
+          "widget": {
+            "name": "bg_lock_mode"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -872,7 +908,8 @@
         -12,
         false,
         "skip_if_multiple",
-        ""
+        "",
+        "auto"
       ],
       "widgets_values_named": {
         "volume_ml": 400,
@@ -901,7 +938,8 @@
         "chest_tilt_deg": -12,
         "render_debug": false,
         "multi_person_mode": "skip_if_multiple",
-        "per_track_volumes_json": ""
+        "per_track_volumes_json": "",
+        "bg_lock_mode": "auto"
       },
       "color": "#225450",
       "bgcolor": "#203a39"

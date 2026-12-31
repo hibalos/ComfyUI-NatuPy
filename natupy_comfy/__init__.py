@@ -1,13 +1,16 @@
-"""Core package for ComfyUI-NatuPy."""
+"""Core package for ComfyUI-NatuPy v0.3.0 (4-layer pure-CPU ONNX perception architecture)."""
 
 from .advisor import (
     CONDITION_MOBILITY_RANK,
     AdvisorResult,
+    ShotAdvice,
     apply_monotonic_advice,
+    apply_monotonic_advice_for_shot,
     is_loopback_url,
     neutral_advice,
     query_semantic_advisor,
     select_advisor_frame_indices,
+    select_advisor_frame_indices_by_shot,
 )
 from .composite import composite_stage2_frames
 from .physics import (
@@ -30,6 +33,7 @@ from .prompt_gate import (
     evaluate_prompt_gate,
 )
 from .tracker import (
+    BG_LOCK_MODES,
     ShotTrack,
     TrackAnalysisResult,
     analyze_video_track,
@@ -47,11 +51,12 @@ from .warp import (
     warp_video_self_refine,
 )
 
-__version__ = "0.2.6"
+__version__ = "0.3.0"
 
 __all__ = [
     "__version__",
     "ACTIVITIES",
+    "BG_LOCK_MODES",
     "CONDITIONS",
     "CONDITION_MOBILITY_RANK",
     "OFFICIAL_VOLUMES_ML",
@@ -62,6 +67,7 @@ __all__ = [
     "GateDecision",
     "ShotTrack",
     "TrackAnalysisResult",
+    "ShotAdvice",
     "AdvisorResult",
     "SubjectDetection",
     "WarpResult",
@@ -78,9 +84,11 @@ __all__ = [
     "analyze_video_track",
     "query_semantic_advisor",
     "apply_monotonic_advice",
+    "apply_monotonic_advice_for_shot",
     "neutral_advice",
     "is_loopback_url",
     "select_advisor_frame_indices",
+    "select_advisor_frame_indices_by_shot",
     "detect_subject_and_chest",
     "compute_pixel_det_j_min",
     "group_latent_mask_temporal",
