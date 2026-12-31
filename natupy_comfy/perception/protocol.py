@@ -1,0 +1,184 @@
+"""Layer 1 perception data contracts and backend protocol (zero ONNX/OpenCV detector coupling)."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
+
+import numpy as np
+
+# COCO-17 keypoint layout indices:
+# 0:nose, 1:l_eye, 2:r_eye, 3:l_ear, 4:r_ear,
+# 5:l_sh, 6:r_sh, 7:l_elb, 8:r_elb, 9:l_wri, 10:r_wri,
+# 11:l_hip, 12:r_hip, 13:l_knee, 14:r_knee, 15:l_ank, 16:r_ank
+COCO17_NAMES: tuple[str, ...] = (
+    "nose",
+    "l_eye",
+    "r_eye",
+    "l_ear",
+    "r_ear",
+    "l_sh",
+    "r_sh",
+    "l_elb",
+    "r_elb",
+    "l_wri",
+    "r_wri",
+    "l_hip",
+    "r_hip",
+    "l_knee",
+    "r_knee",
+    "l_ank",
+    "r_ank",
+)
+
+
+@dataclass
+class AlphaROI:
+    """Native small float32 [0, 1] person alpha matte inside image rect [y0:y1, x0:x1]."""
+
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+    mask_f32: np.ndarray  # (h_small, w_small) float32 in [0, 1]
+
+    def __post_init__(self) -> None:
+        m = np.asarray(self.mask_f32, dtype=np.float32)
+        if m.ndim != 2:
+            raise ValueError(f"AlphaROI.mask_f32 must be 2D, got shape {m.shape}.")
+        self.mask_f32 = np.clip(m, 0.0, 1.0)
+
+    def shifted(self, dx: int, dy: int) -> "AlphaROI":
+        return AlphaROI(
+            x0=int(self.x0) + int(dx),
+            y0=int(self.y0) + int(dy),
+            x1=int(self.x1) + int(dx),
+            y1=int(self.y1) + int(dy),
+            mask_f32=self.mask_f32,
+        )
+
+
+@dataclass
+class PersonPerception:
+    """Single-person detection + COCO-17 pose + optional native person alpha matte."""
+
+    bbox_xyxy: tuple[float, float, float, float]
+    det_score: float
+    kpts_xy: np.ndarray  # (17, 2) float32 in image pixel coords
+    kpts_conf: np.ndarray  # (17,) float32 in [0, 1]
+    person_matte: AlphaROI | None = None
+    source: str = "onnx_yolox_rtmpose"
+    # Optional metadata for manual/external compatibility
+    manual_anchor_xy: tuple[float, float] | None = None
+    manual_px_per_mm: float = 0.0
+    manual_yaw_rad: float = 0.0
+    has_torso_anchor: bool = True
+
+    def __post_init__(self) -> None:
+        xy = np.asarray(self.kpts_xy, dtype=np.float32)
+        cf = np.asarray(self.kpts_conf, dtype=np.float32)
+        if xy.shape != (17, 2):
+            raise ValueError(f"kpts_xy must have shape (17, 2), got {xy.shape}.")
+        if cf.shape != (17,):
+            raise ValueError(f"kpts_conf must have shape (17,), got {cf.shape}.")
+        self.kpts_xy = xy
+        self.kpts_conf = np.clip(cf, 0.0, 1.0)
+
+
+@dataclass
+class FramePerception:
+    """All perceived people for one frame inside a shot (local frame_idx in [0, len(shot)))."""
+
+    frame_idx: int
+    people: list[PersonPerception] = field(default_factory=list)
+    bg_alpha_override: AlphaROI | None = None
+
+
+@runtime_checkable
+class PerceptionBackend(Protocol):
+    """Unified Layer 1 interface returning per-frame perceptions for a shot."""
+
+    def perceive_shot(
+        self,
+        frames_u8_rgb: np.ndarray,
+        *,
+        run_segmentation: bool = True,
+        external_person_mask: np.ndarray | None = None,
+    ) -> list[FramePerception]:
+        ...
+
+    def close(self) -> None:
+        ...
+
+
+def person_matte_from_full_mask(
+    mask_hw: np.ndarray,
+    bbox_xyxy: tuple[float, float, float, float],
+    *,
+    pad_ratio: float = 0.45,
+    max_side: int = 192,
+) -> AlphaROI | None:
+    """Extract a native small AlphaROI covering a person's padded bbox from a full-frame float32 [0, 1] mask."""
+    import cv2
+
+    h, w = mask_hw.shape[:2]
+    bx0, by0, bx1, by1 = bbox_xyxy
+    bw = max(32.0, float(bx1 - bx0))
+    bh = max(32.0, float(by1 - by0))
+    cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+    pad_w = max(bw * (1.0 + pad_ratio), bh * 0.65)
+    pad_h = bh * max(1.15, 1.0 + 0.55 * pad_ratio)
+    x0 = max(0, int(round(cx - 0.5 * pad_w)))
+    x1 = min(w, int(round(cx + 0.5 * pad_w)))
+    y0 = max(0, int(round(cy - 0.5 * pad_h)))
+    y1 = min(h, int(round(cy + 0.5 * pad_h)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    crop = np.clip(np.asarray(mask_hw[y0:y1, x0:x1], dtype=np.float32), 0.0, 1.0)
+    ch, cw = crop.shape[:2]
+    if max(ch, cw) > max_side:
+        scale = max_side / float(max(ch, cw))
+        nw = max(8, int(round(cw * scale)))
+        nh = max(8, int(round(ch * scale)))
+        crop = cv2.resize(crop, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32)
+    return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop)
+
+
+def normalize_external_person_mask(
+    mask: np.ndarray | None,
+    b: int,
+    h: int,
+    w: int,
+) -> np.ndarray | None:
+    """Normalize external person_mask ([B,H,W] or [H,W] float/uint8/bool) to (B, H, W) float32 [0, 1]."""
+    import cv2
+
+    if mask is None:
+        return None
+    raw = np.asarray(mask)
+    if raw.size == 0:
+        raise ValueError("person_mask must not be empty.")
+    if raw.dtype == np.bool_:
+        m = raw.astype(np.float32)
+    elif raw.dtype == np.uint8 and int(raw.max()) > 1:
+        m = raw.astype(np.float32) * np.float32(1.0 / 255.0)
+    else:
+        m = raw.astype(np.float32)
+    if m.ndim == 2:
+        m = np.repeat(m[None, ...], b, axis=0)
+    elif m.ndim == 4 and m.shape[-1] == 1:
+        m = m[..., 0]
+    if m.ndim != 3:
+        raise ValueError(f"Expected person_mask shape (B, H, W) or (H, W), got {m.shape}.")
+    if m.shape[0] == 1 and b > 1:
+        m = np.repeat(m, b, axis=0)
+    elif m.shape[0] < b:
+        m = np.concatenate([m, np.repeat(m[-1:], b - m.shape[0], axis=0)], axis=0)
+    elif m.shape[0] > b:
+        m = m[:b]
+    if m.shape[1] != h or m.shape[2] != w:
+        out = np.empty((b, h, w), dtype=np.float32)
+        for t in range(b):
+            out[t] = cv2.resize(m[t], (w, h), interpolation=cv2.INTER_LINEAR)
+        m = out
+    return np.clip(m, 0.0, 1.0)

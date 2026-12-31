@@ -1,0 +1,104 @@
+"""Deterministic smooth distance-transform background lock driven purely by AlphaROI mattes."""
+
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+from ..perception.protocol import AlphaROI
+from .tps import _get_ellipse_kernel
+
+
+def _compute_bg_lock_keep_roi(
+    fg_small: np.ndarray,
+    gc_x0: int,
+    gc_y0: int,
+    gc_x1: int,
+    gc_y1: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    yaw_rad: float,
+    *,
+    dx_roi: np.ndarray | None = None,
+    dy_roi: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build smooth distance-transform foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside matte)."""
+    rh, rw = y1 - y0, x1 - x0
+    fg_roi = np.zeros((rh, rw), dtype=np.float32)
+    ix0, iy0 = max(x0, gc_x0), max(y0, gc_y0)
+    ix1, iy1 = min(x1, gc_x1), min(y1, gc_y1)
+    if ix1 > ix0 and iy1 > iy0:
+        sh_g, sw_g = fg_small.shape[:2]
+        gc_w = float(max(gc_x1 - gc_x0, 1))
+        gc_h = float(max(gc_y1 - gc_y0, 1))
+        xs_g = ((np.arange(ix0, ix1, dtype=np.float32) - float(gc_x0) + 0.5) * (sw_g / gc_w)) - 0.5
+        ys_g = ((np.arange(iy0, iy1, dtype=np.float32) - float(gc_y0) + 0.5) * (sh_g / gc_h)) - 0.5
+        mx_g, my_g = np.meshgrid(xs_g, ys_g)
+        fg_roi[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = cv2.remap(
+            fg_small, mx_g, my_g, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0
+        )
+
+    bg_bin_u8 = (fg_roi < 0.80).astype(np.uint8)
+    px_step = max(
+        float(gc_x1 - gc_x0) / max(float(fg_small.shape[1]), 1.0),
+        float(gc_y1 - gc_y0) / max(float(fg_small.shape[0]), 1.0),
+    )
+    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
+    if yaw_deg >= 60.0:
+        k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.7)) + 1))
+    else:
+        k_sz = max(7, min(11, 2 * int(math.ceil(px_step)) + 1))
+    bg_dil_u8 = cv2.dilate(bg_bin_u8, _get_ellipse_kernel(k_sz))
+    dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
+    if dx_roi is not None and dy_roi is not None and dx_roi.size and dy_roi.size:
+        max_d = float(max(float(np.max(np.abs(dx_roi))), float(np.max(np.abs(dy_roi))), 1.0))
+    else:
+        max_d = 4.0
+    ramp_px = float(np.clip(2.2 * max_d + 8.0, 14.0, 34.0))
+    t = np.clip(dist * np.float32(1.0 / max(ramp_px, 1e-6)), np.float32(0.0), np.float32(1.0))
+    return t * t * (np.float32(3.0) - np.float32(2.0) * t)
+
+
+def compute_bg_lock_from_alpha_roi(
+    matte: AlphaROI,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    yaw_rad: float,
+    *,
+    dx_roi: np.ndarray | None = None,
+    dy_roi: np.ndarray | None = None,
+) -> np.ndarray:
+    """Compute smooth distance-transform bg_lock weight directly from a Layer-1 AlphaROI."""
+    return _compute_bg_lock_keep_roi(
+        matte.mask_f32,
+        matte.x0,
+        matte.y0,
+        matte.x1,
+        matte.y1,
+        x0,
+        y0,
+        x1,
+        y1,
+        yaw_rad,
+        dx_roi=dx_roi,
+        dy_roi=dy_roi,
+    )
+
+
+def alpha_roi_to_full_mask(matte: AlphaROI, height: int, width: int) -> np.ndarray:
+    """Expand a native small AlphaROI to a full-frame (H, W) float32 [0, 1] alpha mask."""
+    out = np.zeros((height, width), dtype=np.float32)
+    x0 = max(0, min(width, int(matte.x0)))
+    y0 = max(0, min(height, int(matte.y0)))
+    x1 = max(x0, min(width, int(matte.x1)))
+    y1 = max(y0, min(height, int(matte.y1)))
+    if x1 <= x0 or y1 <= y0:
+        return out
+    out[y0:y1, x0:x1] = cv2.resize(matte.mask_f32, (x1 - x0, y1 - y0), interpolation=cv2.INTER_LINEAR)
+    return np.clip(out, 0.0, 1.0)

@@ -1,0 +1,1799 @@
+"""Layer 2 Temporal orchestrator: ShotTrack, TrackAnalysisResult, and analyze_video_track."""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Any
+
+import cv2
+import numpy as np
+
+from ..perception.external_passthrough import (
+    ExternalPassthroughBackend,
+    extract_pose_per_frame_coco17,
+)
+from ..perception.manual import (
+    ManualPerceptionBackend,
+    build_manual_ref_bank,
+    manual_chest_bbox,
+    register_manual_ref_patches,
+)
+from ..perception.protocol import (
+    AlphaROI,
+    FramePerception,
+    PerceptionBackend,
+    PersonPerception,
+    normalize_external_person_mask,
+    person_matte_from_full_mask,
+)
+from .cadence import measure_fg_cadence
+from .camera import (
+    compute_camera_motion_step,
+    estimate_high_freq_noise_px,
+    repair_camera_steps,
+    zero_phase_bandpass,
+)
+from .fail_closed import compute_fail_closed_w_track, detect_ambiguous_crossing
+from .kinematics import (
+    apply_view_override_yaw,
+    coco17_to_obs_dict,
+    compute_framing_visibility,
+    compute_thorax_kinematics,
+    smoothstep,
+    yaw_to_view_label,
+)
+from .occlusion import (
+    compute_occ_metrics_for_shot,
+    merge_occ_patch,
+    normalize_external_occlusion_mask,
+    rasterize_pose_capsules,
+)
+from .shots import detect_shot_cuts
+from .tracklet import (
+    PersonObs,
+    filter_persistent_tracklets,
+    match_tracklets,
+    summarize_detected_people,
+)
+
+_ELLIPSE_3X3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+_ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+BG_LOCK_MODES: tuple[str, ...] = ("auto", "external_only", "off")
+
+
+@dataclass
+class ShotTrack:
+    """Tracked geometry, camera-compensated drives, SNR-gated chest signal, mattes, and occlusion state for one shot."""
+
+    start: int
+    end: int
+    eligible: bool
+    reason: str
+    detection_method: str
+    person_count: int
+    selected_track: int
+    px_per_mm: float
+    anchor_type: str
+    anchor_x_px: np.ndarray
+    anchor_y_px: np.ndarray
+    drive_x_m: np.ndarray
+    drive_y_m: np.ndarray
+    drive_z_m: np.ndarray
+    yaw_rad: np.ndarray
+    view_angle: str
+    chest_tilt_deg: float
+    camera_comp_method: str
+    tracker_noise_px: float
+    observed_rel_y_px: np.ndarray
+    observed_conf: np.ndarray
+    occ_coverage: np.ndarray
+    is_quasi_static_occ: np.ndarray
+    has_external_matte: bool
+    w_track: np.ndarray
+    w_yaw: np.ndarray
+    w_pose: np.ndarray
+    w_visible: np.ndarray
+    thorax_roi_f0: tuple[int, int, int, int] = (0, 0, 0, 0)
+    pose_per_frame: list[dict[str, tuple[float, float, float]] | None] = field(default_factory=list)
+    detected_people_f0: list[dict[str, Any]] = field(default_factory=list)
+    sub_tracks: list["ShotTrack"] = field(default_factory=list)
+    manual_tracking_lost_frames: int = 0
+    cadence_mode: str = "continuous"
+    fg_hold_mask: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    # v0.3.0 perception/fail-closed payloads (optional with backward-compatible defaults)
+    person_mattes: list[AlphaROI | None] = field(default_factory=list)
+    bg_lock_mode: str = "auto"
+    matte_active: bool = False
+    matte_collapse_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    crossing_flags: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
+    fail_closed_reasons: list[str] = field(default_factory=list)
+
+    @property
+    def length(self) -> int:
+        return self.end - self.start
+
+
+@dataclass
+class TrackAnalysisResult:
+    """Full-clip tracking payload (`NATUPY_TRACK`) passed from NatuPyTrackAndAnalyze to Warp/Advisor."""
+
+    frames: int
+    height: int
+    width: int
+    fps: float
+    shots: list[ShotTrack]
+    occlusion_mask: np.ndarray
+    has_external_matte: bool
+    has_eligible_subject: bool
+    reason: str
+    debug_rgb: np.ndarray | None = None
+    occ_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = None
+
+    def to_summary_dict(self) -> dict[str, Any]:
+        return {
+            "frames": self.frames,
+            "height": self.height,
+            "width": self.width,
+            "fps": float(self.fps),
+            "shot_count": len(self.shots),
+            "has_eligible_subject": bool(self.has_eligible_subject),
+            "has_external_matte": bool(self.has_external_matte),
+            "reason": self.reason,
+            "shots": [
+                {
+                    "start": s.start,
+                    "end": s.end,
+                    "eligible": bool(s.eligible),
+                    "reason": s.reason,
+                    "detection_method": s.detection_method,
+                    "person_count": s.person_count,
+                    "selected_track": s.selected_track,
+                    "view_angle": s.view_angle,
+                    "px_per_mm": round(float(s.px_per_mm), 3),
+                    "camera_comp_method": s.camera_comp_method,
+                    "tracker_noise_px": round(float(s.tracker_noise_px), 3),
+                    "mean_yaw_deg": round(float(math.degrees(float(np.mean(s.yaw_rad)))), 1) if len(s.yaw_rad) else 0.0,
+                    "mean_occ_coverage": round(float(np.mean(s.occ_coverage)), 3) if len(s.occ_coverage) else 0.0,
+                    "quasi_static_occ_frames": int(np.sum(s.is_quasi_static_occ)),
+                    "mean_observed_conf": round(float(np.mean(s.observed_conf)), 3) if len(s.observed_conf) else 0.0,
+                    "mean_w_visible": round(float(np.mean(s.w_visible)), 3) if len(s.w_visible) else 0.0,
+                    "mean_w_track": round(float(np.mean(s.w_track)), 3) if len(s.w_track) else 0.0,
+                    "matte_collapse_frames": int(np.sum(s.matte_collapse_flags)) if len(s.matte_collapse_flags) else 0,
+                    "crossing_frames": int(np.sum(s.crossing_flags)) if len(s.crossing_flags) else 0,
+                    "manual_tracking_lost_frames": int(s.manual_tracking_lost_frames),
+                    "cadence_mode": s.cadence_mode,
+                    "fg_hold_frames": int(np.sum(s.fg_hold_mask)),
+                    "bg_lock_mode": s.bg_lock_mode,
+                    "detected_people": s.detected_people_f0,
+                    "sub_track_count": len(s.sub_tracks),
+                }
+                for s in self.shots
+            ],
+        }
+
+    def to_json(self) -> str:
+        return json.dumps(self.to_summary_dict(), indent=2, ensure_ascii=False)
+
+
+def _make_ineligible_shot(
+    start: int,
+    end: int,
+    reason: str,
+    method: str,
+    person_count: int,
+    target_track: int,
+    has_external_matte: bool,
+    detected_people_f0: list[dict[str, Any]] | None = None,
+    bg_lock_mode: str = "auto",
+) -> ShotTrack:
+    n = end - start
+    z = np.zeros(n, dtype=np.float64)
+    zf = np.zeros(n, dtype=np.float32)
+    zb = np.zeros(n, dtype=bool)
+    return ShotTrack(
+        start=start,
+        end=end,
+        eligible=False,
+        reason=reason,
+        detection_method=method,
+        person_count=person_count,
+        selected_track=target_track,
+        px_per_mm=0.5,
+        anchor_type="thorax_midline",
+        anchor_x_px=z.copy(),
+        anchor_y_px=z.copy(),
+        drive_x_m=z.copy(),
+        drive_y_m=z.copy(),
+        drive_z_m=z.copy(),
+        yaw_rad=z.copy(),
+        view_angle="front",
+        chest_tilt_deg=0.0,
+        camera_comp_method="disabled",
+        tracker_noise_px=0.0,
+        observed_rel_y_px=z.copy(),
+        observed_conf=zf.copy(),
+        occ_coverage=zf.copy(),
+        is_quasi_static_occ=zb,
+        has_external_matte=has_external_matte,
+        w_track=zf.copy(),
+        w_yaw=zf.copy(),
+        w_pose=zf.copy(),
+        w_visible=zf.copy(),
+        pose_per_frame=[None] * n,
+        detected_people_f0=list(detected_people_f0) if detected_people_f0 else [],
+        manual_tracking_lost_frames=0,
+        cadence_mode="continuous",
+        fg_hold_mask=zb.copy(),
+        person_mattes=[None] * n,
+        bg_lock_mode=bg_lock_mode,
+        matte_active=False,
+        matte_collapse_flags=zb.copy(),
+        crossing_flags=zb.copy(),
+        fail_closed_reasons=[reason] * n,
+    )
+
+
+def _person_perception_to_obs(frame_idx: int, p: PersonPerception, img_h: int) -> PersonObs:
+    kin = compute_thorax_kinematics(p, img_h)
+    kpts_dict = coco17_to_obs_dict(p.kpts_xy, p.kpts_conf) if p.source != "manual" else {}
+    return PersonObs(
+        frame_idx=frame_idx,
+        bbox=p.bbox_xyxy,
+        torso_xy=(float(kin["anchor_x"]), float(kin["anchor_y"])),
+        anchor_type=("chest_apex" if p.source == "manual" else "thorax_midline"),
+        px_per_mm=float(kin["ppm"]),
+        yaw_rad=float(kin["yaw_rad"]),
+        confidence=float(p.det_score),
+        keypoints=kpts_dict,
+        kpts_xy=p.kpts_xy,
+        kpts_conf=p.kpts_conf,
+        method=p.source,
+        has_torso_anchor=bool(p.has_torso_anchor and kin["has_torso"]),
+        person_matte=p.person_matte,
+        c_yaw=float(kin["c_yaw"]),
+        face_conf=float(kin["face_conf"]),
+        w_yaw=float(kin["w_yaw"]),
+        w_pose=float(kin["w_pose"]),
+        native_view=yaw_to_view_label(float(kin["yaw_rad"])),
+        native_px_per_mm=float(kin["ppm"]),
+    )
+
+
+def _build_track_from_obs(
+    shot_u8: np.ndarray,
+    st: int,
+    en: int,
+    fps: float,
+    *,
+    grays_s: list[np.ndarray],
+    scale_x: float,
+    scale_y: float,
+    scale_inv: float,
+    valid_obs: list[PersonObs],
+    other_tracks: list[list[PersonObs]],
+    all_people_boxes: list[list[tuple[float, float, float, float]]],
+    person_count: int,
+    selected_tid: int,
+    detected_people_f0: list[dict[str, Any]],
+    ext_occ_shot: np.ndarray | None,
+    ext_person_shot: np.ndarray | None,
+    bg_lock_mode: str,
+    matte_required: bool,
+    seg_provider: Any,
+    roi_mode: str,
+    view_angle: str,
+    camera_stabilize: bool,
+    chest_tilt_deg: float,
+    is_single_frame_pose: bool,
+    compact_occ: bool,
+    occ_out: np.ndarray | None,
+    sparse_occ: bool,
+    occ_patches_out: list[tuple[int, int, int, int, np.ndarray] | None] | None,
+) -> tuple[ShotTrack, np.ndarray]:
+    n, h, w = shot_u8.shape[:3]
+    hs, ws = grays_s[0].shape[:2]
+    has_ext_occ = ext_occ_shot is not None
+    use_sparse_occ = bool(sparse_occ and not has_ext_occ and occ_patches_out is not None)
+    det_method = valid_obs[0].method
+    anchor_type = valid_obs[0].anchor_type
+
+    if has_ext_occ:
+        assert ext_occ_shot is not None
+        if occ_out is not None:
+            if compact_occ and occ_out.dtype == np.uint8:
+                shot_occ = occ_out
+                shot_occ[:] = np.clip(np.rint(ext_occ_shot * 255.0), 0.0, 255.0).astype(np.uint8)
+            else:
+                shot_occ = occ_out
+                shot_occ[:] = ext_occ_shot
+        else:
+            shot_occ = ext_occ_shot.copy()
+        has_occ_frame = np.ones(n, dtype=bool)
+        shot_occ_patches: list[tuple[int, int, int, int, np.ndarray] | None] = [None] * n
+    elif use_sparse_occ:
+        shot_occ = np.zeros((0, 0, 0), dtype=np.uint8)
+        has_occ_frame = np.zeros(n, dtype=bool)
+        shot_occ_patches = occ_patches_out if occ_patches_out is not None else [None] * n
+    else:
+        shot_occ = occ_out if occ_out is not None else np.zeros((n, h, w), dtype=np.uint8 if compact_occ else np.float32)
+        shot_occ.fill(0)
+        has_occ_frame = np.zeros(n, dtype=bool)
+        shot_occ_patches = [None] * n
+
+    # Map observations by local frame index
+    selected_obs: list[PersonObs | None] = [None] * n
+    for o in valid_obs:
+        if 0 <= o.frame_idx < n:
+            selected_obs[o.frame_idx] = o
+
+    # Boundary-safe robust shot-level reference px_per_mm (median across valid observations)
+    raw_ppms = np.array([o.px_per_mm for o in valid_obs], dtype=np.float64)
+    px_per_mm = float(np.clip(float(np.median(raw_ppms)), 0.15, 4.0))
+    ppm_series = np.full(n, px_per_mm, dtype=np.float64)
+    for o in valid_obs:
+        ppm_series[o.frame_idx] = float(o.px_per_mm)
+    if len(valid_obs) >= 2 and not is_single_frame_pose:
+        f_ids = np.array([o.frame_idx for o in valid_obs], dtype=np.float64)
+        ppm_series = np.interp(np.arange(n, dtype=np.float64), f_ids, raw_ppms)
+
+    # Native per-frame yaw, w_yaw, w_pose (interpolated smoothly across short 1f gaps; post-selection view override applied after!)
+    yaw_native = np.zeros(n, dtype=np.float64)
+    w_yaw_arr = np.ones(n, dtype=np.float32)
+    w_pose_arr = np.ones(n, dtype=np.float32)
+    if len(valid_obs) >= 2 and not is_single_frame_pose:
+        f_ids = np.array([o.frame_idx for o in valid_obs], dtype=np.float64)
+        unwrapped = np.unwrap([o.yaw_rad for o in valid_obs])
+        all_t = np.arange(n, dtype=np.float64)
+        yaw_native = np.interp(all_t, f_ids, unwrapped)
+        w_yaw_arr = np.interp(all_t, f_ids, [o.w_yaw for o in valid_obs]).astype(np.float32)
+        w_pose_arr = np.interp(all_t, f_ids, [o.w_pose for o in valid_obs]).astype(np.float32)
+        # Preserve exact hard zeros at observed back-view / raised-arm frames
+        for o in valid_obs:
+            if o.w_yaw <= 1e-6:
+                w_yaw_arr[o.frame_idx] = 0.0
+            if o.w_pose <= 1e-6:
+                w_pose_arr[o.frame_idx] = 0.0
+    else:
+        first_o = valid_obs[0]
+        yaw_native[:] = float(first_o.yaw_rad)
+        w_yaw_arr[:] = np.float32(first_o.w_yaw)
+        w_pose_arr[:] = np.float32(first_o.w_pose)
+
+    # Post-selection view projection (NEVER alters detection, person count, or identity!)
+    yaw_rad = apply_view_override_yaw(yaw_native, view_angle)
+    if view_angle != "auto":
+        # Explicit view_angle overrides yaw direction for projection, while keeping real-pose back-view safety!
+        rep_view = view_angle
+        if det_method != "manual" and float(np.max(w_yaw_arr)) < 0.05:
+            pass
+        elif det_method == "manual":
+            w_yaw_arr[:] = 1.0
+    else:
+        # Use non-back representative view label if clip turns briefly; otherwise median yaw label
+        med_yaw = float(np.median(np.unwrap(yaw_rad)))
+        rep_view = yaw_to_view_label(med_yaw)
+
+    tilt_deg = float(chest_tilt_deg) if abs(math.degrees(float(np.median(yaw_rad)))) >= 55.0 else 0.0
+
+    # Seed anchor coordinates
+    first_obs = valid_obs[0]
+    anchor_x = np.full(n, float(first_obs.torso_xy[0]), dtype=np.float64)
+    anchor_y = np.full(n, float(first_obs.torso_xy[1]), dtype=np.float64)
+    subj_vx = np.zeros(n, dtype=np.float64)
+    subj_vy = np.zeros(n, dtype=np.float64)
+    cam_dx = np.zeros(n, dtype=np.float64)
+    cam_dy = np.zeros(n, dtype=np.float64)
+    ransac_valid = np.zeros(max(0, n - 1), dtype=bool)
+    obs_rel_vy = np.zeros(n, dtype=np.float64)
+    obs_conf = np.zeros(n, dtype=np.float32)
+
+    def _upper_sternum_box_px(ax: float, ay: float, yt: float) -> tuple[int, int, int, int]:
+        cx = ax + (35.0 * math.sin(yt) * px_per_mm if anchor_type == "thorax_midline" else 0.0)
+        cy = ay - 45.0 * px_per_mm
+        rx = max(24.0, 120.0 * px_per_mm)
+        ry = max(24.0, 100.0 * px_per_mm)
+        x0 = max(0, min(w - 1, int(round(cx - rx))))
+        y0 = max(0, min(h - 1, int(round(cy - ry))))
+        x1 = max(x0 + 4, min(w, int(round(cx + rx))))
+        y1 = max(y0 + 4, min(h, int(round(cy + ry))))
+        if x1 - x0 < 24:
+            x0 = max(0, x1 - 24)
+            x1 = min(w, x0 + 24)
+        if y1 - y0 < 24:
+            y0 = max(0, y1 - 24)
+            y1 = min(h, y0 + 24)
+        return (x0, y0, x1, y1)
+
+    thorax_roi_f0 = _upper_sternum_box_px(first_obs.torso_xy[0], first_obs.torso_xy[1], float(yaw_rad[0]))
+
+    dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
+
+    # Back-propagate anchor if first_obs.frame_idx > 0
+    for t in range(first_obs.frame_idx, 0, -1):
+        fl = dis.calc(grays_s[t - 1], grays_s[t], None)
+        bx0, by0, bx1, by1 = _upper_sternum_box_px(anchor_x[t], anchor_y[t], float(yaw_rad[t]))
+        sx0, sy0 = max(0, int(bx0 * scale_x)), max(0, int(by0 * scale_y))
+        sx1, sy1 = min(ws, max(sx0 + 4, int(bx1 * scale_x))), min(hs, max(sy0 + 4, int(by1 * scale_y)))
+        if sx1 > sx0 and sy1 > sy0:
+            patch = fl[sy0:sy1, sx0:sx1]
+            vx_m = float(np.median(patch[..., 0])) / scale_x
+            vy_m = float(np.median(patch[..., 1])) / scale_y
+        else:
+            vx_m = vy_m = 0.0
+        anchor_x[t - 1] = anchor_x[t] - vx_m
+        anchor_y[t - 1] = anchor_y[t] - vy_m
+
+    # Frame-0 explicit pose capsules
+    occ_bboxes: list[tuple[int, int, int, int] | None] = [None] * n
+    if not has_ext_occ and selected_obs[0] is not None and selected_obs[0].keypoints:
+        occ_0 = rasterize_pose_capsules(
+            selected_obs[0].keypoints,
+            float(yaw_rad[0]),
+            float(anchor_x[0]),
+            px_per_mm,
+            h,
+            w,
+            compact_u8=(compact_occ or use_sparse_occ),
+        )
+        if occ_0 is not None:
+            if use_sparse_occ:
+                ny0, nx0 = np.nonzero(occ_0)
+                if ny0.size > 0:
+                    px0, px1 = int(nx0.min()), int(nx0.max()) + 1
+                    py0, py1 = int(ny0.min()), int(ny0.max()) + 1
+                    shot_occ_patches[0] = (px0, py0, px1, py1, occ_0[py0:py1, px0:px1].copy())
+                    has_occ_frame[0] = True
+            else:
+                shot_occ[0] = occ_0
+                has_occ_frame[0] = True
+
+    # Reference-anchored multi-patch manual ROI tracker (zero Haar/Anime cascade calls!)
+    use_manual_ref = (roi_mode == "manual" or det_method == "manual") and n >= 4
+    manual_ref_bank_0: list[tuple[np.ndarray, float, float, int, int]] = []
+    manual_rgb_bank_0: list[tuple[np.ndarray, int, int, int, int]] = []
+    manual_kf_banks: list[tuple[int, list[tuple[np.ndarray, float, float, int, int]]]] = []
+    manual_f0_is_periodic = False
+    manual_loss_guard = False
+    manual_loss_frames_thr = 12
+    cx0_m, cy0_m = float(anchor_x[0]), float(anchor_y[0])
+    if use_manual_ref:
+        gray0_full = cv2.cvtColor(shot_u8[0], cv2.COLOR_RGB2GRAY)
+        manual_ref_bank_0 = build_manual_ref_bank(gray0_full, cx0_m, cy0_m, float(yaw_rad[0]), px_per_mm)
+        if len(manual_ref_bank_0) >= 3:
+            r_self = max(28, min(96, int(round(75.0 * px_per_mm))))
+            self_margins: list[float] = []
+            for tmpl_s, rel_xs, rel_ys, pws, phs in manual_ref_bank_0:
+                rx0_i = int(round(cx0_m + rel_xs))
+                ry0_i = int(round(cy0_m + rel_ys))
+                manual_rgb_bank_0.append(
+                    (shot_u8[0, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws].copy(), rx0_i, ry0_i, pws, phs)
+                )
+                sx0_s, sy0_s = max(0, rx0_i - r_self), max(0, ry0_i - r_self)
+                sx1_s, sy1_s = min(w, rx0_i + pws + r_self), min(h, ry0_i + phs + r_self)
+                if sx1_s - sx0_s >= pws + 2 and sy1_s - sy0_s >= phs + 2:
+                    res_self = cv2.matchTemplate(gray0_full[sy0_s:sy1_s, sx0_s:sx1_s], tmpl_s, cv2.TM_CCOEFF_NORMED)
+                    _, bv_s, _, (bx_s, by_s) = cv2.minMaxLoc(res_self)
+                    sr_s = max(6, min(pws, phs) // 3)
+                    res_self[
+                        max(0, by_s - sr_s) : min(res_self.shape[0], by_s + sr_s + 1),
+                        max(0, bx_s - sr_s) : min(res_self.shape[1], bx_s + sr_s + 1),
+                    ] = -1.0
+                    sv_s = float(res_self.max()) if res_self.size > 0 else -1.0
+                    self_margins.append(float(bv_s) - max(sv_s, -1.0))
+            if self_margins and float(np.median(self_margins)) <= 0.12:
+                manual_f0_is_periodic = True
+        manual_loss_guard = len(manual_ref_bank_0) >= 3 and n >= 12
+        manual_loss_frames_thr = 12 if n > 16 else min(10, max(6, n // 2))
+
+    manual_k_idx: list[int] = [0]
+    manual_k_err_x: list[float] = [0.0]
+    manual_k_err_y: list[float] = [0.0]
+    manual_last_err_x = 0.0
+    manual_last_err_y = 0.0
+    manual_last_good_xy: tuple[float, float] = (cx0_m, cy0_m)
+    manual_last_good_t = 0
+    manual_last_check_t = 0
+    manual_prev_check_cur_xy: tuple[float, float] = (cx0_m, cy0_m)
+    manual_last_kf_t = 0
+    manual_lost_run = 0
+    manual_unval_checks = 0
+    manual_in_miss = False
+    manual_in_lost = False
+    manual_search_frozen_xy: tuple[float, float] | None = None
+    manual_lost_flags = np.zeros(n, dtype=bool)
+    manual_cur_scale = 1.0
+
+    cur_x = float(anchor_x[0])
+    cur_y = float(anchor_y[0])
+    for t in range(1, n):
+        fl = dis.calc(grays_s[t - 1], grays_s[t], None)
+        yaw_prev = float(yaw_rad[t - 1])
+        track_box_x = cur_x + manual_last_err_x if (use_manual_ref and not manual_in_lost) else cur_x
+        track_box_y = cur_y + manual_last_err_y if (use_manual_ref and not manual_in_lost) else cur_y
+        if use_manual_ref and manual_in_lost and manual_search_frozen_xy is not None:
+            track_box_x, track_box_y = manual_search_frozen_xy
+        bx0, by0, bx1, by1 = _upper_sternum_box_px(track_box_x, track_box_y, yaw_prev)
+        sx0, sy0 = max(0, int(round(bx0 * scale_x))), max(0, int(round(by0 * scale_y)))
+        sx1, sy1 = min(ws, int(round(bx1 * scale_x))), min(hs, int(round(by1 * scale_y)))
+
+        strong_count = 0
+        if sx1 - sx0 >= 4 and sy1 - sy0 >= 4:
+            g_patch = grays_s[t - 1][sy0:sy1, sx0:sx1].astype(np.float32)
+            gx = cv2.Sobel(g_patch, cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(g_patch, cv2.CV_32F, 0, 1, ksize=3)
+            gmag = np.hypot(gx, gy)
+            fl_patch = fl[sy0:sy1, sx0:sx1]
+            thr_g = max(8.0, float(np.percentile(gmag, 60)))
+            strong = gmag >= thr_g
+            strong_count = int(strong.sum())
+            if strong_count >= 12:
+                vx = float(np.median(fl_patch[..., 0][strong])) / scale_x
+                vy = float(np.median(fl_patch[..., 1][strong])) / scale_y
+            else:
+                vx = float(np.median(fl_patch[..., 0])) / scale_x
+                vy = float(np.median(fl_patch[..., 1])) / scale_y
+        else:
+            vx = vy = 0.0
+
+        subj_vx[t] = vx
+        subj_vy[t] = vy
+
+        # Use direct pose observation whenever present on non-manual tracks; DIS bridges 1f blips / single-frame pose
+        if selected_obs[t] is not None and det_method != "manual":
+            cur_x = float(selected_obs[t].torso_xy[0])
+            cur_y = float(selected_obs[t].torso_xy[1])
+            if selected_obs[t - 1] is not None and strong_count < 12:
+                subj_vx[t] = cur_x - float(selected_obs[t - 1].torso_xy[0])
+                subj_vy[t] = cur_y - float(selected_obs[t - 1].torso_xy[1])
+        else:
+            cur_x += vx
+            cur_y += vy
+
+        anchor_x[t] = cur_x
+        anchor_y[t] = cur_y
+
+        # Reference-anchored multi-patch validation for manual ROI
+        if use_manual_ref and len(manual_ref_bank_0) >= 2:
+            if manual_in_miss or manual_in_lost:
+                check_stride = 2
+            elif n <= 16:
+                check_stride = 3
+            else:
+                check_stride = 6
+            if t == n - 1 or (t - manual_last_check_t) >= check_stride:
+                if (manual_in_lost or manual_in_miss) and manual_search_frozen_xy is not None:
+                    pred_x, pred_y = manual_search_frozen_xy
+                else:
+                    pred_x, pred_y = cur_x + manual_last_err_x, cur_y + manual_last_err_y
+                gray_t_full = cv2.cvtColor(shot_u8[t], cv2.COLOR_RGB2GRAY)
+                acc_0, dx_0, dy_0, ncc_0, med_0, inl_0, mar_0, sc_0 = register_manual_ref_patches(
+                    gray_t_full,
+                    manual_ref_bank_0,
+                    pred_x,
+                    pred_y,
+                    px_per_mm,
+                    wide_search=manual_in_lost,
+                    cur_scale=manual_cur_scale,
+                    multi_scale=False,
+                )
+                if (not acc_0) or med_0 < 0.88:
+                    acc_ms, dx_ms, dy_ms, ncc_ms, med_ms, inl_ms, mar_ms, sc_ms = register_manual_ref_patches(
+                        gray_t_full,
+                        manual_ref_bank_0,
+                        pred_x,
+                        pred_y,
+                        px_per_mm,
+                        wide_search=manual_in_lost,
+                        cur_scale=manual_cur_scale,
+                        multi_scale=True,
+                    )
+                    if acc_ms and (not acc_0 or (inl_ms, med_ms) > (inl_0, med_0)):
+                        acc_0, dx_0, dy_0, ncc_0, med_0, inl_0, mar_0, sc_0 = (
+                            acc_ms,
+                            dx_ms,
+                            dy_ms,
+                            ncc_ms,
+                            med_ms,
+                            inl_ms,
+                            mar_ms,
+                            sc_ms,
+                        )
+                    elif not acc_0 and med_ms > med_0:
+                        ncc_0, med_0 = ncc_ms, med_ms
+
+                accepted = False
+                corr_dx = corr_dy = 0.0
+                best_ncc, best_med_ncc = ncc_0, med_0
+                best_inliers, best_margin, best_scale = 0, 0.0, manual_cur_scale
+                matched_f0 = False
+                if acc_0:
+                    accepted, corr_dx, corr_dy, best_inliers, best_margin, best_scale, matched_f0 = (
+                        True,
+                        dx_0,
+                        dy_0,
+                        inl_0,
+                        mar_0,
+                        sc_0,
+                        True,
+                    )
+                elif manual_kf_banks:
+                    for _, kf_bank in reversed(manual_kf_banks):
+                        acc_k, dx_k, dy_k, ncc_k, med_k, inl_k, mar_k, _ = register_manual_ref_patches(
+                            gray_t_full, kf_bank, pred_x, pred_y, px_per_mm, wide_search=manual_in_lost
+                        )
+                        best_ncc = max(best_ncc, ncc_k)
+                        best_med_ncc = max(best_med_ncc, med_k)
+                        if acc_k:
+                            accepted, corr_dx, corr_dy, best_inliers, best_margin, best_scale = (
+                                True,
+                                dx_k,
+                                dy_k,
+                                inl_k,
+                                mar_k,
+                                manual_cur_scale,
+                            )
+                            break
+
+                if accepted:
+                    reacq_strong = (
+                        manual_in_lost and best_inliers >= 3 and best_ncc >= 0.70 and best_margin >= 0.10
+                    )
+                    fb_ok = reacq_strong
+                    if not fb_ok:
+                        fl_bwd = dis.calc(grays_s[t], grays_s[t - 1], None)
+                        fb_x0, fb_y0, fb_x1, fb_y1 = _upper_sternum_box_px(pred_x + corr_dx, pred_y + corr_dy, yaw_prev)
+                        fsx0 = max(0, min(ws - 1, int(round(fb_x0 * scale_x))))
+                        fsy0 = max(0, min(hs - 1, int(round(fb_y0 * scale_y))))
+                        fsx1 = max(fsx0 + 1, min(ws, int(round(fb_x1 * scale_x))))
+                        fsy1 = max(fsy0 + 1, min(hs, int(round(fb_y1 * scale_y))))
+                        ff_p = fl[fsy0:fsy1, fsx0:fsx1]
+                        if ff_p.size > 0:
+                            yy_fb, xx_fb = np.mgrid[fsy0:fsy1, fsx0:fsx1]
+                            qx_fb = np.clip(np.rint(xx_fb + ff_p[..., 0]).astype(np.int32), 0, ws - 1)
+                            qy_fb = np.clip(np.rint(yy_fb + ff_p[..., 1]).astype(np.int32), 0, hs - 1)
+                            fb_p = fl_bwd[qy_fb, qx_fb]
+                            fb_err_px = (
+                                float(np.median(np.hypot(ff_p[..., 0] + fb_p[..., 0], ff_p[..., 1] + fb_p[..., 1])))
+                                * scale_inv
+                            )
+                            fb_ok = fb_err_px <= max(3.5, 2.5 * scale_inv)
+                    if not fb_ok:
+                        accepted = False
+
+                if accepted:
+                    reg_x = pred_x + corr_dx
+                    reg_y = pred_y + corr_dy
+                    manual_last_err_x = reg_x - cur_x
+                    manual_last_err_y = reg_y - cur_y
+                    manual_last_good_xy = (reg_x, reg_y)
+                    manual_last_good_t = t
+                    manual_k_idx.append(t)
+                    manual_k_err_x.append(manual_last_err_x)
+                    manual_k_err_y.append(manual_last_err_y)
+                    manual_lost_run = 0
+                    manual_unval_checks = 0
+                    manual_in_miss = False
+                    manual_in_lost = False
+                    manual_search_frozen_xy = None
+                    if matched_f0:
+                        manual_cur_scale = float(np.clip(best_scale, 0.65, 1.60))
+                    if (
+                        matched_f0
+                        and best_ncc >= 0.65
+                        and (t - manual_last_kf_t) >= 18
+                        and len(manual_kf_banks) < 3
+                        and abs(manual_cur_scale - 1.0) <= 0.12
+                    ):
+                        kf_new = build_manual_ref_bank(gray_t_full, reg_x, reg_y, float(yaw_rad[t]), px_per_mm)
+                        if len(kf_new) >= 3:
+                            manual_kf_banks.append((t, kf_new))
+                            manual_last_kf_t = t
+                else:
+                    torso_w_cur = max(80.0, 210.0 * px_per_mm * manual_cur_scale)
+                    unval_drift = math.hypot(
+                        (cur_x + manual_last_err_x) - manual_last_good_xy[0],
+                        (cur_y + manual_last_err_y) - manual_last_good_xy[1],
+                    )
+                    drift_exceeded = (unval_drift > max(36.0, 0.35 * torso_w_cur)) and (t - manual_last_good_t) >= 4
+                    if manual_in_lost:
+                        manual_search_frozen_xy = manual_last_good_xy
+                    elif len(manual_ref_bank_0) >= 3:
+                        step_since_check = math.hypot(
+                            cur_x - manual_prev_check_cur_xy[0], cur_y - manual_prev_check_cur_xy[1]
+                        )
+                        periodic_stationary_ok = False
+                        if (
+                            manual_lost_run == 0
+                            and manual_f0_is_periodic
+                            and unval_drift <= 4.0
+                            and step_since_check <= 2.5
+                            and best_med_ncc >= 0.92
+                            and manual_rgb_bank_0
+                        ):
+                            rgb_mads: list[float] = []
+                            for ref_rgb, rx0_i, ry0_i, pws, phs in manual_rgb_bank_0:
+                                cur_rgb = shot_u8[t, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws]
+                                if cur_rgb.shape == ref_rgb.shape:
+                                    rgb_mads.append(float(cv2.absdiff(cur_rgb, ref_rgb).mean()))
+                            if rgb_mads and float(np.median(rgb_mads)) <= 12.0:
+                                periodic_stationary_ok = True
+
+                        if periodic_stationary_ok:
+                            manual_lost_run = 0
+                            manual_unval_checks = 0
+                        else:
+                            if not manual_in_miss:
+                                manual_search_frozen_xy = manual_last_good_xy
+                            manual_in_miss = True
+                            manual_unval_checks += 1
+                            manual_lost_run += t - manual_last_check_t
+                            if manual_loss_guard and (
+                                manual_lost_run >= manual_loss_frames_thr
+                                or manual_unval_checks >= 4
+                                or drift_exceeded
+                            ):
+                                fade_start = max(1, t - 6)
+                                manual_lost_flags[fade_start : t + 1] = True
+                                manual_in_lost = True
+                                manual_search_frozen_xy = manual_last_good_xy
+
+                if manual_in_lost:
+                    manual_lost_flags[manual_last_check_t + 1 : t + 1] = True
+                manual_prev_check_cur_xy = (cur_x, cur_y)
+                manual_last_check_t = t
+            elif manual_in_lost:
+                manual_lost_flags[t] = True
+
+        # Camera motion compensation (masking out ALL detected person bboxes)
+        if camera_stabilize:
+            subj_pad_x = int(round(260.0 * px_per_mm * scale_x))
+            subj_pad_top = int(round(320.0 * px_per_mm * scale_y))
+            subj_pad_bot = int(round(260.0 * px_per_mm * scale_y))
+            cx_s = (track_box_x if use_manual_ref else anchor_x[t - 1]) * scale_x
+            cy_s = (track_box_y if use_manual_ref else anchor_y[t - 1]) * scale_y
+            sboxes: list[tuple[int, int, int, int]] = [
+                (
+                    int(round(cx_s - subj_pad_x)),
+                    int(round(cy_s - subj_pad_top)),
+                    int(round(cx_s + subj_pad_x)),
+                    int(round(cy_s + subj_pad_bot)),
+                )
+            ]
+            extra_boxes = all_people_boxes[t - 1] or all_people_boxes[0]
+            for bx0_p, by0_p, bx1_p, by1_p in extra_boxes:
+                sboxes.append(
+                    (
+                        int(round(bx0_p * scale_x)) - 8,
+                        int(round(by0_p * scale_y)) - 8,
+                        int(round(bx1_p * scale_x)) + 8,
+                        int(round(by1_p * scale_y)) + 8,
+                    )
+                )
+            ok_cam, cdx, cdy = compute_camera_motion_step(grays_s[t - 1], grays_s[t], sboxes, (cx_s, cy_s), scale_inv)
+            ransac_valid[t - 1] = ok_cam
+            if ok_cam:
+                cam_dx[t] = cdx
+                cam_dy[t] = cdy
+
+        # Built-in occlusion: COCO-17 depth-ordered forearm+hand capsules + DIS residual outlier blobs
+        ref_prev_x = track_box_x if use_manual_ref else anchor_x[t - 1]
+        ref_prev_y = track_box_y if use_manual_ref else anchor_y[t - 1]
+        chest_cx_prev = ref_prev_x + (100.0 * math.sin(yaw_prev) * px_per_mm if anchor_type == "thorax_midline" else 0.0)
+        chest_cy_prev = ref_prev_y
+        if not has_ext_occ:
+            obs_t = selected_obs[t]
+            occ_f = rasterize_pose_capsules(
+                obs_t.keypoints if obs_t is not None else None,
+                float(yaw_rad[t]),
+                float(anchor_x[t]),
+                px_per_mm,
+                h,
+                w,
+                compact_u8=(compact_occ or use_sparse_occ),
+            )
+            crx = int(round(190.0 * px_per_mm * scale_x))
+            cry = int(round(145.0 * px_per_mm * scale_y))
+            cx0 = max(0, int(round(chest_cx_prev * scale_x - crx)))
+            cx1 = min(ws, int(round(chest_cx_prev * scale_x + crx)))
+            cy0 = max(0, int(round(chest_cy_prev * scale_y - cry)))
+            cy1 = min(hs, int(round(chest_cy_prev * scale_y + cry)))
+            blob_s: np.ndarray | None = None
+            if cx1 - cx0 >= 12 and cy1 - cy0 >= 12:
+                fl_c = fl[cy0:cy1, cx0:cx1]
+                res_x = fl_c[..., 0] / scale_x - subj_vx[t]
+                res_y = fl_c[..., 1] / scale_y - subj_vy[t]
+                res_mag = np.hypot(res_x, res_y)
+                med_res = float(np.median(res_mag))
+                mad_res = float(np.median(np.abs(res_mag - med_res)))
+                out_thr = max(4.0, med_res + 3.0 * max(mad_res, 0.8))
+                outliers = (res_mag > out_thr).astype(np.uint8)
+                outliers = cv2.morphologyEx(outliers, cv2.MORPH_OPEN, _ELLIPSE_3X3)
+                outliers = cv2.morphologyEx(outliers, cv2.MORPH_CLOSE, _ELLIPSE_5X5)
+                num_c, lbls, st_c, _ = cv2.connectedComponentsWithStats(outliers, connectivity=8)
+                box_area = float((cx1 - cx0) * (cy1 - cy0))
+                for cid in range(1, num_c):
+                    frac_c = float(st_c[cid, cv2.CC_STAT_AREA]) / max(box_area, 1.0)
+                    if 0.015 <= frac_c <= 0.70:
+                        if blob_s is None:
+                            blob_s = np.zeros((hs, ws), dtype=np.uint8)
+                        cm = lbls == cid
+                        med_fx = float(np.median(fl_c[..., 0][cm]))
+                        med_fy = float(np.median(fl_c[..., 1][cm]))
+                        ys_b, xs_b = np.nonzero(cm)
+                        dst_x = np.clip(np.round(xs_b + cx0 + med_fx).astype(np.int32), 0, ws - 1)
+                        dst_y = np.clip(np.round(ys_b + cy0 + med_fy).astype(np.int32), 0, hs - 1)
+                        blob_s[dst_y, dst_x] = 1
+            if blob_s is not None:
+                blob_s = cv2.morphologyEx(blob_s, cv2.MORPH_CLOSE, _ELLIPSE_3X3)
+                by_nz, bx_nz = np.nonzero(blob_s)
+                if by_nz.size > 0:
+                    ry0 = max(0, int(math.floor((int(by_nz.min()) - 1) / scale_y)))
+                    ry1 = min(h, int(math.ceil((int(by_nz.max()) + 2) / scale_y)))
+                    rx0 = max(0, int(math.floor((int(bx_nz.min()) - 1) / scale_x)))
+                    rx1 = min(w, int(math.ceil((int(bx_nz.max()) + 2) / scale_x)))
+                    xs_b_up = (np.arange(rx0, rx1, dtype=np.float32) + np.float32(0.5)) * np.float32(
+                        ws / float(w)
+                    ) - np.float32(0.5)
+                    ys_b_up = (np.arange(ry0, ry1, dtype=np.float32) + np.float32(0.5)) * np.float32(
+                        hs / float(h)
+                    ) - np.float32(0.5)
+                    mx_b, my_b = np.meshgrid(xs_b_up, ys_b_up)
+                    blob_roi_f = cv2.remap(
+                        blob_s.astype(np.float32), mx_b, my_b, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                    )
+                    if use_sparse_occ:
+                        blob_sub_u8 = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(255)
+                        p_blob: tuple[int, int, int, int, np.ndarray] | None = (rx0, ry0, rx1, ry1, blob_sub_u8)
+                        if occ_f is not None:
+                            ny_f, nx_f = np.nonzero(occ_f)
+                            if ny_f.size > 0:
+                                fx0, fx1 = int(nx_f.min()), int(nx_f.max()) + 1
+                                fy0, fy1 = int(ny_f.min()), int(ny_f.max()) + 1
+                                p_blob = merge_occ_patch(
+                                    (fx0, fy0, fx1, fy1, occ_f[fy0:fy1, fx0:fx1].copy()), p_blob
+                                )
+                        shot_occ_patches[t] = p_blob
+                        has_occ_frame[t] = True
+                    elif occ_f is None:
+                        if compact_occ:
+                            shot_occ[t, ry0:ry1, rx0:rx1] = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(
+                                255
+                            )
+                        else:
+                            shot_occ[t, ry0:ry1, rx0:rx1] = (blob_roi_f > np.float32(0.35)).astype(np.float32)
+                        occ_bboxes[t] = (rx0, ry0, rx1, ry1)
+                        has_occ_frame[t] = True
+                    else:
+                        if compact_occ:
+                            blob_sub = (blob_roi_f > np.float32(0.35)).astype(np.uint8) * np.uint8(255)
+                            np.maximum(occ_f[ry0:ry1, rx0:rx1], blob_sub, out=occ_f[ry0:ry1, rx0:rx1])
+                        else:
+                            blob_sub_f = (blob_roi_f > np.float32(0.35)).astype(np.float32)
+                            np.maximum(occ_f[ry0:ry1, rx0:rx1], blob_sub_f, out=occ_f[ry0:ry1, rx0:rx1])
+                        shot_occ[t] = occ_f
+                        has_occ_frame[t] = True
+            elif occ_f is not None:
+                if use_sparse_occ:
+                    ny_f, nx_f = np.nonzero(occ_f)
+                    if ny_f.size > 0:
+                        fx0, fx1 = int(nx_f.min()), int(nx_f.max()) + 1
+                        fy0, fy1 = int(ny_f.min()), int(ny_f.max()) + 1
+                        shot_occ_patches[t] = (fx0, fy0, fx1, fy1, occ_f[fy0:fy1, fx0:fx1].copy())
+                        has_occ_frame[t] = True
+                else:
+                    shot_occ[t] = occ_f
+                    has_occ_frame[t] = True
+
+        # SNR-gated observed relative vertical chest motion
+        brx = int(round(140.0 * px_per_mm * scale_x))
+        bry = int(round(100.0 * px_per_mm * scale_y))
+        bx_0 = max(0, int(round(chest_cx_prev * scale_x - brx)))
+        bx_1 = min(ws, int(round(chest_cx_prev * scale_x + brx)))
+        by_0 = max(0, int(round(chest_cy_prev * scale_y - bry)))
+        by_1 = min(hs, int(round(chest_cy_prev * scale_y + bry)))
+        if bx_1 - bx_0 >= 8 and by_1 - by_0 >= 8:
+            b_gray = grays_s[t - 1][by_0:by_1, bx_0:bx_1].astype(np.float32)
+            bgx = cv2.Sobel(b_gray, cv2.CV_32F, 1, 0, ksize=3)
+            bgy = cv2.Sobel(b_gray, cv2.CV_32F, 0, 1, ksize=3)
+            bgmag = np.hypot(bgx, bgy)
+            unocc = np.ones_like(bgmag, dtype=bool)
+            if has_occ_frame[t - 1]:
+                ox0 = max(0, int(math.floor(bx_0 / scale_x)))
+                ox1 = min(w, int(math.ceil(bx_1 / scale_x)))
+                oy0 = max(0, int(math.floor(by_0 / scale_y)))
+                oy1 = min(h, int(math.ceil(by_1 / scale_y)))
+                if use_sparse_occ:
+                    p_prev = shot_occ_patches[t - 1]
+                    if p_prev is not None and ox1 > ox0 and oy1 > oy0:
+                        px0, py0, px1, py1, p_arr = p_prev
+                        ix0, iy0 = max(ox0, px0), max(oy0, py0)
+                        ix1, iy1 = min(ox1, px1), min(oy1, py1)
+                        if ix1 > ix0 and iy1 > iy0:
+                            occ_crop_f = np.zeros((oy1 - oy0, ox1 - ox0), dtype=np.float32)
+                            occ_crop_f[iy0 - oy0 : iy1 - oy0, ix0 - ox0 : ix1 - ox0] = (
+                                p_arr[iy0 - py0 : iy1 - py0, ix0 - px0 : ix1 - px0].astype(np.float32)
+                                * np.float32(1.0 / 255.0)
+                            )
+                            occ_s = cv2.resize(occ_crop_f, (bx_1 - bx_0, by_1 - by_0), interpolation=cv2.INTER_AREA)
+                            unocc = occ_s < 0.25
+                else:
+                    occ_crop = shot_occ[t - 1, oy0:oy1, ox0:ox1]
+                    if occ_crop.size:
+                        occ_crop_f = (
+                            occ_crop.astype(np.float32) * np.float32(1.0 / 255.0)
+                            if (compact_occ and occ_crop.dtype == np.uint8)
+                            else occ_crop
+                        )
+                        occ_s = cv2.resize(occ_crop_f, (bx_1 - bx_0, by_1 - by_0), interpolation=cv2.INTER_AREA)
+                        unocc = occ_s < 0.25
+            if int(unocc.sum()) >= 16:
+                p75 = float(np.percentile(bgmag[unocc], 75))
+                hi_g = unocc & (bgmag >= max(p75, 14.0))
+                if int(hi_g.sum()) >= 8:
+                    vy_bust_vals = fl[by_0:by_1, bx_0:bx_1, 1][hi_g] / scale_y
+                    vy_bust = float(np.median(vy_bust_vals))
+                    obs_rel_vy[t] = vy_bust - subj_vy[t]
+                    med_g = float(np.median(bgmag[hi_g]))
+                    mad_v = float(np.median(np.abs(vy_bust_vals - vy_bust)))
+                    edge_snr = float(np.clip((med_g - 14.0) / 40.0, 0.0, 1.0))
+                    coherence = 1.0 / (1.0 + mad_v / 2.5)
+                    obs_conf[t] = float(np.clip(edge_snr * coherence, 0.0, 1.0))
+
+    # Apply interpolated manual patch corrections
+    if use_manual_ref and len(manual_k_idx) >= 2:
+        order_m = np.argsort(manual_k_idx)
+        km_idx = np.asarray(manual_k_idx, dtype=np.float64)[order_m]
+        km_ex = np.asarray(manual_k_err_x, dtype=np.float64)[order_m]
+        km_ey = np.asarray(manual_k_err_y, dtype=np.float64)[order_m]
+        all_t = np.arange(n, dtype=np.float64)
+        anchor_x = anchor_x + np.interp(all_t, km_idx, km_ex)
+        anchor_y = anchor_y + np.interp(all_t, km_idx, km_ey)
+
+    # Assemble per-frame AlphaROI person mattes (propagating/re-segmenting for manual or single-frame pose!)
+    person_mattes: list[AlphaROI | None] = [None] * n
+    if ext_person_shot is not None:
+        for t in range(n):
+            obs_t = selected_obs[t]
+            bb = obs_t.bbox if obs_t is not None else manual_chest_bbox(anchor_x[t], anchor_y[t], px_per_mm, w, h)
+            person_mattes[t] = person_matte_from_full_mask(ext_person_shot[t], bb)
+    elif matte_required:
+        last_valid_matte: tuple[AlphaROI, float, float] | None = None
+        for t in range(n):
+            obs_t = selected_obs[t]
+            if obs_t is not None and obs_t.person_matte is not None:
+                person_mattes[t] = obs_t.person_matte
+                last_valid_matte = (obs_t.person_matte, float(anchor_x[t]), float(anchor_y[t]))
+            elif seg_provider is not None and (det_method == "manual" or is_single_frame_pose):
+                bb = manual_chest_bbox(anchor_x[t], anchor_y[t], px_per_mm, w, h) if det_method == "manual" else (
+                    first_obs.bbox[0] + (anchor_x[t] - first_obs.torso_xy[0]),
+                    first_obs.bbox[1] + (anchor_y[t] - first_obs.torso_xy[1]),
+                    first_obs.bbox[2] + (anchor_x[t] - first_obs.torso_xy[0]),
+                    first_obs.bbox[3] + (anchor_y[t] - first_obs.torso_xy[1]),
+                )
+                bb_c = (
+                    max(0.0, float(bb[0])),
+                    max(0.0, float(bb[1])),
+                    min(float(w), float(bb[2])),
+                    min(float(h), float(bb[3])),
+                )
+                m_t = seg_provider.segment_person_roi(shot_u8[t], bb_c)
+                person_mattes[t] = m_t
+                last_valid_matte = (m_t, float(anchor_x[t]), float(anchor_y[t]))
+            elif last_valid_matte is not None and obs_t is None and not is_single_frame_pose:
+                # 1-frame detector blip keeps shifted matte; >=2 missing frames fail closed in Trigger #1!
+                prev_m, pax, pay = last_valid_matte
+                person_mattes[t] = prev_m.shifted(int(round(anchor_x[t] - pax)), int(round(anchor_y[t] - pay)))
+
+    # Camera compensation + corroborated RANSAC spike/gap repair
+    use_ransac_comp = bool(camera_stabilize and (float(np.mean(ransac_valid)) if n > 1 else 0.0) >= 0.60 and n > 1)
+    if use_ransac_comp:
+        repair_camera_steps(cam_dx, cam_dy, subj_vx, subj_vy, ransac_valid)
+
+    # Foreground stepped animation cadence detection & continuous drive reconstruction
+    step_px_cad = np.hypot(subj_vx - cam_dx, subj_vy - cam_dy) if use_ransac_comp else np.hypot(subj_vx, subj_vy)
+    cadence_mode, fg_hold_mask = measure_fg_cadence(
+        shot_u8, anchor_x, anchor_y, yaw_rad, anchor_type, px_per_mm, step_px=step_px_cad
+    )
+    active_idx = np.flatnonzero(~fg_hold_mask) if cadence_mode == "stepped_foreground" else np.zeros(0, dtype=np.int64)
+    has_stepped_interp = cadence_mode == "stepped_foreground" and len(active_idx) >= 2
+    all_t_c = np.arange(n, dtype=np.float64) if has_stepped_interp else np.zeros(0, dtype=np.float64)
+    act_f = active_idx.astype(np.float64) if has_stepped_interp else np.zeros(0, dtype=np.float64)
+
+    if not camera_stabilize:
+        comp_method = "disabled"
+        drive_x_px = np.cumsum(subj_vx)
+        drive_y_px = np.cumsum(subj_vy)
+        if has_stepped_interp:
+            drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
+            drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
+        tracker_noise_px = estimate_high_freq_noise_px(drive_x_px, drive_y_px, fps)
+    elif use_ransac_comp:
+        comp_method = "ransac_similarity"
+        drive_x_px = np.cumsum(subj_vx - cam_dx)
+        drive_y_px = np.cumsum(subj_vy - cam_dy)
+        if has_stepped_interp:
+            drive_x_px = np.interp(all_t_c, act_f, drive_x_px[active_idx])
+            drive_y_px = np.interp(all_t_c, act_f, drive_y_px[active_idx])
+        if n >= 12:
+            med_abs_cam_x = abs(float(np.median(cam_dx[1:])))
+            p75_abs_cam_x = float(np.percentile(np.abs(cam_dx[1:]), 75))
+            med_abs_subj_x = float(np.median(np.abs(subj_vx[1:])))
+            end_drift_x_mm = abs(float(drive_x_px[-1] - drive_x_px[0])) / max(px_per_mm, 1e-4)
+            strong_pan = (med_abs_cam_x >= 2.0 or p75_abs_cam_x >= 3.0) and (
+                med_abs_cam_x > 1.5 * max(med_abs_subj_x, 0.5)
+            )
+            drift_pan = end_drift_x_mm > 150.0 and p75_abs_cam_x >= 2.0
+            if strong_pan or drift_pan:
+                drive_x_px = zero_phase_bandpass(drive_x_px, fps, 0.75, 4.5)
+        tracker_noise_px = estimate_high_freq_noise_px(drive_x_px, drive_y_px, fps)
+    else:
+        comp_method = "bandpass_fallback"
+        raw_x = np.cumsum(subj_vx)
+        raw_y = np.cumsum(subj_vy)
+        if has_stepped_interp:
+            raw_x = np.interp(all_t_c, act_f, raw_x[active_idx])
+            raw_y = np.interp(all_t_c, act_f, raw_y[active_idx])
+        tracker_noise_px = estimate_high_freq_noise_px(raw_x, raw_y, fps)
+        drive_x_px = zero_phase_bandpass(raw_x, fps, 0.75, 4.5)
+        drive_y_px = zero_phase_bandpass(raw_y, fps, 0.75, 4.5)
+
+    obs_rel_y_cum = np.cumsum(obs_rel_vy)
+    if has_stepped_interp:
+        obs_rel_y_cum = np.interp(all_t_c, act_f, obs_rel_y_cum[active_idx])
+
+    drive_x_m = (drive_x_px / max(px_per_mm, 1e-4)) * 0.001
+    drive_y_m = (-drive_y_px / max(px_per_mm, 1e-4)) * 0.001
+    drive_z_m = np.zeros(n, dtype=np.float64)
+    observed_rel_y_px = zero_phase_bandpass(obs_rel_y_cum, fps, 0.8, 4.5) if n >= 6 else obs_rel_y_cum
+
+    occ_coverage, is_quasi_static = compute_occ_metrics_for_shot(
+        shot_occ,
+        anchor_x,
+        anchor_y,
+        anchor_type,
+        yaw_rad,
+        px_per_mm,
+        subj_vx=subj_vx,
+        subj_vy=subj_vy,
+        has_occ_frame=has_occ_frame,
+        occ_bboxes=occ_bboxes,
+        occ_is_u8_255=(compact_occ or use_sparse_occ),
+        occ_patches=(shot_occ_patches if use_sparse_occ else None),
+        frame_shape=(h, w),
+    )
+
+    vis_raw = np.array(
+        [
+            compute_framing_visibility(
+                float(anchor_x[t]), float(anchor_y[t]), anchor_type, float(yaw_rad[t]), px_per_mm, w, h, margin_px=12.0
+            )
+            for t in range(n)
+        ],
+        dtype=np.float32,
+    )
+    if n >= 5:
+        kern = np.array([0.15, 0.20, 0.30, 0.20, 0.15], dtype=np.float32)
+        vis_smooth = np.convolve(np.pad(vis_raw, 2, mode="edge"), kern, mode="valid")
+    else:
+        vis_smooth = vis_raw
+    w_visible = smoothstep(vis_smooth, 0.25, 0.75).astype(np.float32)
+
+    if float(np.max(vis_raw)) < 0.25:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                "SKIPPED_CHEST_OUT_OF_FRAME: projected chest region lies outside frame boundaries.",
+                det_method,
+                person_count,
+                selected_tid,
+                has_ext_occ,
+                detected_people_f0=detected_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            shot_occ,
+        )
+
+    # All 6 fail-closed triggers -> asymmetric zero-decay w_track[t]
+    crossing_flags = detect_ambiguous_crossing(selected_obs, other_tracks, ppm_series)
+    w_track, matte_collapse_flags, crossing_out, fc_reasons = compute_fail_closed_w_track(
+        selected_obs=selected_obs,
+        anchor_x=anchor_x,
+        anchor_y=anchor_y,
+        ppm_series=ppm_series,
+        yaw_rad=yaw_rad,
+        width=w,
+        height=h,
+        det_method=det_method,
+        matte_required=matte_required,
+        person_mattes=person_mattes,
+        crossing_flags=crossing_flags,
+        manual_lost_flags=manual_lost_flags if manual_loss_guard else None,
+        is_single_frame_pose=is_single_frame_pose,
+    )
+    manual_tracking_lost_frames = int(np.sum(w_track <= 0.05)) if manual_loss_guard else 0
+
+    if float(np.max(w_yaw_arr)) < 0.05:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                "SKIPPED_BACK_VIEW_ONLY: subject faces away from camera across entire shot.",
+                det_method,
+                person_count,
+                selected_tid,
+                has_ext_occ,
+                detected_people_f0=detected_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            shot_occ,
+        )
+
+    pose_list: list[dict[str, tuple[float, float, float]] | None] = [
+        (o.keypoints if o is not None and o.keypoints else None) for o in selected_obs
+    ]
+
+    shot = ShotTrack(
+        start=st,
+        end=en,
+        eligible=True,
+        reason=f"ELIGIBLE ({det_method}, view={rep_view}, comp={comp_method}, px_per_mm={px_per_mm:.2f})",
+        detection_method=det_method,
+        person_count=person_count,
+        selected_track=selected_tid,
+        px_per_mm=px_per_mm,
+        anchor_type=anchor_type,
+        anchor_x_px=anchor_x,
+        anchor_y_px=anchor_y,
+        drive_x_m=drive_x_m,
+        drive_y_m=drive_y_m,
+        drive_z_m=drive_z_m,
+        yaw_rad=yaw_rad,
+        view_angle=rep_view,
+        chest_tilt_deg=tilt_deg,
+        camera_comp_method=comp_method,
+        tracker_noise_px=tracker_noise_px,
+        observed_rel_y_px=observed_rel_y_px,
+        observed_conf=obs_conf,
+        occ_coverage=occ_coverage,
+        is_quasi_static_occ=is_quasi_static,
+        has_external_matte=has_ext_occ,
+        w_track=w_track,
+        w_yaw=w_yaw_arr,
+        w_pose=w_pose_arr,
+        w_visible=w_visible,
+        thorax_roi_f0=thorax_roi_f0,
+        pose_per_frame=pose_list,
+        manual_tracking_lost_frames=manual_tracking_lost_frames,
+        cadence_mode=cadence_mode,
+        fg_hold_mask=fg_hold_mask,
+        person_mattes=person_mattes,
+        bg_lock_mode=bg_lock_mode,
+        matte_active=bool(matte_required),
+        matte_collapse_flags=matte_collapse_flags,
+        crossing_flags=crossing_out,
+        fail_closed_reasons=fc_reasons,
+        detected_people_f0=detected_people_f0
+        if detected_people_f0
+        else [
+            {
+                "track_id": selected_tid,
+                "bbox": [float(thorax_roi_f0[0]), float(thorax_roi_f0[1]), float(thorax_roi_f0[2]), float(thorax_roi_f0[3])],
+                "anchor_xy": [round(float(anchor_x[0]), 1), round(float(anchor_y[0]), 1)],
+                "view_angle": rep_view,
+                "px_per_mm": round(float(px_per_mm), 3),
+                "has_torso_anchor": True,
+            }
+        ],
+    )
+    return shot, shot_occ
+
+
+def _analyze_single_shot(
+    shot_u8: np.ndarray,
+    st: int,
+    en: int,
+    fps: float,
+    *,
+    perceptions: list[FramePerception],
+    seg_provider: Any,
+    ext_occ_shot: np.ndarray | None,
+    ext_person_shot: np.ndarray | None,
+    bg_lock_mode: str,
+    matte_required: bool,
+    target_track: int,
+    roi_mode: str,
+    view_angle: str,
+    camera_stabilize: bool,
+    chest_tilt_deg: float,
+    is_single_frame_pose: bool,
+    analyze_all_people: bool,
+    compact_occ: bool,
+    occ_out: np.ndarray | None,
+    sparse_occ: bool,
+    occ_patches_out: list[tuple[int, int, int, int, np.ndarray] | None] | None,
+) -> tuple[ShotTrack, np.ndarray]:
+    n, h, w = shot_u8.shape[:3]
+    has_ext_occ = ext_occ_shot is not None
+    if has_ext_occ and occ_out is not None and ext_occ_shot is not None:
+        if compact_occ and occ_out.dtype == np.uint8:
+            occ_out[:] = np.clip(np.rint(ext_occ_shot * 255.0), 0.0, 255.0).astype(np.uint8)
+        else:
+            occ_out[:] = ext_occ_shot
+
+    # Convert Layer 1 FramePerception -> Layer 2 PersonObs strictly in native view-independent coords!
+    obs_by_frame: list[list[PersonObs]] = []
+    all_people_boxes: list[list[tuple[float, float, float, float]]] = [[] for _ in range(n)]
+    for fp in perceptions:
+        t = int(fp.frame_idx)
+        if not (0 <= t < n):
+            continue
+        frame_obs: list[PersonObs] = []
+        for p in fp.people:
+            o = _person_perception_to_obs(t, p, h)
+            all_people_boxes[t].append(o.bbox)
+            frame_obs.append(o)
+        obs_by_frame.append(frame_obs)
+
+    if not any(obs_by_frame):
+        method = "manual" if roi_mode == "manual" else "onnx_yolox_rtmpose"
+        reason = "SKIPPED_NO_SUBJECT_DETECTED: no credible human torso detected in shot."
+        return (
+            _make_ineligible_shot(st, en, reason, method, 0, target_track, has_ext_occ, bg_lock_mode=bg_lock_mode),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
+
+    is_manual = roi_mode == "manual" and any(o.method == "manual" for fo in obs_by_frame for o in fo)
+    raw_tracks = match_tracklets(obs_by_frame, w, h, max_stale_frames=30)
+
+    # Apply 3-frame persistence filter to remove 1-2 frame detector blips (never drops single-frame pose or manual!)
+    if is_manual or is_single_frame_pose:
+        tracks = raw_tracks
+    else:
+        tracks = filter_persistent_tracklets(raw_tracks, n, min_frames=3, is_single_frame_pose=False)
+
+    if not tracks:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                "SKIPPED_TRANSIENT_DETECTION: detections persisted < 3 frames.",
+                "onnx_yolox_rtmpose",
+                0,
+                target_track,
+                has_ext_occ,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
+
+    # Separate torso-anchored tracks vs partial face-only observations (partial still counts for multi-person fail-closed!)
+    torso_tracks = [tr for tr in tracks if any(o.has_torso_anchor for o in tr)]
+    person_count = len(tracks)
+    det_people_f0 = summarize_detected_people(tracks)
+    det_method = tracks[0][0].method
+
+    if not torso_tracks:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                "SKIPPED_NO_UPPER_BODY_KEYPOINTS: detected person lacks shoulder/neck keypoints.",
+                det_method,
+                person_count,
+                target_track,
+                has_ext_occ,
+                detected_people_f0=det_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
+
+    # Multi-person fail-closed gating
+    if person_count > 1 and target_track < 0 and not analyze_all_people:
+        return (
+            _make_ineligible_shot(
+                st,
+                en,
+                f"SKIPPED_MULTI_PERSON_NO_TARGET: detected {person_count} people in shot; set target_track >= 0.",
+                det_method,
+                person_count,
+                -1,
+                has_ext_occ,
+                detected_people_f0=det_people_f0,
+                bg_lock_mode=bg_lock_mode,
+            ),
+            occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+        )
+
+    if target_track >= 0:
+        if target_track >= person_count:
+            return (
+                _make_ineligible_shot(
+                    st,
+                    en,
+                    f"SKIPPED_TARGET_TRACK_OUT_OF_RANGE: target_track={target_track} out of range (person_count={person_count}).",
+                    det_method,
+                    person_count,
+                    target_track,
+                    has_ext_occ,
+                    detected_people_f0=det_people_f0,
+                    bg_lock_mode=bg_lock_mode,
+                ),
+                occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+            )
+        chosen_tr = [o for o in tracks[target_track] if o.has_torso_anchor]
+        if not chosen_tr:
+            return (
+                _make_ineligible_shot(
+                    st,
+                    en,
+                    f"SKIPPED_NO_UPPER_BODY_KEYPOINTS: target_track={target_track} lacks torso keypoints.",
+                    det_method,
+                    person_count,
+                    target_track,
+                    has_ext_occ,
+                    detected_people_f0=det_people_f0,
+                    bg_lock_mode=bg_lock_mode,
+                ),
+                occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8),
+            )
+        selected_indices = [(target_track, chosen_tr)]
+    elif analyze_all_people:
+        selected_indices = [
+            (tid, [o for o in tr if o.has_torso_anchor])
+            for tid, tr in enumerate(tracks)
+            if any(o.has_torso_anchor for o in tr)
+        ]
+    else:
+        # Single-person auto
+        tid0 = next(i for i, tr in enumerate(tracks) if any(o.has_torso_anchor for o in tr))
+        selected_indices = [(tid0, [o for o in tracks[tid0] if o.has_torso_anchor])]
+
+    # Precompute downscaled grayscale sequence ONCE per shot (shared across sub-tracks in multi-person mode!)
+    max_side = max(h, w)
+    scale_ds = min(1.0, 384.0 / float(max(max_side, 1)))
+    ws = max(32, int(round(w * scale_ds)))
+    hs = max(32, int(round(h * scale_ds)))
+    scale_x = ws / float(w)
+    scale_y = hs / float(h)
+    scale_inv = 1.0 / max(0.5 * (scale_x + scale_y), 1e-6)
+    grays_s: list[np.ndarray] = []
+    for t in range(n):
+        g_full = cv2.cvtColor(shot_u8[t], cv2.COLOR_RGB2GRAY)
+        grays_s.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
+
+    sub_tracks: list[ShotTrack] = []
+    primary_shot: ShotTrack | None = None
+    last_occ = occ_out if occ_out is not None else np.zeros((0, 0, 0), dtype=np.uint8)
+
+    for idx_sel, (tid, tr_obs) in enumerate(selected_indices):
+        others = [tr for j, tr in enumerate(tracks) if j != tid]
+        sub_occ_out = occ_out if idx_sel == 0 else None
+        sub_patches = occ_patches_out if idx_sel == 0 else None
+        s_t, last_occ = _build_track_from_obs(
+            shot_u8,
+            st,
+            en,
+            fps,
+            grays_s=grays_s,
+            scale_x=scale_x,
+            scale_y=scale_y,
+            scale_inv=scale_inv,
+            valid_obs=tr_obs,
+            other_tracks=others,
+            all_people_boxes=all_people_boxes,
+            person_count=person_count,
+            selected_tid=tid,
+            detected_people_f0=det_people_f0,
+            ext_occ_shot=ext_occ_shot,
+            ext_person_shot=ext_person_shot,
+            bg_lock_mode=bg_lock_mode,
+            matte_required=matte_required,
+            seg_provider=seg_provider,
+            roi_mode=roi_mode,
+            view_angle=view_angle,
+            camera_stabilize=camera_stabilize,
+            chest_tilt_deg=chest_tilt_deg,
+            is_single_frame_pose=is_single_frame_pose,
+            compact_occ=compact_occ,
+            occ_out=sub_occ_out,
+            sparse_occ=sparse_occ,
+            occ_patches_out=sub_patches,
+        )
+        sub_tracks.append(s_t)
+        if primary_shot is None and s_t.eligible:
+            primary_shot = s_t
+
+    grays_s.clear()
+    if primary_shot is None:
+        return (sub_tracks[0], last_occ)
+
+    if len(sub_tracks) > 1:
+        primary_shot.sub_tracks = sub_tracks
+        primary_shot.selected_track = -1 if (target_track < 0 and analyze_all_people) else primary_shot.selected_track
+    return (primary_shot, last_occ)
+
+
+def analyze_video_track(
+    images_rgb_f32: np.ndarray,
+    *,
+    fps: float = 24.0,
+    pose_keypoints: Any = None,
+    pose_keypoints_json: str = "",
+    occlusion_mask: np.ndarray | None = None,
+    person_mask: np.ndarray | None = None,
+    bg_lock_mode: str = "auto",
+    model_dir: str | None = None,
+    offline: bool = False,
+    target_track: int = -1,
+    roi_mode: str = "auto",
+    view_angle: str = "auto",
+    camera_stabilize: bool = True,
+    manual_chest_x: float = 0.56,
+    manual_chest_y: float = 0.74,
+    manual_px_per_mm: float = 0.0,
+    chest_tilt_deg: float = -12.0,
+    render_debug: bool = False,
+    analyze_all_people: bool = False,
+    compact_output: bool = False,
+    sparse_occlusion: bool = False,
+    perception_backend: PerceptionBackend | None = None,
+) -> TrackAnalysisResult:
+    """Analyze a video batch through Layer 1 (Perception) -> Layer 2 (Temporal, Kinematics & Fail-Closed).
+
+    - Zero legacy Haar / Anime LBP / HOG / Tier-3 skin detectors!
+    - External `pose_keypoints` + `person_mask` (or `bg_lock_mode in ("off", "external_only")`) NEVER imports `onnxruntime`.
+    - ONNX Runtime sessions are explicitly closed right after Layer 1 finishes to minimize peak RAM.
+    """
+    if bg_lock_mode not in BG_LOCK_MODES:
+        raise ValueError(f"Unknown bg_lock_mode {bg_lock_mode!r}; expected one of {BG_LOCK_MODES}.")
+
+    raw = np.asarray(images_rgb_f32)
+    if raw.ndim == 3:
+        raw = raw[None, ...]
+    if raw.ndim != 4 or raw.shape[-1] < 3:
+        raise ValueError(f"Expected images shape (B, H, W, 3), got {raw.shape}.")
+    b, h, w = int(raw.shape[0]), int(raw.shape[1]), int(raw.shape[2])
+    is_u8_in = raw.dtype == np.uint8
+
+    def _first_frame_dbg() -> np.ndarray:
+        if b == 0:
+            return np.zeros((0, h, w, 3), dtype=np.uint8 if compact_output else np.float32)
+        f0 = raw[:1, ..., :3]
+        if compact_output:
+            if is_u8_in:
+                return np.ascontiguousarray(f0)
+            return np.clip(np.rint(f0.astype(np.float32) * 255.0), 0, 255).astype(np.uint8)
+        if is_u8_in:
+            return f0.astype(np.float32) * (1.0 / 255.0)
+        return np.clip(f0.astype(np.float32, copy=False), 0.0, 1.0)
+
+    if b == 0 or h < 32 or w < 32:
+        reason = (
+            "SKIPPED_EMPTY_VIDEO"
+            if b == 0
+            else f"SKIPPED_FRAME_TOO_SMALL: minimum supported resolution is 32x32 (got {w}x{h})."
+        )
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[],
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
+            has_external_matte=False,
+            has_eligible_subject=False,
+            reason=reason,
+            debug_rgb=_first_frame_dbg(),
+        )
+    if occlusion_mask is not None and np.asarray(occlusion_mask).size == 0:
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[_make_ineligible_shot(0, b, "SKIPPED_EMPTY_OCCLUSION_MASK", "none", 0, target_track, False, bg_lock_mode=bg_lock_mode)],
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
+            has_external_matte=False,
+            has_eligible_subject=False,
+            reason="SKIPPED_EMPTY_OCCLUSION_MASK",
+            debug_rgb=_first_frame_dbg(),
+        )
+
+    ext_occ = normalize_external_occlusion_mask(occlusion_mask, b, h, w)
+    has_ext_occ = ext_occ is not None
+    ext_person = normalize_external_person_mask(person_mask, b, h, w) if person_mask is not None else None
+
+    # Check external pose BEFORE touching ONNX / model_registry
+    pose_provided, pose_per_frame_flag, all_pose_people, pose_err = extract_pose_per_frame_coco17(
+        pose_keypoints, pose_keypoints_json, b, w, h
+    )
+    if pose_err is not None:
+        inel_shot = _make_ineligible_shot(
+            0, b, pose_err, "openpose_keypoints", 0, target_track, has_ext_occ, bg_lock_mode=bg_lock_mode
+        )
+        occ_fail = (
+            ext_occ if ext_occ is not None else np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+        )
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[inel_shot],
+            occlusion_mask=occ_fail,
+            has_external_matte=has_ext_occ,
+            has_eligible_subject=False,
+            reason=pose_err,
+            debug_rgb=_first_frame_dbg(),
+        )
+
+    # Convert input to uint8 RGB frame-by-frame
+    if is_u8_in:
+        frames_u8 = np.ascontiguousarray(raw[..., :3]) if raw.shape[-1] > 3 else raw
+    else:
+        frames_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
+        for fi in range(b):
+            frames_u8[fi] = np.clip(np.rint(np.clip(raw[fi, ..., :3], 0.0, 1.0) * 255.0), 0, 255).astype(np.uint8)
+
+    shot_bounds = detect_shot_cuts(frames_u8)
+    want_onnx_seg = bool(ext_person is None and bg_lock_mode == "auto")
+    matte_required = bool(ext_person is not None or bg_lock_mode == "auto")
+
+    def _lazy_seg_factory() -> Any:
+        from ..perception.onnx_cpu import PPHumanSegRoi
+
+        return PPHumanSegRoi(model_dir=model_dir, offline=offline)
+
+    # Determine Layer 1 backend cleanly (zero ORT import on external passthrough / manual-without-ONNX!)
+    owns_backend = False
+    onnx_backend: Any = None
+    if perception_backend is not None:
+        shared_backend: PerceptionBackend | None = perception_backend
+    elif pose_provided:
+        shared_backend = None  # Built per shot as ExternalPassthroughBackend
+    elif roi_mode == "manual":
+        shared_backend = ManualPerceptionBackend(
+            manual_chest_x=manual_chest_x,
+            manual_chest_y=manual_chest_y,
+            manual_px_per_mm=manual_px_per_mm,
+            view_angle=view_angle,
+            bg_lock_mode=bg_lock_mode,
+            seg_factory=_lazy_seg_factory,
+        )
+        owns_backend = True
+    else:
+        from ..perception.onnx_cpu import OnnxCpuBackend
+
+        onnx_backend = OnnxCpuBackend(
+            model_dir=model_dir,
+            offline=offline,
+            score_thr=0.45,
+            load_segmentation=want_onnx_seg,
+        )
+        shared_backend = onnx_backend
+        owns_backend = True
+
+    shots: list[ShotTrack] = []
+    use_sparse_occ = bool(sparse_occlusion and not has_ext_occ and not render_debug)
+    full_occ = (
+        np.zeros((0, 0, 0), dtype=np.uint8)
+        if use_sparse_occ
+        else np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+    )
+    all_occ_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
+        [None] * b if use_sparse_occ else None
+    )
+
+    # Track one lazy seg session across shots ONLY when needed for single-frame pose / manual frame propagation
+    lazy_ext_seg: list[Any] = [None]
+
+    def _get_lazy_seg() -> Any:
+        if shared_backend is not None and hasattr(shared_backend, "segment_person_roi"):
+            return shared_backend
+        if lazy_ext_seg[0] is None and want_onnx_seg:
+            lazy_ext_seg[0] = _lazy_seg_factory()
+        return lazy_ext_seg[0]
+
+    try:
+        for s_idx, (st, en) in enumerate(shot_bounds):
+            shot_u8 = frames_u8[st:en]
+            ext_p_shot = ext_person[st:en] if ext_person is not None else None
+            shot_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
+                [None] * (en - st) if use_sparse_occ else None
+            )
+
+            if pose_provided and perception_backend is None:
+                if pose_per_frame_flag:
+                    shot_pose_people = all_pose_people[st:en]
+                    is_single_f = False
+                else:
+                    if s_idx == 0:
+                        shot_pose_people = [all_pose_people[0]] + [[] for _ in range(max(0, en - st - 1))]
+                        is_single_f = True
+                    else:
+                        shot_pose_people = [[] for _ in range(en - st)]
+                        is_single_f = False
+                ext_backend = ExternalPassthroughBackend(
+                    shot_pose_people,
+                    bg_lock_mode=bg_lock_mode,
+                    seg_factory=(_get_lazy_seg if want_onnx_seg else None),
+                )
+                try:
+                    perceptions = ext_backend.perceive_shot(
+                        shot_u8,
+                        run_segmentation=want_onnx_seg,
+                        external_person_mask=ext_p_shot,
+                    )
+                finally:
+                    # Do NOT close shared lazy_ext_seg inside loop; closed in outer finally!
+                    pass
+                seg_prov = _get_lazy_seg() if (want_onnx_seg and is_single_f and any(p.people for p in perceptions)) else None
+            else:
+                assert shared_backend is not None
+                perceptions = shared_backend.perceive_shot(
+                    shot_u8,
+                    run_segmentation=(bg_lock_mode == "auto" and ext_p_shot is None),
+                    external_person_mask=ext_p_shot,
+                )
+                is_single_f = False
+                if roi_mode == "manual" and want_onnx_seg:
+                    # Use backend's seg_person_roi helper (lazy loaded once) for frames 1..n-1
+                    seg_prov = _get_lazy_seg()
+                else:
+                    seg_prov = None
+
+            # Wrap manual seg_provider adapter if ManualPerceptionBackend
+            class _ManualSegAdapter:
+                def __init__(self, mb: ManualPerceptionBackend) -> None:
+                    self._mb = mb
+
+                def segment_person_roi(self, fr: np.ndarray, bbox: tuple[float, float, float, float]) -> AlphaROI | None:
+                    return self._mb.segment_frame(fr, bbox)
+
+            eff_seg_prov: Any = (
+                _ManualSegAdapter(shared_backend)
+                if isinstance(shared_backend, ManualPerceptionBackend) and want_onnx_seg
+                else seg_prov
+            )
+
+            shot, _ = _analyze_single_shot(
+                shot_u8,
+                st,
+                en,
+                fps,
+                perceptions=perceptions,
+                seg_provider=eff_seg_prov,
+                ext_occ_shot=(ext_occ[st:en] if ext_occ is not None else None),
+                ext_person_shot=ext_p_shot,
+                bg_lock_mode=bg_lock_mode,
+                matte_required=matte_required,
+                target_track=target_track,
+                roi_mode=roi_mode,
+                view_angle=view_angle,
+                camera_stabilize=camera_stabilize,
+                chest_tilt_deg=chest_tilt_deg,
+                is_single_frame_pose=is_single_f,
+                analyze_all_people=analyze_all_people,
+                compact_occ=compact_output,
+                occ_out=(None if use_sparse_occ else full_occ[st:en]),
+                sparse_occ=use_sparse_occ,
+                occ_patches_out=shot_patches,
+            )
+            if use_sparse_occ and all_occ_patches is not None and shot_patches is not None:
+                all_occ_patches[st:en] = shot_patches
+            shots.append(shot)
+    finally:
+        # Release ALL ONNX Runtime sessions immediately after Layer 1 finishes!
+        if lazy_ext_seg[0] is not None:
+            close_fn = getattr(lazy_ext_seg[0], "close", None)
+            if callable(close_fn):
+                close_fn()
+            lazy_ext_seg[0] = None
+        if owns_backend and shared_backend is not None:
+            shared_backend.close()
+        onnx_backend = None
+
+    ext_occ = None
+    ext_person = None
+
+    eligible_shots = [s for s in shots if s.eligible]
+    has_eligible = len(eligible_shots) > 0
+    if has_eligible:
+        reason = f"ELIGIBLE ({len(eligible_shots)}/{len(shots)} shots, first={eligible_shots[0].reason})"
+    else:
+        reason = shots[0].reason if shots else "SKIPPED_EMPTY_VIDEO"
+
+    debug_rgb: np.ndarray | None = None
+    if render_debug:
+        dbg_u8 = frames_u8.copy()
+        occ_is_u8 = full_occ.dtype == np.uint8
+        for s_idx, shot in enumerate(shots):
+            active_subs = shot.sub_tracks if shot.sub_tracks else ([shot] if shot.eligible else [])
+            for local_t in range(shot.length):
+                f = shot.start + local_t
+                vis = dbg_u8[f]
+                occ_thr = 25 if occ_is_u8 else 0.1
+                occ_hi = 90 if occ_is_u8 else 0.35
+                if shot.eligible and full_occ.size > 0 and float(full_occ[f].max()) > occ_thr:
+                    occ_tint = (full_occ[f] > occ_hi)[..., None]
+                    vis[:] = np.where(
+                        occ_tint,
+                        np.clip(vis.astype(np.int32) * 0.65 + np.array([90, 25, 25]), 0, 255).astype(np.uint8),
+                        vis,
+                    )
+                for p_meta in shot.detected_people_f0:
+                    tid = int(p_meta.get("track_id", 0))
+                    bx0, by0, bx1, by1 = [int(round(v)) for v in p_meta.get("bbox", [0, 0, 0, 0])]
+                    bx0, by0 = max(0, min(w - 1, bx0)), max(0, min(h - 1, by0))
+                    bx1, by1 = max(bx0 + 1, min(w - 1, bx1)), max(by0 + 1, min(h - 1, by1))
+                    is_active = any(st_sub.eligible and st_sub.selected_track == tid for st_sub in active_subs)
+                    box_col = (70, 230, 255) if is_active else (255, 190, 60)
+                    if bx1 - bx0 > 8 and by1 - by0 > 8 and (shot.person_count > 1 or not shot.eligible):
+                        cv2.rectangle(vis, (bx0, by0), (bx1, by1), box_col, 2, cv2.LINE_AA)
+                        badge = f"#{tid} ({p_meta.get('view_angle', '?')})"
+                        by_txt = max(18, by0 + 18)
+                        cv2.rectangle(vis, (bx0, by_txt - 15), (min(w - 1, bx0 + 140), by_txt + 4), (15, 18, 24), -1)
+                        cv2.putText(vis, badge, (bx0 + 4, by_txt), cv2.FONT_HERSHEY_SIMPLEX, 0.45, box_col, 1, cv2.LINE_AA)
+
+                if shot.eligible:
+                    for st_p in active_subs:
+                        if not st_p.eligible:
+                            continue
+                        ax = int(round(st_p.anchor_x_px[local_t]))
+                        ay = int(round(st_p.anchor_y_px[local_t]))
+                        cv2.circle(vis, (ax, ay), 5, (70, 220, 255), -1, cv2.LINE_AA)
+                        if len(active_subs) > 1 or shot.person_count > 1:
+                            cv2.putText(
+                                vis,
+                                f"#{st_p.selected_track}",
+                                (ax + 8, max(16, ay - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55,
+                                (70, 240, 255),
+                                2,
+                                cv2.LINE_AA,
+                            )
+                    yaw_d = math.degrees(float(shot.yaw_rad[local_t]))
+                    txt = (
+                        f"Shot {s_idx} f={f:03d} | ppl={shot.person_count} {shot.view_angle} yaw={yaw_d:+.0f}deg | "
+                        f"w_tr={shot.w_track[local_t]:.2f} w_yaw={shot.w_yaw[local_t]:.2f} occ={shot.occ_coverage[local_t]:.2f}"
+                    )
+                    cv2.putText(vis, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 250, 255), 2, cv2.LINE_AA)
+                else:
+                    cv2.putText(
+                        vis,
+                        f"Shot {s_idx} SKIPPED: {shot.reason[:64]}",
+                        (10, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        (255, 110, 110),
+                        2,
+                        cv2.LINE_AA,
+                    )
+        if compact_output:
+            debug_rgb = dbg_u8
+        else:
+            debug_rgb = np.empty((b, h, w, 3), dtype=np.float32)
+            for fi in range(b):
+                debug_rgb[fi] = dbg_u8[fi].astype(np.float32) * (1.0 / 255.0)
+            del dbg_u8
+    else:
+        debug_rgb = _first_frame_dbg()
+
+    return TrackAnalysisResult(
+        frames=b,
+        height=h,
+        width=w,
+        fps=float(fps),
+        shots=shots,
+        occlusion_mask=full_occ,
+        has_external_matte=has_ext_occ,
+        has_eligible_subject=has_eligible,
+        reason=reason,
+        debug_rgb=debug_rgb,
+        occ_patches=all_occ_patches,
+    )
