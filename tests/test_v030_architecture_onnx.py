@@ -115,7 +115,7 @@ def _make_hopping_person_clip(n: int = 24, h: int = 384, w: int = 384, hop_amp: 
 
 
 def test_version_and_legacy_deletion_audit():
-    assert natupy_comfy.__version__ == "0.3.0"
+    assert natupy_comfy.__version__ == "0.3.1"
     repo_root = pathlib.Path(__file__).resolve().parent.parent
     pkg_dir = repo_root / "natupy_comfy"
     assert not (pkg_dir / "data" / "lbpcascade_animeface.xml").exists()

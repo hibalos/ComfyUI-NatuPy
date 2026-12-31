@@ -581,3 +581,137 @@ def test_thread_safe_lazy_seg_init_and_heap_trim_on_close(monkeypatch: pytest.Mo
         assert cnt[0] == 1
         assert len({id(x) for x in res_objs}) == 1
         inst.close()
+
+
+def test_model_registry_https_proxy_and_fake_ip_dns_support(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    """v0.3.1: honor HTTPS_PROXY/ALL_PROXY (with CONNECT tunneling & NO_PROXY safety) and NATUPY_ALLOW_PROXY_DNS=1
+    while keeping SSRF URL guards, HTTPS-only redirects, Proxy-Authorization stripping, and direct-mode IP pinning."""
+    import io
+
+    # Clear all proxy/escape-hatch env vars first
+    for k in (
+        "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+        "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+        "NATUPY_ALLOW_PROXY_DNS", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    # 1. Direct mode still blocks Fake-IP DNS (198.18.0.1) and gives actionable proxy hint
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("198.18.0.1"))
+    with pytest.raises(reg.ModelUnavailableError, match="NATUPY_ALLOW_PROXY_DNS=1"):
+        reg._download_https_to_path("https://huggingface.co/model.onnx", tmp_path / "m1.onnx")
+
+    # 2. Explicit HTTPS_PROXY routes through proxy without tripping local Fake-IP DNS
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888")
+    assert reg._resolve_https_proxy("https://huggingface.co/model.onnx") == "http://127.0.0.1:8888"
+
+    captured_handlers: list[Any] = []
+    orig_build_opener = urllib.request.build_opener
+
+    class _FakeResp:
+        def __init__(self, body: bytes, final_url: str):
+            self._buf = io.BytesIO(body)
+            self._url = final_url
+
+        def geturl(self) -> str:
+            return self._url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeOpener:
+        def __init__(self, handlers):
+            self._handlers = handlers
+
+        def open(self, req, timeout=None):
+            captured_handlers.extend(self._handlers)
+            # Simulate urllib ProxyHandler calling proxy_open on HTTPS request
+            ph = next(h for h in self._handlers if isinstance(h, urllib.request.ProxyHandler))
+            assert "https" in ph.proxies and "http" not in ph.proxies
+            return _FakeResp(b"ONNX_PROXY_BYTES", req.full_url)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener(handlers))
+    dst_proxy = tmp_path / "proxied.onnx"
+    # Even if local DNS completely fails or returns 198.18.0.1, proxied download succeeds!
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: (_ for _ in ()).throw(socket.gaierror("sandbox dns")))
+    reg._download_https_to_path("https://huggingface.co/model.onnx", dst_proxy)
+    assert dst_proxy.read_bytes() == b"ONNX_PROXY_BYTES"
+    assert any(isinstance(h, reg._ProxyAwareHTTPSHandler) for h in captured_handlers)
+
+    # Even with HTTPS_PROXY configured, syntactic SSRF URLs MUST STILL be rejected!
+    for bad_url in (
+        "http://huggingface.co/model.onnx",
+        "https://localhost/model.onnx",
+        "https://127.0.0.1/model.onnx",
+        "https://169.254.169.254/latest/meta-data",
+        "https://user:pass@huggingface.co/model.onnx",
+    ):
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._download_https_to_path(bad_url, tmp_path / "bad.onnx")
+
+    # Redirect handler in proxy mode: blocks http downgrade & private IP literals, strips Proxy-Authorization,
+    # and enforces DNS check when a redirect target is in NO_PROXY!
+    monkeypatch.setenv("NO_PROXY", "bypass.example.com")
+    redir_p = reg._SafeHttpsRedirectHandler(max_redirects=5, resolve_dns=False, enforce_proxy_bypass_dns=True)
+    req_auth = urllib.request.Request(
+        "https://huggingface.co/model.onnx",
+        headers={"Proxy-Authorization": "Basic secret"},
+    )
+    req_auth.add_unredirected_header("Proxy-Authorization", "Basic secret2")
+    # Redirect to another proxied CDN host succeeds even when local DNS fails, and strips Proxy-Authorization
+    nxt_p = redir_p.redirect_request(req_auth, None, 302, "Found", {}, "https://cdn-lfs.hf.co/blob.onnx")
+    assert nxt_p is not None and nxt_p.full_url == "https://cdn-lfs.hf.co/blob.onnx"
+    assert all(k.lower() != "proxy-authorization" for k in nxt_p.headers)
+    assert all(k.lower() != "proxy-authorization" for k in nxt_p.unredirected_hdrs)
+    # Redirect to NO_PROXY host resolving to private IP MUST fail closed!
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("10.0.0.5"))
+    with pytest.raises(reg.ModelUnavailableError):
+        redir_p.redirect_request(req_auth, None, 302, "Found", {}, "https://bypass.example.com/secret.onnx")
+    # Redirect to plain HTTP or metadata IP literal MUST fail closed even in proxy mode!
+    with pytest.raises(reg.ModelUnavailableError):
+        redir_p.redirect_request(req_auth, None, 302, "Found", {}, "http://cdn-lfs.hf.co/blob.onnx")
+    with pytest.raises(reg.ModelUnavailableError):
+        redir_p.redirect_request(req_auth, None, 302, "Found", {}, "https://169.254.169.254/meta")
+
+    # Unsupported proxy scheme or CRLF in proxy URL fails closed
+    monkeypatch.setenv("HTTPS_PROXY", "file:///etc/passwd")
+    with pytest.raises(reg.ModelUnavailableError):
+        reg._resolve_https_proxy("https://huggingface.co/model.onnx")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:8888\r\nX-Injected: 1")
+    with pytest.raises(reg.ModelUnavailableError):
+        reg._resolve_https_proxy("https://huggingface.co/model.onnx")
+
+    # 3. Transparent Fake-IP DNS mode (NATUPY_ALLOW_PROXY_DNS=1 without HTTPS_PROXY)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.setenv("NATUPY_ALLOW_PROXY_DNS", "1")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("198.18.0.42"))
+    dst_fake = tmp_path / "fakeip.onnx"
+    captured_handlers.clear()
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeOpener(handlers))
+    # Patch _FakeOpener check for empty ProxyHandler in transparent mode
+    class _FakeDirectOpener:
+        def __init__(self, handlers):
+            self._handlers = handlers
+
+        def open(self, req, timeout=None):
+            captured_handlers.extend(self._handlers)
+            return _FakeResp(b"ONNX_FAKEIP_BYTES", req.full_url)
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: _FakeDirectOpener(handlers))
+    reg._download_https_to_path("https://huggingface.co/model.onnx", dst_fake)
+    assert dst_fake.read_bytes() == b"ONNX_FAKEIP_BYTES"
+    assert not any(isinstance(h, reg._PinnedPublicHTTPSHandler) for h in captured_handlers)
+    # Syntactic SSRF URLs STILL rejected under NATUPY_ALLOW_PROXY_DNS=1!
+    with pytest.raises(reg.ModelUnavailableError):
+        reg._download_https_to_path("https://198.18.0.42/model.onnx", tmp_path / "bad_lit.onnx")
+    with pytest.raises(reg.ModelUnavailableError):
+        reg._download_https_to_path("https://metadata.internal/model.onnx", tmp_path / "bad_int.onnx")
+    monkeypatch.setattr(urllib.request, "build_opener", orig_build_opener)
