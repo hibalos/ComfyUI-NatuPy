@@ -2651,6 +2651,81 @@ def test_v040_r3_targeted_multi_person_bystander_tier1_exclusion_via_real_tracke
     assert r_leg.applied is True
     assert len(captured_t1) == 0, "Legacy multi-person ShotTrack without sub_tracks/boxes must skip Tier-1 fail-closed"
 
+    # --- Sub-test D (Astra R3 P1 + Opus R3 P3): long interior (4f: 5..8) & leading (3f: 0..2) dropouts ---
+    n_d, h_d, w_d = 16, 384, 512
+    pad_d = 96
+    world_d = _make_cool_world(h_d, w_d + 2 * pad_d)
+    cam_dx_d = np.array([-2.0 * t for t in range(n_d)], dtype=np.float32)
+    gx_d, gy_d = np.meshgrid(np.arange(w_d, dtype=np.float32), np.arange(h_d, dtype=np.float32))
+    by_world_xd = 285.0
+    frames_d = np.empty((n_d, h_d, w_d, 3), dtype=np.uint8)
+    p0_list_d: list[Any] = []
+    p1_list_d: list[Any] = []
+    for t in range(n_d):
+        bg_t = cv2.remap(
+            world_d, gx_d + np.float32(pad_d) - cam_dx_d[t], gy_d, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        fr = bg_t.copy()
+        t_cx = 165.0 + 0.5 * float(cam_dx_d[t])
+        t_cy = 192.0 + 16.0 * math.sin(2.0 * math.pi * 2.0 * (t / 24.0))
+        p0, m0 = _build_person_perception(t_cx, t_cy, h_d, w_d, scale=0.80)
+        b_cx = by_world_xd + float(cam_dx_d[t])
+        p1, m1 = _build_person_perception(b_cx, 192.0, h_d, w_d, scale=0.80)
+        fr[m0 > 0.5] = (60, 110, 180)
+        fr[m1 > 0.5] = (255, 0, 255)
+        frames_d[t] = fr
+        p0_list_d.append(p0)
+        p1_list_d.append(p1)
+
+    for drop_name, drop_frames in (("interior_4f_5_8", {5, 6, 7, 8}), ("leading_3f_0_2", {0, 1, 2})):
+        fps_d = [
+            FramePerception(frame_idx=t, people=[p0_list_d[t]] if t in drop_frames else [p0_list_d[t], p1_list_d[t]])
+            for t in range(n_d)
+        ]
+        for all_p in (False, True):
+            tr_d = tracker.analyze_video_track(
+                frames_d,
+                fps=24.0,
+                target_track=0,
+                analyze_all_people=all_p,
+                bg_lock_mode="auto",
+                camera_stabilize=True,
+                perception_backend=_SynthTwoPersonBackend(fps_d),
+            )
+            assert tr_d.has_eligible_subject is True
+            sh_d = tr_d.shots[0]
+            assert sh_d.person_count == 2
+            assert sh_d.cam_motion_known is True
+
+            captured_t1.clear()
+            r_d = warp.warp_video_self_refine(
+                frames_d,
+                fps=24.0,
+                volume_ml=743.54,
+                condition="none",
+                confirm_adult_character=True,
+                confirm_generated_or_cg=True,
+                track=tr_d,
+                target_track=0,
+                bg_lock_mode="auto",
+                warp_mode="additive",
+                compact_output=True,
+            )
+            assert r_d.applied is True
+            assert len(captured_t1) == 1
+            pl_d, _, _ = captured_t1[0]
+            assert pl_d is not None and bool(pl_d.valid_mask.any())
+            _, val_by_d = pl_d.sample_for_frame(0, int(by_world_xd) - 24, 132, int(by_world_xd) + 24, 252)
+            assert int(val_by_d.sum()) == 0, (
+                f"Sub-test D ({drop_name}, all_p={all_p}): {int(val_by_d.sum())} valid bystander pixels leaked"
+            )
+            magenta_d = int(
+                np.sum(pl_d.valid_mask & (pl_d.bg_rgb_f32[..., 0] > 0.45) & (pl_d.bg_rgb_f32[..., 1] < 0.30))
+            )
+            assert magenta_d == 0, (
+                f"Sub-test D ({drop_name}, all_p={all_p}): {magenta_d} magenta pixels leaked into Tier-1"
+            )
+
 
 def test_v040_r3_primary_n3_lobe_3d_depth_hysteresis_no_frontal_flip():
     """Opus P2-1: Pure 3D depth hysteresis prevents frontal L<->R chatter flips, preserves 0.00 px REF parity vs

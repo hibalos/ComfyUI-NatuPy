@@ -1922,6 +1922,7 @@ def warp_video_self_refine(
                                 m_list: list[Any] = []
                                 seen_m_ids: set[int] = set()
                                 covered_tids: set[int] = set()
+                                uncanonical_covered = 0
                                 frame_ok = True
 
                                 sh_collapsed = lt_m < len(shot.matte_collapse_flags) and bool(shot.matte_collapse_flags[lt_m])
@@ -1949,6 +1950,8 @@ def warp_video_self_refine(
                                             pl_tid = int(pl["p_tid"])
                                             if pl_tid >= 0:
                                                 covered_tids.add(pl_tid)
+                                            else:
+                                                uncanonical_covered += 1
                                         if id(m_pl) not in seen_m_ids:
                                             seen_m_ids.add(id(m_pl))
                                             m_list.append(m_pl)
@@ -1966,6 +1969,8 @@ def warp_video_self_refine(
                                             sh_tid = _canonical_track_id(shot)
                                             if sh_tid >= 0:
                                                 covered_tids.add(sh_tid)
+                                            else:
+                                                uncanonical_covered += 1
                                         if id(m_sh) not in seen_m_ids:
                                             seen_m_ids.add(id(m_sh))
                                             m_list.append(m_sh)
@@ -1995,6 +2000,8 @@ def warp_video_self_refine(
                                             sub_tid = _canonical_track_id(sub)
                                             if sub_tid >= 0:
                                                 covered_tids.add(sub_tid)
+                                            else:
+                                                uncanonical_covered += 1
                                         if id(m_sub) not in seen_m_ids:
                                             seen_m_ids.add(id(m_sub))
                                             m_list.append(m_sub)
@@ -2033,6 +2040,10 @@ def warp_video_self_refine(
                                             )
                                         )
                                         covered_tids.add(cid_i)
+
+                                covered_canonical = sum(1 for tid_c in covered_tids if tid_c >= 0)
+                                if shot_person_count > 1 and (covered_canonical + uncanonical_covered) < shot_person_count:
+                                    frame_ok = False
 
                                 if not m_list:
                                     frame_ok = False
