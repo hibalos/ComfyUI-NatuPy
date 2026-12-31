@@ -975,3 +975,318 @@ def test_r1_corroborated_camera_jump_and_periodic_sway_preserved_under_pan():
     dx_px = tr_sway.shots[0].drive_x_m * 1000.0 * tr_sway.shots[0].px_per_mm
     p2p_mid = float(np.ptp(dx_px[6:-6]))
     assert p2p_mid >= 4.5, f"Periodic 2Hz 6px sway over-attenuated under pan: p2p={p2p_mid:.2f}px < 4.5px"
+
+
+def test_r2_equidistant_hog_gap_bridge_no_identity_collapse(monkeypatch):
+    """R2 P0 (Astra+Devin): equidistant midpoint HOG (x=275) between Haar 240 & 310 is discarded so identities NEVER collapse."""
+    n, h, w = 64, 544, 640
+    clip = np.repeat(_make_textured_bg(h, w, seed=67)[None, ...], n, axis=0)
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
+
+    def _haar_two_gap(*a, view_hint="auto", **k):
+        assert view_hint == "auto"
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for fi in (0, 63):
+            for fx_c in (240.0, 310.0):
+                fw = fh = 52.0
+                fx, fy = fx_c - 0.5 * fw, 120.0
+                ppm = fh / 185.0
+                obs[fi].append(
+                    tracker._PersonObs(
+                        frame_idx=fi,
+                        bbox=(fx - 0.8 * fw, fy - 0.2 * fh, fx + 1.8 * fw, fy + 3.2 * fh),
+                        torso_xy=(fx_c, fy + 2.42 * fh),
+                        anchor_type="thorax_midline",
+                        px_per_mm=ppm,
+                        yaw_rad=0.0,
+                        confidence=0.80,
+                        method="opencv_haar",
+                        face_box=(fx, fy, fw, fh),
+                        native_view="front",
+                        native_px_per_mm=ppm,
+                    )
+                )
+        return obs, 63
+
+    def _hog_midpoint_275(*a, view_hint="auto", **k):
+        assert view_hint == "auto"
+        obs: list[list[tracker._PersonObs]] = [[] for _ in range(n)]
+        for fi in (16, 32, 48):
+            obs[fi].append(
+                tracker._PersonObs(
+                    frame_idx=fi,
+                    bbox=(235.0, 60.0, 315.0, 440.0),
+                    torso_xy=(275.0, 245.8),
+                    anchor_type="thorax_midline",
+                    px_per_mm=0.20,
+                    yaw_rad=0.0,
+                    confidence=0.80,
+                    method="opencv_hog",
+                    native_view="front",
+                    native_px_per_mm=0.20,
+                )
+            )
+        return obs, 16
+
+    monkeypatch.setattr(tracker, "_detect_haar_shot", _haar_two_gap)
+    monkeypatch.setattr(tracker, "_detect_hog_people_shot", _hog_midpoint_275)
+
+    for va in ("auto", "front", "side_left", "side_right"):
+        shift = 0.65 * 52.0 if va == "side_left" else (-0.65 * 52.0 if va == "side_right" else 0.0)
+        r0 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=0)
+        r1 = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, target_track=1)
+        ra = tracker.analyze_video_track(clip, fps=24.0, view_angle=va, analyze_all_people=True)
+        # Wait: HOG cross-check must keep 2 tracks (midpoint 275 covers at most 1 or is extra; check Haar tracks 0 & 1 stay distinct!)
+        x0 = float(r0.shots[0].anchor_x_px[32])
+        x1 = float(r1.shots[0].anchor_x_px[32])
+        assert abs(x0 - (240.0 + shift)) < 6.0, f"va={va}: Track 0 claimed midpoint: {x0:.1f}"
+        assert abs(x1 - (310.0 + shift)) < 6.0, f"va={va}: Track 1 claimed midpoint: {x1:.1f}"
+        assert abs(x1 - x0) > 60.0
+        st0_a, st1_a = ra.shots[0].sub_tracks[0], ra.shots[0].sub_tracks[1]
+        assert abs(float(st0_a.anchor_x_px[32]) - (240.0 + shift)) < 6.0
+        assert abs(float(st1_a.anchor_x_px[32]) - (310.0 + shift)) < 6.0
+
+
+def test_r2_manual_repeating_pattern_exemption_no_bypass(monkeypatch):
+    """R2 P0/P1 (Astra+Devin): repeating-pattern exemption NEVER bypasses loss on colored checker occluder or post-gap fabric."""
+    monkeypatch.setattr(tracker, "_detect_haar_shot", lambda *a, **k: ([], 1))
+    monkeypatch.setattr(tracker, "_detect_anime_face_shot", lambda *a, **k: ([], 1))
+    n, h, w = 48, 480, 560
+    bg = _make_textured_bg(h, w, seed=73)
+
+    # 1) Devin repro: 48f checker torso with 3 unique f=0 markers replaced at f=10 by differently-colored checker moving +1 px/f
+    def _draw_checker(canvas, cx, cy, col_a, col_b, with_markers=False):
+        x0, y0, tw, th = int(round(cx - 80)), int(round(cy - 110)), 160, 220
+        tile = 20
+        for yy in range(0, th, tile):
+            for xx in range(0, tw, tile):
+                col = col_a if ((yy // tile) + (xx // tile)) % 2 == 0 else col_b
+                cv2.rectangle(canvas, (x0 + xx, y0 + yy), (x0 + min(tw, xx + tile), y0 + min(th, yy + tile)), col, -1)
+        if with_markers:
+            cv2.circle(canvas, (x0 + 36, y0 + 48), 11, (250, 240, 40), -1)
+            cv2.rectangle(canvas, (x0 + 110, y0 + 40), (x0 + 132, y0 + 62), (40, 220, 250), -1)
+            cv2.circle(canvas, (x0 + 80, y0 + 110), 12, (255, 255, 255), -1)
+
+    frames_devin = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = bg.copy()
+        if t < 10:
+            _draw_checker(fr, 280.0, 240.0, (220, 140, 160), (150, 70, 95), with_markers=True)
+        else:
+            # Differently colored checker occluder moving right at 1 px/frame!
+            _draw_checker(fr, 280.0 + float(t - 10), 240.0, (40, 110, 200), (20, 50, 115), with_markers=False)
+        frames_devin[t] = fr
+
+    orig_reg = tracker._register_manual_ref_patches
+    tr_d = tracker.analyze_video_track(
+        frames_devin, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    sd = tr_d.shots[0]
+    assert sd.manual_tracking_lost_frames > 0
+    assert float(sd.w_track[-1]) == 0.0
+
+    # Force mock med_ncc=1.0, inliers=0 on f>=10 to prove even 1.0 gray NCC with different RGB colors latches loss!
+    calls_d = {"n": 0}
+
+    def _reg_devin_mock(fg, bank, px, py, ppm, **kw):
+        calls_d["n"] += 1
+        if calls_d["n"] >= 2:
+            return (False, 0.0, 0.0, 1.0, 1.0, 0, 0.0, kw.get("cur_scale", 1.0))
+        return orig_reg(fg, bank, px, py, ppm, **kw)
+
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_devin_mock)
+    tr_dm = tracker.analyze_video_track(
+        frames_devin, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_dm.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_dm.shots[0].w_track[-1]) == 0.0
+    wr_dm = warp.warp_video_self_refine(
+        frames_devin, fps=24.0, volume_ml=600.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_dm, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    for zf in np.flatnonzero(tr_dm.shots[0].w_track <= 1e-6):
+        assert np.array_equal(wr_dm.images_rgb[int(zf)], frames_devin[int(zf)])
+
+    # 2) Astra repro: 6-frame disappearance followed by moving/oscillating repeating fabric (med_ncc=0.937 rejected)
+    frames_astra = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = bg.copy()
+        if t < 6:
+            _draw_checker(fr, 280.0, 240.0, (210, 130, 150), (140, 60, 85), with_markers=False)
+        elif t < 12:
+            cv2.rectangle(fr, (160, 90), (400, 390), (35, 65, 45), -1)  # 6-frame disappearance!
+        else:
+            ox = 280.0 + 18.0 * math.sin(2.0 * math.pi * (t - 12) / 12.0)
+            _draw_checker(fr, ox, 240.0, (210, 130, 150), (140, 60, 85), with_markers=False)
+        frames_astra[t] = fr
+
+    call_t = {"idx": 0}
+
+    def _reg_astra_mock(fg, bank, px, py, ppm, **kw):
+        call_t["idx"] += 1
+        if call_t["idx"] == 1:
+            return (False, 0.0, 0.0, 0.20, 0.15, 0, 0.0, kw.get("cur_scale", 1.0))
+        return (False, 0.0, 0.0, 0.95, 0.937, 0, 0.01, kw.get("cur_scale", 1.0))
+
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", _reg_astra_mock)
+    tr_a = tracker.analyze_video_track(
+        frames_astra, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=280.0 / w, manual_chest_y=240.0 / h, manual_px_per_mm=0.80,
+    )
+    assert tr_a.shots[0].manual_tracking_lost_frames > 0
+    assert float(tr_a.shots[0].w_track[-1]) == 0.0
+    monkeypatch.setattr(tracker, "_register_manual_ref_patches", orig_reg)
+
+
+def test_r2_stepped_zero_active_drawing_keeps_held_frames_zero():
+    """R2 P1 (Astra+Devin): zero-motion active drawings stay zero across ALL following held frames (never fall through!)."""
+    from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
+
+    n, h, w = 24, 384, 480
+    bg = _make_textured_bg(h, w, seed=89)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    last_phase = 0.0
+    for t in range(n):
+        fr = bg.copy()
+        if t % 3 == 0:
+            last_phase = 2.0 * math.pi * 2.0 * t / 24.0
+        _draw_anime_cel_character(fr, 240.0, 210.0, pose_phase=last_phase)
+        frames[t] = fr
+
+    tr = tracker.analyze_video_track(
+        frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+    )
+    s = tr.shots[0]
+    assert s.cadence_mode == "stepped_foreground"
+    # Force clean 3s hold mask: active at 0,3,6,9,12,15,18,21; hold on all others
+    s.fg_hold_mask = np.array([(t % 3 != 0) for t in range(n)], dtype=bool)
+    s.occ_coverage = np.zeros(n, dtype=np.float32)
+    tr.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
+    tr.occ_patches = None
+
+    sim = simulate_from_activity(
+        volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
+    )
+    # Zero displacement on ALL 8 active drawings, huge +16mm displacement on ALL 16 held frames!
+    z_disp = {k: (0.0, 0.0, 0.0) for k in MOVING_CONTROL_POINTS}
+    nz_disp = {k: (0.0, 0.016, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim.displacements_L = [dict(z_disp) if (t % 3 == 0) else dict(nz_disp) for t in range(n)]
+    sim.displacements_R = [dict(z_disp) if (t % 3 == 0) else dict(nz_disp) for t in range(n)]
+
+    res = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, motion_override=sim, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res.applied is False or int(np.max(np.abs(res.images_rgb.astype(np.int16) - frames.astype(np.int16)))) == 0
+    assert np.array_equal(res.images_rgb, frames)
+
+
+def test_r2_stepped_actual_strength_and_occ_parity():
+    """R2 P1 (Neon+Devin): active drawings solve at actual wf_cur & occ (exact Stage-2 profile_tear, strength & occ parity)."""
+    from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
+
+    n, h, w = 24, 384, 480
+    # Split high-contrast side silhouette background so profile_tear triggers cleanly at >14 px forward N3 shift
+    bg = np.full((h, w, 3), (20, 40, 210), dtype=np.uint8)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    for t in range(n):
+        fr = bg.copy()
+        cv2.rectangle(fr, (140, 80), (260, 320), (235, 195, 175), -1)
+        frames[t] = fr
+
+    def _make_pair(disp_px: float, ppm: float = 0.80):
+        dx_m = (disp_px / ppm) * 0.001
+        d_map = {k: (0.0, 0.0, dx_m) for k in MOVING_CONTROL_POINTS}
+        sim = simulate_from_activity(
+            volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
+        )
+        sim.displacements_L = [dict(d_map) for _ in range(n)]
+        sim.displacements_R = [dict(d_map) for _ in range(n)]
+
+        tr_c = tracker.analyze_video_track(
+            frames, fps=24.0, roi_mode="manual", view_angle="side_right",
+            manual_chest_x=260.0 / w, manual_chest_y=190.0 / h, manual_px_per_mm=ppm,
+        )
+        tr_s = tracker.analyze_video_track(
+            frames, fps=24.0, roi_mode="manual", view_angle="side_right",
+            manual_chest_x=260.0 / w, manual_chest_y=190.0 / h, manual_px_per_mm=ppm,
+        )
+        tr_c.shots[0].cadence_mode = "continuous"
+        tr_c.shots[0].fg_hold_mask = np.zeros(n, dtype=bool)
+        tr_s.shots[0].cadence_mode = "stepped_foreground"
+        tr_s.shots[0].fg_hold_mask = np.array([(t % 2 == 1) for t in range(n)], dtype=bool)
+        return tr_c, tr_s, sim
+
+    # 1) 16 px * 0.10 = 1.6 px (< 14 px) -> profile_tear=False, needs_stage2=False (matching continuous!)
+    tr_c1, tr_s1, sim1 = _make_pair(16.0)
+    wc1 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.10,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_c1, motion_override=sim1, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    ws1 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.10,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_s1, motion_override=sim1, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert wc1.telemetry.get("profile_tear", False) is False
+    assert ws1.telemetry.get("profile_tear", False) is False
+    assert ws1.needs_stage2 is False
+
+    # 2) 12 px * 1.50 = 18.0 px (> 14 px) -> profile_tear=True, needs_stage2=True (matching continuous!)
+    tr_c2, tr_s2, sim2 = _make_pair(12.0)
+    wc2 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_c2, motion_override=sim2, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    ws2 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.50,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_s2, motion_override=sim2, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert wc2.telemetry["profile_tear"] is True and wc2.needs_stage2 is True
+    assert ws2.telemetry["profile_tear"] is True and ws2.needs_stage2 is True
+
+    # 3) Amplitude & det_j_clamped parity at warp_strength=0.25 (zero double-damping!)
+    tr_c3, tr_s3, sim3 = _make_pair(32.0)
+    wc3 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.25,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_c3, motion_override=sim3, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    ws3 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=0.25,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_s3, motion_override=sim3, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert wc3.telemetry["det_j_clamped"] is False
+    assert ws3.telemetry["det_j_clamped"] is False
+    assert ws3.needs_stage2 is False
+    assert abs(ws3.telemetry["effective_disp_px"] - wc3.telemetry["effective_disp_px"]) < 0.05
+
+    # 4) Occluded stepped parity: active drawing passes actual occ into coarse smoothing so min_det_j matches continuous!
+    occ_m = np.zeros((n, h, w), dtype=np.uint8)
+    occ_m[:, 140:230, 210:290] = 255
+    tr_c4, tr_s4, sim4 = _make_pair(28.0)
+    tr_c4.occlusion_mask = occ_m
+    tr_s4.occlusion_mask = occ_m
+    tr_c4.occ_patches = None
+    tr_s4.occ_patches = None
+    wc4 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.0,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_c4, motion_override=sim4, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    ws4 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none", warp_strength=1.0,
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_s4, motion_override=sim4, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert abs(ws4.telemetry["min_det_j"] - wc4.telemetry["min_det_j"]) < 0.01
+    assert ws4.telemetry["det_j_clamped"] == wc4.telemetry["det_j_clamped"]

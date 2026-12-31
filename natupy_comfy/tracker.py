@@ -3245,12 +3245,41 @@ def _analyze_single_shot(
     if use_manual_ref:
         gray0_full = cv2.cvtColor(shot_u8[0], cv2.COLOR_RGB2GRAY)
         manual_ref_bank_0 = _build_manual_ref_bank(gray0_full, cx0_m, cy0_m, float(yaw_rad[0]), px_per_mm)
+        # Store compact f=0 RGB patches + self-ambiguity flag for tight zero-loophole periodic exemption
+        manual_rgb_bank_0: list[tuple[np.ndarray, int, int, int, int]] = []
+        manual_f0_is_periodic = False
+        if len(manual_ref_bank_0) >= 3:
+            r_self = max(28, min(96, int(round(75.0 * px_per_mm))))
+            self_margins: list[float] = []
+            for tmpl_s, rel_xs, rel_ys, pws, phs in manual_ref_bank_0:
+                rx0_i = int(round(cx0_m + rel_xs))
+                ry0_i = int(round(cy0_m + rel_ys))
+                manual_rgb_bank_0.append(
+                    (shot_u8[0, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws].copy(), rx0_i, ry0_i, pws, phs)
+                )
+                sx0_s, sy0_s = max(0, rx0_i - r_self), max(0, ry0_i - r_self)
+                sx1_s, sy1_s = min(w, rx0_i + pws + r_self), min(h, ry0_i + phs + r_self)
+                if sx1_s - sx0_s >= pws + 2 and sy1_s - sy0_s >= phs + 2:
+                    res_self = cv2.matchTemplate(gray0_full[sy0_s:sy1_s, sx0_s:sx1_s], tmpl_s, cv2.TM_CCOEFF_NORMED)
+                    _, bv_s, _, (bx_s, by_s) = cv2.minMaxLoc(res_self)
+                    sr_s = max(6, min(pws, phs) // 3)
+                    res_self[
+                        max(0, by_s - sr_s) : min(res_self.shape[0], by_s + sr_s + 1),
+                        max(0, bx_s - sr_s) : min(res_self.shape[1], bx_s + sr_s + 1),
+                    ] = -1.0
+                    sv_s = float(res_self.max()) if res_self.size > 0 else -1.0
+                    self_margins.append(float(bv_s) - max(sv_s, -1.0))
+            if self_margins and float(np.median(self_margins)) <= 0.12:
+                manual_f0_is_periodic = True
         # Engage sustained-loss guard for n >= 12 when initial f=0 reference has strong texture (>= 3 patches)
         manual_loss_guard = len(manual_ref_bank_0) >= 3 and n >= 12
         manual_loss_frames_thr = 12 if n > 16 else min(10, max(6, n // 2))
         # Only run supplementary Haar/LBP face detection eagerly if chest lacks textured f=0 patches!
         if len(manual_ref_bank_0) < 3:
             _lazy_find_manual_face_obs()
+    else:
+        manual_rgb_bank_0 = []
+        manual_f0_is_periodic = False
 
     manual_k_idx: list[int] = [0]
     manual_k_err_x: list[float] = [0.0]
@@ -3260,6 +3289,7 @@ def _analyze_single_shot(
     manual_last_good_xy: tuple[float, float] = (cx0_m, cy0_m)
     manual_last_good_t = 0
     manual_last_check_t = 0
+    manual_prev_check_cur_xy: tuple[float, float] = (cx0_m, cy0_m)
     manual_last_kf_t = 0
     manual_lost_run = 0
     manual_unval_checks = 0
@@ -3479,11 +3509,32 @@ def _analyze_single_shot(
                         # Strict latch: stay lost until a positively validated accepted=True match reacquires!
                         manual_search_frozen_xy = manual_last_good_xy
                     elif len(manual_ref_bank_0) >= 3:
-                        # High median NCC with negligible drift indicates a stationary repeating/1D stripe texture
-                        # (not an occlusion/distractor); never unlock an already-latched manual_in_lost above!
-                        if (face_match_t and (not drift_exceeded) and best_med_ncc >= 0.35) or (
-                            best_med_ncc >= 0.75 and not drift_exceeded
+                        # Tight stationary repeating-pattern exemption (ALL must hold simultaneously!):
+                        # 1) No active miss sequence (manual_lost_run == 0 — never erase an earlier disappearance!)
+                        # 2) f=0 itself is genuinely self-periodic (med_self_margin <= 0.12; blocks unique-marker torsos!)
+                        # 3) Truly stationary (<= 4.0 px from last confirmed anchor AND <= 2.5 px step since prev check)
+                        # 4) Direct RGB appearance match against f=0 (median patch MAD <= 12.0) AND best_med_ncc >= 0.92
+                        step_since_check = math.hypot(
+                            cur_x - manual_prev_check_cur_xy[0], cur_y - manual_prev_check_cur_xy[1]
+                        )
+                        periodic_stationary_ok = False
+                        if (
+                            manual_lost_run == 0
+                            and manual_f0_is_periodic
+                            and unval_drift <= 4.0
+                            and step_since_check <= 2.5
+                            and best_med_ncc >= 0.92
+                            and manual_rgb_bank_0
                         ):
+                            rgb_mads: list[float] = []
+                            for ref_rgb, rx0_i, ry0_i, pws, phs in manual_rgb_bank_0:
+                                cur_rgb = shot_u8[t, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws]
+                                if cur_rgb.shape == ref_rgb.shape:
+                                    rgb_mads.append(float(cv2.absdiff(cur_rgb, ref_rgb).mean()))
+                            if rgb_mads and float(np.median(rgb_mads)) <= 12.0:
+                                periodic_stationary_ok = True
+
+                        if (face_match_t and (not drift_exceeded) and best_med_ncc >= 0.35) or periodic_stationary_ok:
                             manual_lost_run = 0
                             manual_unval_checks = 0
                         else:
@@ -3504,6 +3555,7 @@ def _analyze_single_shot(
 
                 if manual_in_lost:
                     manual_lost_flags[manual_last_check_t + 1 : t + 1] = True
+                manual_prev_check_cur_xy = (cur_x, cur_y)
                 manual_last_check_t = t
             elif manual_in_lost:
                 manual_lost_flags[t] = True
@@ -3737,45 +3789,58 @@ def _analyze_single_shot(
                 if hog_bridge:
                     med_x = float(np.median([o.torso_xy[0] for o in native_valid_obs]))
                     med_y = float(np.median([o.torso_xy[1] for o in native_valid_obs]))
-                    other_meds = [
-                        (
-                            float(np.median([o.torso_xy[0] for o in otr])),
-                            float(np.median([o.torso_xy[1] for o in otr])),
-                            {o.frame_idx: o.torso_xy for o in otr},
-                        )
-                        for otr in native_other_tracks
-                        if otr
-                    ]
+                    # Canonical selection-independent ordering across ALL confirmed tracks (native coordinates only!)
+                    canon_entries: list[tuple[tuple[float, float, float, int, int], float, float, dict[int, tuple[float, float]], bool]] = []
+                    for tr_obs, is_sel in [(native_valid_obs, True)] + [(otr, False) for otr in native_other_tracks if otr]:
+                        cmx = float(np.median([o.torso_xy[0] for o in tr_obs]))
+                        cmy = float(np.median([o.torso_xy[1] for o in tr_obs]))
+                        cm_ppm = float(np.median([_obs_native_ppm(o) for o in tr_obs]))
+                        first_fi = min(o.frame_idx for o in tr_obs)
+                        ckey = (round(cmx, 3), round(cmy, 3), round(cm_ppm, 4), first_fi, len(tr_obs))
+                        cmap = {o.frame_idx: o.torso_xy for o in tr_obs}
+                        canon_entries.append((ckey, cmx, cmy, cmap, is_sel))
+                    canon_entries.sort(key=lambda item: item[0])
+                    sel_rank = next(i for i, item in enumerate(canon_entries) if item[4])
+
                     existing_f = {o.frame_idx for o in native_valid_obs}
                     bridge_cands: list[_PersonObs] = []
                     dist_thr = 0.14 * max(w, h)
                     for fi, flist in enumerate(hog_bridge):
                         if not flist or fi in existing_f:
                             continue
-                        # Build 1-to-1 native assignment across selected track (idx 0) + all other confirmed tracks
-                        track_pts: list[tuple[float, float]] = [(med_x, med_y)]
-                        for omx, omy, omap in other_meds:
-                            track_pts.append(omap.get(fi, (omx, omy)))
-                        pairs_b: list[tuple[float, int, int]] = []
+                        track_pts = [cmap.get(fi, (cmx, cmy)) for _, cmx, cmy, cmap, _ in canon_entries]
+                        # Reject ambiguous HOG detections nearly equidistant between two confirmed tracks!
+                        pairs_b: list[tuple[float, int, float, float, int]] = []
                         for hi, h_obs in enumerate(flist):
-                            for ti, (tx_b, ty_b) in enumerate(track_pts):
-                                d_b = math.hypot(h_obs.torso_xy[0] - tx_b, h_obs.torso_xy[1] - ty_b)
+                            dists = sorted(
+                                (math.hypot(h_obs.torso_xy[0] - tx_b, h_obs.torso_xy[1] - ty_b), ti)
+                                for ti, (tx_b, ty_b) in enumerate(track_pts)
+                            )
+                            d1 = dists[0][0]
+                            if d1 > dist_thr:
+                                continue
+                            if len(dists) >= 2:
+                                d2 = dists[1][0]
+                                if d2 <= 1.5 * dist_thr and d2 <= max(d1 * 1.25, d1 + 12.0):
+                                    continue
+                            hx_r, hy_r = round(h_obs.torso_xy[0], 3), round(h_obs.torso_xy[1], 3)
+                            for d_b, ti in dists:
                                 if d_b <= dist_thr:
-                                    pairs_b.append((d_b, hi, ti))
-                        pairs_b.sort(key=lambda item: item[0])
+                                    pairs_b.append((d_b, ti, hx_r, hy_r, hi))
+                        pairs_b.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
                         used_h: set[int] = set()
                         used_t: set[int] = set()
-                        assigned_0: _PersonObs | None = None
-                        for _, hi, ti in pairs_b:
+                        assigned_sel: _PersonObs | None = None
+                        for _, ti, _, _, hi in pairs_b:
                             if hi in used_h or ti in used_t:
                                 continue
                             used_h.add(hi)
                             used_t.add(ti)
-                            if ti == 0:
-                                assigned_0 = flist[hi]
+                            if ti == sel_rank:
+                                assigned_sel = flist[hi]
                                 break
-                        if assigned_0 is not None:
-                            bridge_cands.append(assigned_0)
+                        if assigned_sel is not None:
+                            bridge_cands.append(assigned_sel)
                     if bridge_cands:
                         # Filter HOG scale outliers against the HOG median itself, then carry the track's px_per_mm
                         # and native->projected anchor offset so side_left/side_right never dip back to native center!
