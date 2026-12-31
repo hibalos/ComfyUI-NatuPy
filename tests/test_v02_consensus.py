@@ -1418,21 +1418,34 @@ def test_r3_item7_target_track_integrity_cached_and_manual():
 def test_r3_item8_smooth_70deg_yaw_continuity_and_still_hard_zero_exclusions():
     from natupy_comfy.physics import MOVING_CONTROL_POINTS
     from natupy_comfy.warp import (
-        _build_single_side_tps_basis,
-        _project_3d_to_canonical_mm,
-        _sample_canonical_to_roi,
-        _side_visibility_weights_for_yaw,
-        _solve_single_side_coarse_field,
-        _warp_single_frame_float32,
+        _finalize_and_remap_roi,
+        _sample_svf_field_to_roi,
+        build_3d_svf_field,
     )
 
-    # 1. Continuity across 69.99 deg -> 70.01 deg (ZERO abrupt 1.625 px step jump!)
+    # 1. Continuity across 69.99 deg -> 70.01 deg (ZERO abrupt step jump in 3D SVF field, mask, or pixels!)
     sim = simulate_from_activity(534.21, "none", "jump_rope", frames=24, fps=24.0, confirm_adult_character=True)
     peak_t = int(
         np.argmax(
             [abs(sim.displacements_L[t]["N3"][1]) + abs(sim.displacements_R[t]["N3"][1]) for t in range(sim.frames)]
         )
     )
+    disp_L_mm = {
+        k: (
+            float(sim.displacements_L[peak_t][k][0]) * 1000.0,
+            float(sim.displacements_L[peak_t][k][1]) * 1000.0,
+            float(sim.displacements_L[peak_t][k][2]) * 1000.0,
+        )
+        for k in MOVING_CONTROL_POINTS
+    }
+    disp_R_mm = {
+        k: (
+            float(sim.displacements_R[peak_t][k][0]) * 1000.0,
+            float(sim.displacements_R[peak_t][k][1]) * 1000.0,
+            float(sim.displacements_R[peak_t][k][2]) * 1000.0,
+        )
+        for k in MOVING_CONTROL_POINTS
+    }
     h, w = 320, 384
     ppm = 0.65
     ox, oy = 192.0, 195.0
@@ -1444,31 +1457,29 @@ def test_r3_item8_smooth_70deg_yaw_continuity_and_still_hard_zero_exclusions():
 
     def _eval_at_deg(deg: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         y_rad = math.radians(deg)
-        sw = _side_visibility_weights_for_yaw(y_rad)
-        bases = {
-            "L": _build_single_side_tps_basis("L", sim.rest_L, y_rad, 0.0),
-            "R": _build_single_side_tps_basis("R", sim.rest_R, y_rad, 0.0),
-        }
-        deltas_mm: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        svf_res = build_3d_svf_field(disp_L_mm, disp_R_mm, y_rad, 0.0, compute_latent=True)
+        sampled = _sample_svf_field_to_roi(svf_res, ox, oy, ppm, h, w, compute_latent_mask=True)
+        assert sampled is not None
+        x0, y0, x1, y1, dx_roi, dy_roi, sup_roi, lat_roi = sampled
         dx_full = np.zeros((h, w), dtype=np.float32)
         dy_full = np.zeros((h, w), dtype=np.float32)
-        for sd, d_dict in (("L", sim.displacements_L[peak_t]), ("R", sim.displacements_R[peak_t])):
-            du_list, dv_list = [], []
-            for k in MOVING_CONTROL_POINTS:
-                u_d, v_d = _project_3d_to_canonical_mm(d_dict[k], y_rad, 0.0)
-                du_list.append(u_d)
-                dv_list.append(v_d)
-            du_np = np.asarray(du_list, dtype=np.float32)
-            dv_np = np.asarray(dv_list, dtype=np.float32)
-            deltas_mm[sd] = (du_np, dv_np)
-            if sw[sd] > 1e-6:
-                du_inv, dv_inv, _ = _solve_single_side_coarse_field(bases[sd], du_np * sw[sd], dv_np * sw[sd])
-                dx_full += _sample_canonical_to_roi(du_inv, bases[sd], ox, oy, ppm, 0, 0, w, h, cv2.INTER_LINEAR) * ppm
-                dy_full += _sample_canonical_to_roi(dv_inv, bases[sd], ox, oy, ppm, 0, 0, w, h, cv2.INTER_LINEAR) * ppm
+        dx_full[y0:y1, x0:x1] = dx_roi
+        dy_full[y0:y1, x0:x1] = dy_roi
 
         out_f = frame_img.copy()
-        cm, _, _, _, _, _, _, _ = _warp_single_frame_float32(
-            frame_img, out_f, bases, deltas_mm, sw, ox, oy, ppm, occ_zero, has_external_matte=False, yaw_rad=y_rad
+        cm, _, _, _, _, _, _, _ = _finalize_and_remap_roi(
+            frame_img,
+            out_f,
+            x0,
+            y0,
+            x1,
+            y1,
+            dx_roi,
+            dy_roi,
+            sup_roi,
+            lat_roi,
+            occ_zero,
+            has_external_matte=False,
         )
         return dx_full, dy_full, cm, out_f
 
@@ -1477,7 +1488,7 @@ def test_r3_item8_smooth_70deg_yaw_continuity_and_still_hard_zero_exclusions():
     max_disp_step = float(max(np.max(np.abs(dx_a - dx_b)), np.max(np.abs(dy_a - dy_b))))
     max_mask_step = float(np.max(np.abs(cm_a - cm_b)))
     max_pix_step = float(np.max(np.abs(img_a - img_b)))
-    assert max_disp_step < 0.15, f"Abrupt TPS displacement step across 70 deg: {max_disp_step:.3f} px"
+    assert max_disp_step < 0.15, f"Abrupt SVF displacement step across 70 deg: {max_disp_step:.3f} px"
     assert max_mask_step < 0.05, f"Abrupt mask step across 70 deg: {max_mask_step:.3f}"
     assert max_pix_step < 0.05, f"Abrupt rendered pixel jump across 70 deg: {max_pix_step:.3f}"
 

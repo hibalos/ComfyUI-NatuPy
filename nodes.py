@@ -1,4 +1,4 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.3.0 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.0 (7 nodes)."""
 
 from __future__ import annotations
 
@@ -555,13 +555,14 @@ class NatuPySemanticAdvisor:
 
 
 class NatuPyPhysicsWarpV2V:
-    """Prompt-preserving localized canonical-TPS physics warp with pixel-level Jacobian guard, hybrid occlusion, and dual masks."""
+    """Prompt-preserving localized unified 3D-projected diffeomorphic SVF physics warp with pixel-level Jacobian guard, 2-tier clean plate, and dual masks."""
 
     CATEGORY = "NatuPy/Physics"
     DESCRIPTION = (
         "Reproduces target mL NatuPy secondary motion in pixel space using dual-side L+R simulation, "
-        "precomputed canonical TPS with displacement-field tapering, true pixel-level det J >= 0.2 guard, "
-        "residual demodulation, hybrid occlusion remap, and dual composite/latent masks. "
+        "a unified 3D-projected diffeomorphic SVF Layer 4 engine across all camera yaws, "
+        "true pixel-level det J >= 0.2 guard, residual demodulation, 2-tier clean-plate & occlusion compositing, "
+        "and dual composite/latent masks. "
         "Requires both confirm_adult_character=True and confirm_generated_or_cg=True."
     )
     RETURN_TYPES = ("IMAGE", "MASK", "IMAGE", "BOOLEAN", "STRING", "STRING", "MASK", "BOOLEAN")

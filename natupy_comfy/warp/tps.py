@@ -1,10 +1,9 @@
-"""Canonical single-side TPS basis, 3D-to-canonical projection, thorax origin, and N3 apex helpers."""
+"""Canonical rest geometry, 3D-to-canonical projection, thorax origin, and N3 apex compatibility helpers."""
 
 from __future__ import annotations
 
 import math
 import threading
-from dataclasses import dataclass, field
 from typing import Any
 
 import cv2
@@ -18,21 +17,42 @@ _ELLIPSE_9X9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
 _ELLIPSE_CACHE: dict[int, np.ndarray] = {5: _ELLIPSE_5X5, 7: _ELLIPSE_7X7, 9: _ELLIPSE_9X9}
 _CANONICAL_REST_LOCK = threading.Lock()
 _CANONICAL_REST_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
+_CANONICAL_REST_19_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
+_CANONICAL_OUTWARD_NORMALS_CACHE: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+
+
+def _ensure_canonical_rest_19_locked() -> None:
+    if "L" in _CANONICAL_REST_19_CACHE and "R" in _CANONICAL_REST_19_CACHE:
+        return
+    from ..physics import _import_natupy
+
+    natupy = _import_natupy()
+    model_mod = getattr(natupy, "model", None)
+    points_19 = getattr(model_mod, "POINTS", None)
+    for sd in ("L", "R"):
+        m = natupy.SwayModel(534.21, "none", adult=True, side=sd, softness=1.0, damping=1.0)
+        pts = tuple(points_19) if points_19 is not None else tuple(m.rest.keys())
+        _CANONICAL_REST_19_CACHE[sd] = {
+            pt: (float(m.rest[pt][0]), float(m.rest[pt][1]), float(m.rest[pt][2]))
+            for pt in pts
+        }
+
+
+def get_canonical_rest_19() -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]:
+    """Return cached 19-point canonical rest geometry in metres (534.21 mL, condition='none')."""
+    with _CANONICAL_REST_LOCK:
+        _ensure_canonical_rest_19_locked()
+        return (dict(_CANONICAL_REST_19_CACHE["L"]), dict(_CANONICAL_REST_19_CACHE["R"]))
 
 
 def get_canonical_rest() -> tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]:
     """Return cached volume- & condition-independent canonical rest geometry (534.21 mL, condition='none')."""
     with _CANONICAL_REST_LOCK:
         if "L" not in _CANONICAL_REST_CACHE or "R" not in _CANONICAL_REST_CACHE:
-            from ..physics import _import_natupy
-
-            natupy = _import_natupy()
+            _ensure_canonical_rest_19_locked()
             for sd in ("L", "R"):
-                m = natupy.SwayModel(534.21, "none", adult=True, side=sd, softness=1.0, damping=1.0)
-                _CANONICAL_REST_CACHE[sd] = {
-                    pt: (float(m.rest[pt][0]), float(m.rest[pt][1]), float(m.rest[pt][2]))
-                    for pt in MOVING_CONTROL_POINTS
-                }
+                r19 = _CANONICAL_REST_19_CACHE[sd]
+                _CANONICAL_REST_CACHE[sd] = {pt: r19[pt] for pt in MOVING_CONTROL_POINTS}
         return (dict(_CANONICAL_REST_CACHE["L"]), dict(_CANONICAL_REST_CACHE["R"]))
 
 
@@ -108,8 +128,33 @@ def solve_rendered_n3_displacement(
     return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
 
 
+def _get_canonical_outward_normals() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return cached unit 3D breast outward normals (e_out_L, e_out_R) from canonical ribcage chords."""
+    global _CANONICAL_OUTWARD_NORMALS_CACHE
+    with _CANONICAL_REST_LOCK:
+        if _CANONICAL_OUTWARD_NORMALS_CACHE is not None:
+            return _CANONICAL_OUTWARD_NORMALS_CACHE
+        _ensure_canonical_rest_19_locked()
+        e_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        normals: dict[str, tuple[float, float, float]] = {}
+        for sd in ("L", "R"):
+            r19 = _CANONICAL_REST_19_CACHE[sd]
+            p_med = 0.5 * (np.asarray(r19["N1"], dtype=np.float64) + np.asarray(r19["M1"], dtype=np.float64))
+            p_lat = 0.5 * (np.asarray(r19["N5"], dtype=np.float64) + np.asarray(r19["M5"], dtype=np.float64))
+            chord = p_lat - p_med
+            v_lat = np.array([chord[0], 0.0, chord[2]], dtype=np.float64)
+            e_lat = v_lat / max(float(np.linalg.norm(v_lat)), 1e-6)
+            e_out = np.cross(e_up, e_lat)
+            if e_out[2] < 0.0:
+                e_out = -e_out
+            e_out = e_out / max(float(np.linalg.norm(e_out)), 1e-6)
+            normals[sd] = (float(e_out[0]), float(e_out[1]), float(e_out[2]))
+        _CANONICAL_OUTWARD_NORMALS_CACHE = (normals["L"], normals["R"])
+        return _CANONICAL_OUTWARD_NORMALS_CACHE
+
+
 def compute_frontal_x_scale(shot: Any) -> float:
-    """Compute subject-matched lateral breast half-width scale from frontal shoulder span."""
+    """Compute subject-matched lateral breast half-width scale via smooth Bayesian frontal-weight shrinkage."""
     if shot is None or str(getattr(shot, "detection_method", "")) == "manual":
         return 1.0
     try:
@@ -125,7 +170,9 @@ def compute_frontal_x_scale(shot: Any) -> float:
     if yaw_arr is None:
         yaw_arr = ()
     n_len = int(getattr(shot, "length", len(pose_list)) or 0)
-    sh_w_samples: list[float] = []
+    x_samples: list[float] = []
+    w_samples: list[float] = []
+    n_valid = 0
     for lt_s in range(min(n_len, len(pose_list), len(yaw_arr))):
         pd_s = pose_list[lt_s]
         if not pd_s:
@@ -136,16 +183,73 @@ def compute_frontal_x_scale(shot: Any) -> float:
             continue
         if float(l_sh_s[2]) < 0.35 or float(r_sh_s[2]) < 0.35:
             continue
-        c_yaw_s = abs(math.cos(float(yaw_arr[lt_s])))
-        if c_yaw_s < 0.55:
+        yaw_val = float(yaw_arr[lt_s])
+        lx = float(l_sh_s[0])
+        rx = float(r_sh_s[0])
+        if not (math.isfinite(yaw_val) and math.isfinite(lx) and math.isfinite(rx)):
             continue
-        sh_w_s = abs(float(l_sh_s[0]) - float(r_sh_s[0]))
-        if sh_w_s > 40.0 * ppm:
-            sh_w_samples.append(sh_w_s / max(c_yaw_s, 0.55))
-    if not sh_w_samples:
+        n_valid += 1
+        c_yaw = abs(math.cos(yaw_val))
+        sh_w_mm = abs(lx - rx) / ppm
+        w_sh = float(_smootherstep(sh_w_mm, 28.0, 52.0))
+        w_i = (c_yaw * c_yaw) * w_sh
+        if w_i <= 1e-12:
+            continue
+        raw_half_mm = (0.5 * sh_w_mm) / max(c_yaw, 1e-6)
+        raw_x = float(np.clip((0.82 * raw_half_mm) / 140.9, 0.72, 1.0))
+        x_samples.append(raw_x)
+        w_samples.append(w_i)
+    if n_valid == 0 or not x_samples:
         return 1.0
-    half_sh_mm = (0.5 * float(np.median(np.asarray(sh_w_samples, dtype=np.float64)))) / ppm
-    return float(np.clip((0.82 * half_sh_mm) / 140.9, 0.72, 1.0))
+    xa = np.asarray(x_samples, dtype=np.float64)
+    wa = np.asarray(w_samples, dtype=np.float64)
+    w_sum = float(np.sum(wa))
+    if w_sum <= 1e-12:
+        return 1.0
+    mu = float(np.sum(wa * xa) / w_sum)
+    for _ in range(3):
+        hw = wa / np.hypot(1.0, (xa - mu) / 0.04)
+        hw_sum = float(np.sum(hw))
+        if hw_sum <= 1e-12:
+            break
+        mu = float(np.sum(hw * xa) / hw_sum)
+    w_avg = w_sum / float(n_valid)
+    alpha = 1.0 - math.exp(-((w_avg / 0.28) ** 2))
+    return float(np.clip(1.0 + alpha * (mu - 1.0), 0.72, 1.0))
+
+
+def select_primary_n3_side(
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    side_weights: dict[str, float],
+    yaw_rad: float,
+    *,
+    x_scale: float = 1.0,
+    depth_margin_m: float = 0.025,
+    preferred_side: str | None = None,
+) -> str:
+    """Select the primary camera-facing N3 side using pure 3D projected depth hysteresis (metres)."""
+    w_L = float(side_weights.get("L", 0.0))
+    w_R = float(side_weights.get("R", 0.0))
+    if w_L > 1e-6 and w_R <= 1e-6:
+        return "L"
+    if w_R > 1e-6 and w_L <= 1e-6:
+        return "R"
+    xs_c = max(0.50, min(1.0, float(x_scale)))
+    sy = math.sin(float(yaw_rad))
+    cy = math.cos(float(yaw_rad))
+    n3_L = rest_L["N3"]
+    n3_R = rest_R["N3"]
+    z_L = -sy * (float(n3_L[0]) * xs_c) + cy * float(n3_L[2])
+    z_R = -sy * (float(n3_R[0]) * xs_c) + cy * float(n3_R[2])
+    margin = max(0.0, float(depth_margin_m))
+    if (z_R - z_L) > margin:
+        return "R"
+    if (z_L - z_R) > margin:
+        return "L"
+    if preferred_side in ("L", "R"):
+        return preferred_side
+    return "R" if w_R > w_L + 1e-6 else "L"
 
 
 def project_primary_n3_lobe_xy(
@@ -159,15 +263,19 @@ def project_primary_n3_lobe_xy(
     px_per_mm: float,
     *,
     x_scale: float = 1.0,
+    preferred_side: str | None = None,
 ) -> tuple[float, float]:
-    """Project the deterministic primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
-    w_L = float(side_weights.get("L", 0.0))
-    w_R = float(side_weights.get("R", 0.0))
-    if w_L > 0.25 and w_R > 0.25:
-        primary = "R" if w_R > w_L + 1e-3 else "L"
-        p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
-        return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
-    return _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+    """Project the camera-facing primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
+    primary = select_primary_n3_side(
+        rest_L,
+        rest_R,
+        side_weights,
+        yaw_rad,
+        x_scale=x_scale,
+        preferred_side=preferred_side,
+    )
+    p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
+    return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
 
 
 def evaluate_rendered_n3_lobes(
@@ -187,10 +295,20 @@ def evaluate_rendered_n3_lobes(
     dy_roi: np.ndarray,
     *,
     x_scale: float = 1.0,
+    preferred_side: str | None = None,
 ) -> tuple[float, float, float, float, bool]:
-    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from pose weights."""
+    """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from 3D depth."""
     ax, ay = project_primary_n3_lobe_xy(
-        ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale
+        ox,
+        oy,
+        rest_L,
+        rest_R,
+        side_weights,
+        yaw_rad,
+        tilt_rad,
+        px_per_mm,
+        x_scale=x_scale,
+        preferred_side=preferred_side,
     )
     dx_n3, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx_roi, dy_roi)
     return (ax, ay, dx_n3, dy_n3, ok)
@@ -209,11 +327,21 @@ def _smoothstep(x: float | np.ndarray, edge0: float, edge1: float):
     return t * t * (3.0 - 2.0 * t)
 
 
+def _smootherstep(x: float | np.ndarray, edge0: float, edge1: float):
+    t = np.clip((x - edge0) / max(edge1 - edge0, 1e-6), 0.0, 1.0)
+    return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+
+
 def _side_visibility_weights_for_yaw(yaw_rad: float) -> dict[str, float]:
-    """C1-smooth per-side visibility weights across 50..70 deg yaw (ZERO jump at 70 deg!)."""
-    deg = math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
-    w_L = float(1.0 - _smoothstep(deg, 50.0, 70.0))
-    w_R = float(1.0 - _smoothstep(-deg, 50.0, 70.0))
+    """Pure 3D outward-normal per-side visibility weights via R(yaw, 0) (matching surface3d.py)."""
+    y_f = float(yaw_rad)
+    cy = math.cos(y_f)
+    sy = math.sin(y_f)
+    e_out_L, e_out_R = _get_canonical_outward_normals()
+    n_out_w_L = -sy * e_out_L[0] + cy * e_out_L[2]
+    n_out_w_R = -sy * e_out_R[0] + cy * e_out_R[2]
+    w_L = float(_smootherstep(n_out_w_L, -0.34, 0.02))
+    w_R = float(_smootherstep(n_out_w_R, -0.34, 0.02))
     return {"L": w_L, "R": w_R}
 
 
@@ -289,7 +417,7 @@ def _thorax_origin_from_anchor(
     tilt_rad: float,
     px_per_mm: float,
 ) -> tuple[float, float]:
-    """Dynamically resolve 2D thorax midline origin from model.rest (smooth across 50..70 deg yaw)."""
+    """Dynamically resolve 2D thorax midline origin from model.rest using 3D normal visibility weights."""
     if anchor_type == "thorax_midline":
         return (anchor_x, anchor_y)
     w_L, w_R = side_weights["L"], side_weights["R"]
@@ -302,198 +430,3 @@ def _thorax_origin_from_anchor(
     )
     u_ref, v_ref = _project_3d_to_canonical_mm(ref_pt, yaw_rad, tilt_rad)
     return (anchor_x - u_ref * px_per_mm, anchor_y - v_ref * px_per_mm)
-
-
-@dataclass
-class _SingleSideTPSBasis:
-    """Precomputed canonical 12-point TPS linear basis for ONE breast ('L' or 'R')."""
-
-    side: str
-    yaw_rad: float
-    tilt_rad: float
-    ctrl_rest_mm: np.ndarray  # (12, 2)
-    u_min: float
-    u_max: float
-    v_min: float
-    v_max: float
-    step_u: float
-    step_v: float
-    gh: int
-    gw: int
-    basis: np.ndarray  # (gh, gw, 12) float32
-    taper_coarse: np.ndarray  # (gh, gw) float32
-    outer_rim_coarse: np.ndarray  # (gh, gw) float32
-    chest_mask_coarse: np.ndarray  # (gh, gw) float32
-    latent_core_coarse: np.ndarray  # (gh, gw) float32
-    n3_idx: int
-    x_scale: float = 1.0
-    gi_x: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float32))
-    gi_y: np.ndarray = field(default_factory=lambda: np.empty((0, 0), dtype=np.float32))
-
-
-def _build_tps_basis_from_points(
-    side: str,
-    P: np.ndarray,
-    yaw_rad: float,
-    tilt_rad: float,
-    n3_idx: int,
-    *,
-    rx_pad: float,
-    rx_min: float,
-    ry_pad: float,
-    ry_min: float,
-    n_ring: int,
-    grid_n: int,
-    reg_lambda: float,
-    xs_c: float,
-) -> _SingleSideTPSBasis:
-    m = P.shape[0]
-    cu, cv = float(np.mean(P[:, 0])), float(np.mean(P[:, 1]))
-    rx = max(0.5 * float(np.ptp(P[:, 0])) + rx_pad, rx_min)
-    ry = max(0.5 * float(np.ptp(P[:, 1])) + ry_pad, ry_min)
-
-    angles = np.linspace(0.0, 2.0 * math.pi, n_ring, endpoint=False)
-    ring = np.stack([cu + rx * 1.22 * np.cos(angles), cv + ry * 1.26 * np.sin(angles)], axis=1)
-    u_min, u_max = cu - rx * 1.34, cu + rx * 1.34
-    v_min, v_max = cv - ry * 1.36, cv + ry * 1.36
-    corners = np.array([[u_min, v_min], [u_max, v_min], [u_min, v_max], [u_max, v_max]], dtype=np.float64)
-    A = np.vstack([ring, corners])
-
-    C = np.vstack([P, A])
-    n_ctrl = C.shape[0]
-
-    diff = C[:, None, :] - C[None, :, :]
-    r2 = np.sum(diff * diff, axis=2)
-    K = 0.5 * r2 * np.log(np.maximum(r2, 1e-12))
-    np.fill_diagonal(K, 0.0)
-    K += reg_lambda * np.eye(n_ctrl, dtype=np.float64)
-
-    Q = np.concatenate([np.ones((n_ctrl, 1), dtype=np.float64), C], axis=1)
-    L = np.zeros((n_ctrl + 3, n_ctrl + 3), dtype=np.float64)
-    L[:n_ctrl, :n_ctrl] = K
-    L[:n_ctrl, n_ctrl:] = Q
-    L[n_ctrl:, :n_ctrl] = Q.T
-    rhs = np.eye(n_ctrl + 3, m, dtype=np.float64)
-    try:
-        L_sol = np.linalg.solve(L, rhs)
-    except np.linalg.LinAlgError:
-        L_sol = np.linalg.pinv(L, rcond=1e-9)[:, :m]
-
-    gh = gw = int(grid_n)
-    us = np.linspace(u_min, u_max, gw, dtype=np.float64)
-    vs = np.linspace(v_min, v_max, gh, dtype=np.float64)
-    step_u = float(us[1] - us[0])
-    step_v = float(vs[1] - vs[0])
-    ug, vg = np.meshgrid(us, vs)
-    G = np.stack([ug.ravel(), vg.ravel()], axis=1)
-
-    gdiff = G[:, None, :] - C[None, :, :]
-    gr2 = np.sum(gdiff * gdiff, axis=2)
-    Kg = 0.5 * gr2 * np.log(np.maximum(gr2, 1e-12))
-    Qg = np.concatenate([np.ones((G.shape[0], 1), dtype=np.float64), G], axis=1)
-    Eg = np.concatenate([Kg, Qg], axis=1)
-
-    basis = (Eg @ L_sol).reshape(gh, gw, m).astype(np.float32)
-
-    nd = np.hypot((ug - cu) / max(rx, 1.0), (vg - cv) / max(ry, 1.0))
-    taper_coarse = (1.0 - _smoothstep(nd, 0.85, 1.24)).astype(np.float32)
-    outer_rim_coarse = (1.0 - _smoothstep(nd, 1.12, 1.26)).astype(np.float32)
-    chest_mask_coarse = (1.0 - _smoothstep(nd, 0.82, 1.26)).astype(np.float32)
-    latent_core_coarse = (1.0 - _smoothstep(nd, 1.08, 1.32)).astype(np.float32)
-
-    gi_x, gi_y = np.meshgrid(np.arange(gw, dtype=np.float32), np.arange(gh, dtype=np.float32))
-    return _SingleSideTPSBasis(
-        side=side,
-        yaw_rad=yaw_rad,
-        tilt_rad=tilt_rad,
-        ctrl_rest_mm=P,
-        u_min=u_min,
-        u_max=u_max,
-        v_min=v_min,
-        v_max=v_max,
-        step_u=step_u,
-        step_v=step_v,
-        gh=gh,
-        gw=gw,
-        basis=basis,
-        taper_coarse=taper_coarse,
-        outer_rim_coarse=outer_rim_coarse,
-        chest_mask_coarse=chest_mask_coarse,
-        latent_core_coarse=latent_core_coarse,
-        n3_idx=n3_idx,
-        x_scale=xs_c,
-        gi_x=gi_x,
-        gi_y=gi_y,
-    )
-
-
-def _build_single_side_tps_basis(
-    side: str,
-    rest_side: dict[str, tuple[float, float, float]],
-    yaw_rad: float,
-    tilt_rad: float,
-    *,
-    grid_n: int = 44,
-    reg_lambda: float = 1600.0,
-    x_scale: float = 1.0,
-) -> _SingleSideTPSBasis:
-    xs_c = max(0.50, min(1.0, float(x_scale)))
-    ctrl_pts: list[tuple[float, float]] = []
-    n3_idx = 0
-    for j, k in enumerate(MOVING_CONTROL_POINTS):
-        if k == "N3":
-            n3_idx = j
-        rx_m, ry_m, rz_m = rest_side[k]
-        ctrl_pts.append(_project_3d_to_canonical_mm((rx_m * xs_c, ry_m, rz_m), yaw_rad, tilt_rad))
-    return _build_tps_basis_from_points(
-        side,
-        np.asarray(ctrl_pts, dtype=np.float64),
-        yaw_rad,
-        tilt_rad,
-        n3_idx,
-        rx_pad=24.0,
-        rx_min=44.0,
-        ry_pad=44.0,
-        ry_min=68.0,
-        n_ring=16,
-        grid_n=grid_n,
-        reg_lambda=reg_lambda,
-        xs_c=xs_c,
-    )
-
-
-def _build_joint_lr_tps_basis(
-    rest_L: dict[str, tuple[float, float, float]],
-    rest_R: dict[str, tuple[float, float, float]],
-    yaw_rad: float,
-    tilt_rad: float,
-    *,
-    grid_n: int = 48,
-    reg_lambda: float = 1600.0,
-    x_scale: float = 1.0,
-) -> _SingleSideTPSBasis:
-    """Precompute canonical joint 24-point [L 12, R 12] TPS basis to avoid sternum seam/pinch on front/3-4 views."""
-    xs_c = max(0.50, min(1.0, float(x_scale)))
-    ctrl_pts: list[tuple[float, float]] = []
-    n3_idx = 0
-    for rest_side, is_l in ((rest_L, True), (rest_R, False)):
-        for j, k in enumerate(MOVING_CONTROL_POINTS):
-            if is_l and k == "N3":
-                n3_idx = j
-            rx_m, ry_m, rz_m = rest_side[k]
-            ctrl_pts.append(_project_3d_to_canonical_mm((rx_m * xs_c, ry_m, rz_m), yaw_rad, tilt_rad))
-    return _build_tps_basis_from_points(
-        "LR",
-        np.asarray(ctrl_pts, dtype=np.float64),
-        yaw_rad,
-        tilt_rad,
-        n3_idx,
-        rx_pad=22.0,
-        rx_min=82.0,
-        ry_pad=42.0,
-        ry_min=68.0,
-        n_ring=20,
-        grid_n=grid_n,
-        reg_lambda=reg_lambda,
-        xs_c=xs_c,
-    )

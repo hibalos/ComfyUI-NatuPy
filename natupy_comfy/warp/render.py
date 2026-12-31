@@ -1,130 +1,25 @@
-"""Hybrid occlusion remap, union-ROI field composition, held-drawing checks, and generous latent mask builder."""
+"""Unified all-yaw premultiplied compositor, SVF ROI sampler, occlusion hysteresis, and latent mask builder."""
 
 from __future__ import annotations
 
 import math
-
 from typing import Any
 
 import cv2
 import numpy as np
 
-from .jacobian import _clamp_pixel_det_j_roi_with_status, _min_fwd_jacobian_coarse, _min_inv_jacobian_coarse
+from .clean_plate import (
+    _smootherstep,
+    build_eroded_pull_push_plate,
+    resolve_clean_plate_roi,
+)
+from .jacobian import _clamp_pixel_det_j_roi_with_status, compute_pixel_det_j_min
 from .tps import (
     _ELLIPSE_5X5,
-    _ELLIPSE_7X7,
-    _ELLIPSE_9X9,
-    _SingleSideTPSBasis,
     _get_ellipse_kernel,
     _signed_dy_from_roi,
     _smoothstep,
 )
-
-
-def _solve_single_side_coarse_field(
-    tps: _SingleSideTPSBasis,
-    deltas_u_mm: np.ndarray,
-    deltas_v_mm: np.ndarray,
-    occ_coarse_soft: np.ndarray | None = None,
-    min_det_j_target: float = 0.22,
-    anatomical_pin_coarse: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, bool]:
-    du_fwd = np.tensordot(tps.basis, deltas_u_mm.astype(np.float32), axes=([2], [0])) * tps.taper_coarse
-    dv_fwd = np.tensordot(tps.basis, deltas_v_mm.astype(np.float32), axes=([2], [0])) * tps.taper_coarse
-    pin_f: np.ndarray | None = None
-    if anatomical_pin_coarse is not None:
-        pin_f = np.clip(anatomical_pin_coarse.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
-        du_fwd = du_fwd * pin_f
-        dv_fwd = dv_fwd * pin_f
-    det_j_clamped = False
-
-    min_jf = _min_fwd_jacobian_coarse(du_fwd, dv_fwd, tps.step_u, tps.step_v)
-    if min_jf < 0.25:
-        det_j_clamped = True
-        lo, hi = 0.0, 1.0
-        for _ in range(12):
-            mid = 0.5 * (lo + hi)
-            if _min_fwd_jacobian_coarse(du_fwd * mid, dv_fwd * mid, tps.step_u, tps.step_v) >= 0.26:
-                lo = mid
-            else:
-                hi = mid
-        du_fwd = (du_fwd * np.float32(lo)).astype(np.float32)
-        dv_fwd = (dv_fwd * np.float32(lo)).astype(np.float32)
-
-    gi_x = (
-        tps.gi_x
-        if tps.gi_x.shape == (tps.gh, tps.gw)
-        else np.meshgrid(np.arange(tps.gw, dtype=np.float32), np.arange(tps.gh, dtype=np.float32))[0]
-    )
-    gi_y = (
-        tps.gi_y
-        if tps.gi_y.shape == (tps.gh, tps.gw)
-        else np.meshgrid(np.arange(tps.gw, dtype=np.float32), np.arange(tps.gh, dtype=np.float32))[1]
-    )
-    fwd_2ch = np.stack((du_fwd, dv_fwd), axis=-1)
-    inv_2ch = fwd_2ch
-    inv_su = np.float32(1.0 / max(tps.step_u, 1e-6))
-    inv_sv = np.float32(1.0 / max(tps.step_v, 1e-6))
-    max_gx = np.float32(tps.gw - 1.0)
-    max_gy = np.float32(tps.gh - 1.0)
-    for _ in range(16):
-        qx = np.clip(gi_x - inv_2ch[..., 0] * inv_su, np.float32(0.0), max_gx)
-        qy = np.clip(gi_y - inv_2ch[..., 1] * inv_sv, np.float32(0.0), max_gy)
-        cand = cv2.remap(fwd_2ch, qx, qy, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-        max_diff = float(np.max(np.abs(cand - inv_2ch)))
-        inv_2ch = np.float32(0.5) * inv_2ch + np.float32(0.5) * cand
-        if max_diff < 0.05:
-            break
-    du_inv = inv_2ch[..., 0] * tps.outer_rim_coarse
-    dv_inv = inv_2ch[..., 1] * tps.outer_rim_coarse
-    if pin_f is not None:
-        du_inv = du_inv * pin_f
-        dv_inv = dv_inv * pin_f
-
-    if occ_coarse_soft is not None:
-        keep = np.clip(1.0 - occ_coarse_soft, 0.0, 1.0).astype(np.float32)
-        du_inv *= keep
-        dv_inv *= keep
-
-    min_j, _ = _min_inv_jacobian_coarse(du_inv, dv_inv, tps.step_u, tps.step_v)
-    if min_j < min_det_j_target:
-        det_j_clamped = True
-        lo, hi = 0.0, 1.0
-        for _ in range(12):
-            mid = 0.5 * (lo + hi)
-            mj, _ = _min_inv_jacobian_coarse(du_inv * mid, dv_inv * mid, tps.step_u, tps.step_v)
-            if mj >= min_det_j_target + 0.005:
-                lo = mid
-            else:
-                hi = mid
-        du_inv = (du_inv * np.float32(lo)).astype(np.float32)
-        dv_inv = (dv_inv * np.float32(lo)).astype(np.float32)
-
-    return (du_inv, dv_inv, det_j_clamped)
-
-
-def _sample_canonical_to_roi(
-    coarse_map: np.ndarray,
-    tps: _SingleSideTPSBasis,
-    origin_x: float,
-    origin_y: float,
-    px_per_mm: float,
-    x0: int,
-    y0: int,
-    x1: int,
-    y1: int,
-    interp: int = cv2.INTER_LINEAR,
-) -> np.ndarray:
-    """Bilinearly sample canonical grid onto destination pixel window [y0:y1, x0:x1]."""
-    inv_ppm = 1.0 / max(px_per_mm, 1e-6)
-    xs = np.arange(x0, x1, dtype=np.float32)
-    ys = np.arange(y0, y1, dtype=np.float32)
-    u_mm = (xs - float(origin_x)) * inv_ppm
-    v_mm = (ys - float(origin_y)) * inv_ppm
-    gx = ((u_mm - tps.u_min) / max(tps.u_max - tps.u_min, 1e-6)) * (tps.gw - 1)
-    gy = ((v_mm - tps.v_min) / max(tps.v_max - tps.v_min, 1e-6)) * (tps.gh - 1)
-    map_x, map_y = np.meshgrid(gx.astype(np.float32), gy.astype(np.float32))
-    return cv2.remap(coarse_map.astype(np.float32), map_x, map_y, interp, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
 
 
 def _compute_occlusion_weights_with_hysteresis(
@@ -319,85 +214,6 @@ def _extract_occ_roi(
     return (True, occ_raw)
 
 
-def _check_profile_tear(
-    frame_img: np.ndarray,
-    side_bases: dict[str, _SingleSideTPSBasis],
-    deltas_by_side_mm: dict[str, tuple[np.ndarray, np.ndarray]],
-    origin_x: float,
-    origin_y: float,
-    px_per_mm: float,
-    yaw_rad: float,
-) -> bool:
-    """Side-profile silhouette tear check evaluated strictly on the CURRENT frame & scaled deltas."""
-    h, w = frame_img.shape[:2]
-    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-    if yaw_deg >= 60.0:
-        near_sd = "R" if math.sin(yaw_rad) >= 0 else "L"
-        if near_sd in side_bases and near_sd in deltas_by_side_mm:
-            tps_n = side_bases[near_sd]
-            dx_n3_px = float(deltas_by_side_mm[near_sd][0][tps_n.n3_idx]) * float(px_per_mm)
-            dir_sign = 1.0 if math.sin(yaw_rad) >= 0 else -1.0
-            if dir_sign * dx_n3_px > 14.0:
-                n3_px = int(round(origin_x + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 0]) * px_per_mm))
-                n3_py = int(round(origin_y + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 1]) * px_per_mm))
-                in_x = max(0, min(w - 1, int(round(n3_px - dir_sign * 16.0 * px_per_mm))))
-                out_x = max(0, min(w - 1, int(round(n3_px + dir_sign * abs(dx_n3_px)))))
-                py_c = max(0, min(h - 1, n3_py))
-                p_out = frame_img[py_c, out_x].astype(np.float32)
-                p_in = frame_img[py_c, in_x].astype(np.float32)
-                if frame_img.dtype == np.uint8:
-                    p_out *= np.float32(1.0 / 255.0)
-                    p_in *= np.float32(1.0 / 255.0)
-                if float(np.linalg.norm(p_out - p_in)) > 0.25:
-                    return True
-    return False
-
-
-def _check_profile_tear_from_roi(
-    frame_img: np.ndarray,
-    dx_roi: np.ndarray,
-    dy_roi: np.ndarray,
-    x0: int,
-    y0: int,
-    side_bases: dict[str, _SingleSideTPSBasis],
-    origin_x: float,
-    origin_y: float,
-    px_per_mm: float,
-    yaw_rad: float,
-) -> bool:
-    """Side-profile silhouette tear check evaluated on post-clamp pixel displacement (dx_roi, dy_roi)."""
-    h, w = frame_img.shape[:2]
-    rh, rw = dx_roi.shape[:2]
-    yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-    if yaw_deg < 60.0 or rh == 0 or rw == 0:
-        return False
-    near_sd = "R" if math.sin(yaw_rad) >= 0 else "L"
-    tps_n = side_bases.get(near_sd)
-    if tps_n is None:
-        return False
-    n3_fx = origin_x + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 0]) * px_per_mm
-    n3_fy = origin_y + float(tps_n.ctrl_rest_mm[tps_n.n3_idx, 1]) * px_per_mm
-    lx = int(round(n3_fx)) - x0
-    ly = int(round(n3_fy)) - y0
-    if not (0 <= lx < rw and 0 <= ly < rh):
-        return False
-    dx_n3_px = float(dx_roi[ly, lx])
-    dir_sign = 1.0 if math.sin(yaw_rad) >= 0 else -1.0
-    if dir_sign * dx_n3_px <= 14.0:
-        return False
-    n3_px = int(round(n3_fx))
-    n3_py = int(round(n3_fy))
-    in_x = max(0, min(w - 1, int(round(n3_px - dir_sign * 16.0 * px_per_mm))))
-    out_x = max(0, min(w - 1, int(round(n3_px + dir_sign * abs(dx_n3_px)))))
-    py_c = max(0, min(h - 1, n3_py))
-    p_out = frame_img[py_c, out_x].astype(np.float32)
-    p_in = frame_img[py_c, in_x].astype(np.float32)
-    if frame_img.dtype == np.uint8:
-        p_out *= np.float32(1.0 / 255.0)
-        p_in *= np.float32(1.0 / 255.0)
-    return float(np.linalg.norm(p_out - p_in)) > 0.25
-
-
 def _sample_alpha_roi_crop(matte: Any, sx0: int, sy0: int, sx1: int, sy1: int) -> np.ndarray | None:
     """Sample an AlphaROI directly onto source crop [sy0:sy1, sx0:sx1] without allocating a full-frame mask."""
     if matte is None:
@@ -421,242 +237,306 @@ def _sample_alpha_roi_crop(matte: Any, sx0: int, sy0: int, sx1: int, sy1: int) -
                 m[iy0 - my0 : iy1 - my0, ix0 - mx0 : ix1 - mx0], np.float32(0.0), np.float32(1.0)
             )
         else:
-            xs_g = ((np.arange(ix0, ix1, dtype=np.float32) - np.float32(mx0) + np.float32(0.5)) * np.float32(sw_g / gc_w)) - np.float32(0.5)
-            ys_g = ((np.arange(iy0, iy1, dtype=np.float32) - np.float32(my0) + np.float32(0.5)) * np.float32(sh_g / gc_h)) - np.float32(0.5)
+            xs_g = (
+                (np.arange(ix0, ix1, dtype=np.float32) - np.float32(mx0) + np.float32(0.5))
+                * np.float32(sw_g / gc_w)
+            ) - np.float32(0.5)
+            ys_g = (
+                (np.arange(iy0, iy1, dtype=np.float32) - np.float32(my0) + np.float32(0.5))
+                * np.float32(sh_g / gc_h)
+            ) - np.float32(0.5)
             gx_m, gy_m = np.meshgrid(xs_g.astype(np.float32), ys_g.astype(np.float32))
             out[iy0 - sy0 : iy1 - sy0, ix0 - sx0 : ix1 - sx0] = np.clip(
-                cv2.remap(m.astype(np.float32, copy=False), gx_m, gy_m, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0),
+                cv2.remap(
+                    m.astype(np.float32, copy=False),
+                    gx_m,
+                    gy_m,
+                    cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_CONSTANT,
+                    borderValue=0.0,
+                ),
                 np.float32(0.0),
                 np.float32(1.0),
             )
     return out
 
 
-def _build_anatomical_pin_coarse(
-    tps: _SingleSideTPSBasis,
+def _sample_svf_field_to_roi(
+    svf_res: Any,
     origin_x: float,
     origin_y: float,
     px_per_mm: float,
-    yaw_rad: float,
-    shoulder_xy: tuple[tuple[float, float, float] | None, tuple[float, float, float] | None] | None,
-) -> np.ndarray:
-    """Build superior clavicle/collar pin and C1 yaw-smooth lateral sleeve/armpit guard on the coarse TPS grid."""
-    l_sh = shoulder_xy[0] if shoulder_xy is not None else None
-    r_sh = shoulder_xy[1] if shoulder_xy is not None else None
-    has_l = (
-        l_sh is not None
-        and len(l_sh) >= 3
-        and float(l_sh[2]) >= 0.25
-        and math.isfinite(float(l_sh[0]))
-        and math.isfinite(float(l_sh[1]))
-    )
-    has_r = (
-        r_sh is not None
-        and len(r_sh) >= 3
-        and float(r_sh[2]) >= 0.25
-        and math.isfinite(float(r_sh[0]))
-        and math.isfinite(float(r_sh[1]))
-    )
-    if has_l and has_r:
-        assert l_sh is not None and r_sh is not None
-        ny_f = 0.5 * (float(l_sh[1]) + float(r_sh[1]))
-    elif has_l:
-        assert l_sh is not None
-        ny_f = float(l_sh[1])
-    elif has_r:
-        assert r_sh is not None
-        ny_f = float(r_sh[1])
-    else:
-        ny_f = float(origin_y) - 130.0 * float(px_per_mm)
-
-    us_g = np.linspace(tps.u_min, tps.u_max, tps.gw, dtype=np.float32)
-    vs_g = np.linspace(tps.v_min, tps.v_max, tps.gh, dtype=np.float32)
-    xs_grid = float(origin_x) + us_g * float(px_per_mm)
-    ys_grid = float(origin_y) + vs_g * float(px_per_mm)
-    collar_pin = _smoothstep(ys_grid, ny_f + 18.0 * px_per_mm, ny_f + 62.0 * px_per_mm).astype(np.float32)
-
-    yaw_deg = math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
-    if has_l and has_r and abs(float(l_sh[0]) - float(r_sh[0])) > 40.0 * px_per_mm and abs(yaw_deg) < 48.0:
-        assert l_sh is not None and r_sh is not None
-        sh_lo = min(float(l_sh[0]), float(r_sh[0]))
-        sh_hi = max(float(l_sh[0]), float(r_sh[0]))
-        sh_w = sh_hi - sh_lo
-        w_front_slv = float(1.0 - _smoothstep(abs(yaw_deg), 30.0, 48.0))
-        w_pin_l = float(1.0 - _smoothstep(-yaw_deg, 5.0, 20.0))
-        w_pin_r = float(1.0 - _smoothstep(yaw_deg, 5.0, 20.0))
-        p_l = (1.0 - w_pin_l) + w_pin_l * _smoothstep(xs_grid, sh_lo + 0.02 * sh_w, sh_lo + 0.16 * sh_w)
-        p_r = (1.0 - w_pin_r) + w_pin_r * (1.0 - _smoothstep(xs_grid, sh_hi - 0.16 * sh_w, sh_hi - 0.02 * sh_w))
-        slv_pin = ((1.0 - w_front_slv) + w_front_slv * (p_l * p_r)).astype(np.float32)
-    else:
-        slv_pin = np.ones(tps.gw, dtype=np.float32)
-    return (collar_pin[:, None] * slv_pin[None, :]).astype(np.float32)
-
-
-def _build_person_field_roi(
-    frame_img: np.ndarray,
-    side_bases: dict[str, _SingleSideTPSBasis],
-    deltas_by_side_mm: dict[str, tuple[np.ndarray, np.ndarray]],
-    side_weights: dict[str, float],
-    origin_x: float,
-    origin_y: float,
-    px_per_mm: float,
-    occ_frame: np.ndarray | None,
+    frame_h: int,
+    frame_w: int,
     *,
-    has_external_matte: bool,
-    yaw_rad: float,
-    occ_is_u8: bool = False,
-    occ_patch: tuple[int, int, int, int, np.ndarray] | None = None,
     compute_latent_mask: bool = True,
-    joint_basis: _SingleSideTPSBasis | None = None,
-    shoulder_xy: tuple[tuple[float, float, float] | None, tuple[float, float, float] | None] | None = None,
-    min_det_j_target: float = 0.26,
-) -> tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool, bool] | None:
-    h, w = frame_img.shape[:2]
-    active_sides = [sd for sd in ("L", "R") if side_weights.get(sd, 0.0) > 1e-6 and sd in side_bases]
-    if not active_sides:
+) -> tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """Bilinearly sample an SVF inverse displacement & support grid onto a clamped pixel ROI in one remap."""
+    if svf_res is None:
+        return None
+    ppm = float(px_per_mm)
+    ox = float(origin_x)
+    oy = float(origin_y)
+    if not (math.isfinite(ppm) and ppm > 0.0 and math.isfinite(ox) and math.isfinite(oy)):
         return None
 
-    use_joint = (
-        len(active_sides) == 2
-        and joint_basis is not None
-        and "L" in deltas_by_side_mm
-        and "R" in deltas_by_side_mm
-    )
-    if use_joint:
-        assert joint_basis is not None
-        u_min, u_max = joint_basis.u_min, joint_basis.u_max
-        v_min, v_max = joint_basis.v_min, joint_basis.v_max
-    else:
-        u_min = min(side_bases[sd].u_min for sd in active_sides)
-        u_max = max(side_bases[sd].u_max for sd in active_sides)
-        v_min = min(side_bases[sd].v_min for sd in active_sides)
-        v_max = max(side_bases[sd].v_max for sd in active_sides)
-
-    x0 = max(0, int(math.floor(origin_x + u_min * px_per_mm)))
-    x1 = min(w, int(math.ceil(origin_x + u_max * px_per_mm)))
-    y0 = max(0, int(math.floor(origin_y + v_min * px_per_mm)))
-    y1 = min(h, int(math.ceil(origin_y + v_max * px_per_mm)))
-
-    if x1 - x0 < 8 or y1 - y0 < 8:
+    u_min = float(svf_res.u_min)
+    u_max = float(svf_res.u_max)
+    v_min = float(svf_res.v_min)
+    v_max = float(svf_res.v_max)
+    if not (
+        math.isfinite(u_min)
+        and math.isfinite(u_max)
+        and math.isfinite(v_min)
+        and math.isfinite(v_max)
+        and u_max > u_min
+        and v_max > v_min
+    ):
         return None
 
-    rh, rw = y1 - y0, x1 - x0
+    du_inv = np.asarray(svf_res.du_inv_mm, dtype=np.float32)
+    dv_inv = np.asarray(svf_res.dv_inv_mm, dtype=np.float32)
+    sup_c = np.asarray(svf_res.support_coarse, dtype=np.float32)
+    if du_inv.ndim != 2 or dv_inv.shape != du_inv.shape or sup_c.shape != du_inv.shape:
+        return None
+    gh, gw = du_inv.shape[:2]
+    if gh < 2 or gw < 2:
+        return None
 
-    dx_roi = np.zeros((rh, rw), dtype=np.float32)
-    dy_roi = np.zeros((rh, rw), dtype=np.float32)
-    chest_roi = np.zeros((rh, rw), dtype=np.float32)
-    latent_roi = np.zeros((rh, rw), dtype=np.float32) if compute_latent_mask else np.zeros((0, 0), dtype=np.float32)
-    det_j_clamped = False
+    x0 = max(0, int(math.floor(ox + u_min * ppm)))
+    x1 = min(int(frame_w), int(math.ceil(ox + u_max * ppm)))
+    y0 = max(0, int(math.floor(oy + v_min * ppm)))
+    y1 = min(int(frame_h), int(math.ceil(oy + v_max * ppm)))
+    if (x1 - x0) < 8 or (y1 - y0) < 8:
+        return None
 
-    inv_ppm = np.float32(1.0 / max(px_per_mm, 1e-6))
-    ppm_f32 = np.float32(px_per_mm)
-    xs_roi = np.arange(x0, x1, dtype=np.float32)
-    ys_roi = np.arange(y0, y1, dtype=np.float32)
-    u_mm_vec = (xs_roi - np.float32(origin_x)) * inv_ppm
-    v_mm_vec = (ys_roi - np.float32(origin_y)) * inv_ppm
+    inv_ppm = np.float32(1.0 / max(ppm, 1e-6))
+    xs = np.arange(x0, x1, dtype=np.float32)
+    ys = np.arange(y0, y1, dtype=np.float32)
+    u_mm = (xs - np.float32(ox)) * inv_ppm
+    v_mm = (ys - np.float32(oy)) * inv_ppm
+    gx = (u_mm - np.float32(u_min)) * np.float32((gw - 1) / max(u_max - u_min, 1e-6))
+    gy = (v_mm - np.float32(v_min)) * np.float32((gh - 1) / max(v_max - v_min, 1e-6))
+    map_x, map_y = np.meshgrid(gx, gy)
 
-    if use_joint:
-        assert joint_basis is not None
-        w_L = np.float32(side_weights["L"])
-        w_R = np.float32(side_weights["R"])
-        du_all = np.concatenate([deltas_by_side_mm["L"][0] * w_L, deltas_by_side_mm["R"][0] * w_R], axis=0).astype(np.float32)
-        dv_all = np.concatenate([deltas_by_side_mm["L"][1] * w_L, deltas_by_side_mm["R"][1] * w_R], axis=0).astype(np.float32)
-        pin_coarse = _build_anatomical_pin_coarse(joint_basis, origin_x, origin_y, px_per_mm, yaw_rad, shoulder_xy)
-        du_inv_mm, dv_inv_mm, clamped_j = _solve_single_side_coarse_field(
-            joint_basis,
-            du_all,
-            dv_all,
-            occ_coarse_soft=None,
-            min_det_j_target=min_det_j_target,
-            anatomical_pin_coarse=pin_coarse,
-        )
-        if clamped_j:
-            det_j_clamped = True
-
-        gx = (u_mm_vec - np.float32(joint_basis.u_min)) * np.float32(
-            (joint_basis.gw - 1) / max(joint_basis.u_max - joint_basis.u_min, 1e-6)
-        )
-        gy = (v_mm_vec - np.float32(joint_basis.v_min)) * np.float32(
-            (joint_basis.gh - 1) / max(joint_basis.v_max - joint_basis.v_min, 1e-6)
-        )
-        valid_x = np.flatnonzero((gx > np.float32(-1.0)) & (gx < np.float32(joint_basis.gw)))
-        valid_y = np.flatnonzero((gy > np.float32(-1.0)) & (gy < np.float32(joint_basis.gh)))
-        if valid_x.size > 0 and valid_y.size > 0:
-            ix0, ix1 = int(valid_x[0]), int(valid_x[-1]) + 1
-            iy0, iy1 = int(valid_y[0]), int(valid_y[-1]) + 1
-            map_x, map_y = np.meshgrid(gx[ix0:ix1], gy[iy0:iy1])
-            n_ch = 4 if compute_latent_mask else 3
-            packed = np.empty((joint_basis.gh, joint_basis.gw, n_ch), dtype=np.float32)
-            packed[..., 0] = du_inv_mm
-            packed[..., 1] = dv_inv_mm
-            packed[..., 2] = joint_basis.chest_mask_coarse
-            if compute_latent_mask:
-                packed[..., 3] = joint_basis.latent_core_coarse
-            sampled = cv2.remap(packed, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-            dx_roi[iy0:iy1, ix0:ix1] = sampled[..., 0] * ppm_f32
-            dy_roi[iy0:iy1, ix0:ix1] = sampled[..., 1] * ppm_f32
-            w_joint = np.float32(max(float(w_L), float(w_R)))
-            chest_roi[iy0:iy1, ix0:ix1] = np.clip(sampled[..., 2], np.float32(0.0), np.float32(1.0)) * w_joint
-            if compute_latent_mask:
-                latent_roi[iy0:iy1, ix0:ix1] = np.clip(sampled[..., 3], np.float32(0.0), np.float32(1.0)) * w_joint
-        return (x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, False)
-
-    w_both = float(min(side_weights.get("L", 0.0), side_weights.get("R", 0.0))) if len(active_sides) == 2 else 0.0
-
-    for sd in active_sides:
-        sw = float(side_weights[sd])
-        sw_f32 = np.float32(sw)
-        tps = side_bases[sd]
-        du_s_mm, dv_s_mm = deltas_by_side_mm[sd]
-        pin_coarse = _build_anatomical_pin_coarse(tps, origin_x, origin_y, px_per_mm, yaw_rad, shoulder_xy)
-
-        du_inv_mm, dv_inv_mm, clamped_s = _solve_single_side_coarse_field(
-            tps,
-            du_s_mm * sw,
-            dv_s_mm * sw,
-            occ_coarse_soft=None,
-            min_det_j_target=min_det_j_target,
-            anatomical_pin_coarse=pin_coarse,
-        )
-        if clamped_s:
-            det_j_clamped = True
-
-        gx = (u_mm_vec - np.float32(tps.u_min)) * np.float32((tps.gw - 1) / max(tps.u_max - tps.u_min, 1e-6))
-        gy = (v_mm_vec - np.float32(tps.v_min)) * np.float32((tps.gh - 1) / max(tps.v_max - tps.v_min, 1e-6))
-        valid_x = np.flatnonzero((gx > np.float32(-1.0)) & (gx < np.float32(tps.gw)))
-        valid_y = np.flatnonzero((gy > np.float32(-1.0)) & (gy < np.float32(tps.gh)))
-        if valid_x.size == 0 or valid_y.size == 0:
-            continue
-        ix0, ix1 = int(valid_x[0]), int(valid_x[-1]) + 1
-        iy0, iy1 = int(valid_y[0]), int(valid_y[-1]) + 1
-
-        map_x, map_y = np.meshgrid(gx[ix0:ix1], gy[iy0:iy1])
-        n_ch = 4 if compute_latent_mask else 3
-        packed = np.empty((tps.gh, tps.gw, n_ch), dtype=np.float32)
-        packed[..., 0] = du_inv_mm
-        packed[..., 1] = dv_inv_mm
-        packed[..., 2] = tps.chest_mask_coarse
-        if compute_latent_mask:
-            packed[..., 3] = tps.latent_core_coarse
-        sampled = cv2.remap(packed, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
-
-        if w_both > 1e-6:
-            sgn_u = np.float32(1.0) if sd == "L" else np.float32(-1.0)
-            half_w = _smoothstep(sgn_u * u_mm_vec[ix0:ix1], -12.0, 12.0).astype(np.float32)
-            mid_taper = (np.float32(1.0 - w_both) + np.float32(w_both) * half_w)[None, :]
-            dx_roi[iy0:iy1, ix0:ix1] += sampled[..., 0] * ppm_f32 * mid_taper
-            dy_roi[iy0:iy1, ix0:ix1] += sampled[..., 1] * ppm_f32 * mid_taper
+    n_ch = 4 if compute_latent_mask else 3
+    packed = np.empty((gh, gw, n_ch), dtype=np.float32)
+    packed[..., 0] = du_inv
+    packed[..., 1] = dv_inv
+    packed[..., 2] = sup_c
+    if compute_latent_mask:
+        lat_raw = getattr(svf_res, "latent_coarse", None)
+        if lat_raw is not None:
+            lat_c = np.asarray(lat_raw, dtype=np.float32)
+            packed[..., 3] = lat_c if lat_c.shape == (gh, gw) else sup_c
         else:
-            dx_roi[iy0:iy1, ix0:ix1] += sampled[..., 0] * ppm_f32
-            dy_roi[iy0:iy1, ix0:ix1] += sampled[..., 1] * ppm_f32
-        cm_s = np.clip(sampled[..., 2], np.float32(0.0), np.float32(1.0)) * sw_f32
-        np.maximum(chest_roi[iy0:iy1, ix0:ix1], cm_s, out=chest_roi[iy0:iy1, ix0:ix1])
-        if compute_latent_mask:
-            lm_s = np.clip(sampled[..., 3], np.float32(0.0), np.float32(1.0)) * sw_f32
-            np.maximum(latent_roi[iy0:iy1, ix0:ix1], lm_s, out=latent_roi[iy0:iy1, ix0:ix1])
+            packed[..., 3] = sup_c
 
-    # Profile tear is evaluated post-clamp inside _finalize_and_remap_roi when tear_ctx is passed.
-    return (x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, False)
+    sampled = cv2.remap(
+        packed,
+        map_x,
+        map_y,
+        cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0.0,
+    )
+    ppm_f32 = np.float32(ppm)
+    dx_roi = (sampled[..., 0] * ppm_f32).astype(np.float32, copy=False)
+    dy_roi = (sampled[..., 1] * ppm_f32).astype(np.float32, copy=False)
+    support_roi = np.clip(sampled[..., 2], np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+    latent_roi = (
+        np.clip(sampled[..., 3], np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+        if compute_latent_mask
+        else np.zeros((0, 0), dtype=np.float32)
+    )
+    return (x0, y0, x1, y1, dx_roi, dy_roi, support_roi, latent_roi)
+
+
+def _soft_cap_outward_1d(
+    v: np.ndarray,
+    dist_1d: np.ndarray,
+    *,
+    alpha: float = 0.72,
+    s0: float = 0.50,
+) -> np.ndarray:
+    """C^2 soft-saturation bounding outward displacement v > 0 strictly below alpha * dist_1d.
+
+    Exact identity wherever v <= s0 * alpha * dist_1d; vanishes smoothly to 0 at dist_1d == 0
+    so remap coordinates stay inside frame boundaries with d(coord - v)/dcoord >= 1 - alpha.
+    """
+    lim = dist_1d * np.float32(alpha)
+    knee = lim * np.float32(s0)
+    exceed = v > knee
+    if not bool(exceed.any()):
+        return v
+    m = lim * np.float32(1.0 - s0)
+    r = np.maximum(v - knee, np.float32(0.0))
+    capped = knee + (m * r) / np.maximum(np.hypot(m, r), np.float32(1e-12))
+    return np.where(exceed, capped, v).astype(np.float32, copy=False)
+
+
+def _apply_frame_border_guard(
+    dx_roi: np.ndarray,
+    dy_roi: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    frame_w: int,
+    frame_h: int,
+    *,
+    alpha: float = 0.72,
+    s0: float = 0.50,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Smoothly bound outward displacements near full-frame borders (zero-overhead no-op on interior ROIs)."""
+    if dx_roi.size == 0 or dy_roi.size == 0:
+        return (dx_roi, dy_roi, False)
+    if not (np.isfinite(dx_roi).all() and np.isfinite(dy_roi).all()):
+        return (dx_roi, dy_roi, False)
+    max_x = float(np.max(np.abs(dx_roi)))
+    max_y = float(np.max(np.abs(dy_roi)))
+    knee_fac = float(alpha * s0)
+    need_l = max_x > (knee_fac * float(x0))
+    need_r = max_x > (knee_fac * float(max(frame_w - x1, 0)))
+    need_t = max_y > (knee_fac * float(y0))
+    need_b = max_y > (knee_fac * float(max(frame_h - y1, 0)))
+    if not (need_l or need_r or need_t or need_b):
+        return (dx_roi, dy_roi, False)
+
+    dx_out = dx_roi
+    dy_out = dy_roi
+    modified = False
+    if need_l:
+        d_l = np.arange(x0, x1, dtype=np.float32)[None, :]
+        dx_new = _soft_cap_outward_1d(dx_out, d_l, alpha=alpha, s0=s0)
+        if dx_new is not dx_out:
+            dx_out = dx_new
+            modified = True
+    if need_r:
+        d_r = (np.float32(frame_w - 1) - np.arange(x0, x1, dtype=np.float32))[None, :]
+        neg_dx = -dx_out
+        neg_new = _soft_cap_outward_1d(neg_dx, d_r, alpha=alpha, s0=s0)
+        if neg_new is not neg_dx:
+            dx_out = (-neg_new).astype(np.float32, copy=False)
+            modified = True
+    if need_t:
+        d_t = np.arange(y0, y1, dtype=np.float32)[:, None]
+        dy_new = _soft_cap_outward_1d(dy_out, d_t, alpha=alpha, s0=s0)
+        if dy_new is not dy_out:
+            dy_out = dy_new
+            modified = True
+    if need_b:
+        d_b = (np.float32(frame_h - 1) - np.arange(y0, y1, dtype=np.float32))[:, None]
+        neg_dy = -dy_out
+        neg_new = _soft_cap_outward_1d(neg_dy, d_b, alpha=alpha, s0=s0)
+        if neg_new is not neg_dy:
+            dy_out = (-neg_new).astype(np.float32, copy=False)
+            modified = True
+    return (dx_out, dy_out, modified)
+
+
+def _clipped_map_det_j_min(
+    x_local: np.ndarray,
+    y_local: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+) -> float:
+    """Compute exact float64 4-corner + central minimum Jacobian determinant of actual float32 remap coordinates."""
+    eff_dx = np.subtract(x_local, map_x, dtype=np.float64)
+    eff_dy = np.subtract(y_local, map_y, dtype=np.float64)
+    return compute_pixel_det_j_min(eff_dx, eff_dy)
+
+
+def _scalar_clamp_det_j_preserving_bounds(
+    dx_g: np.ndarray,
+    dy_g: np.ndarray,
+    x_local: np.ndarray,
+    y_local: np.ndarray,
+    map_x_max: np.float32,
+    map_y_max: np.float32,
+    *,
+    floor: float = 0.20,
+    target: float = 0.205,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool]:
+    """Bisect scalar attenuation s in [0, 1] until exact float32 clipped remap satisfies det J >= floor."""
+    zero32 = np.float32(0.0)
+    dx_try = np.empty(dx_g.shape, dtype=np.float32)
+    dy_try = np.empty(dy_g.shape, dtype=np.float32)
+    mx_try = np.empty(dx_g.shape, dtype=np.float32)
+    my_try = np.empty(dy_g.shape, dtype=np.float32)
+    goal = max(float(floor), float(target))
+
+    def _eval_scale(s_val: float) -> float:
+        s32 = np.float32(s_val)
+        np.multiply(dx_g, s32, out=dx_try)
+        np.multiply(dy_g, s32, out=dy_try)
+        np.subtract(x_local, dx_try, out=mx_try)
+        np.subtract(y_local, dy_try, out=my_try)
+        np.clip(mx_try, zero32, map_x_max, out=mx_try)
+        np.clip(my_try, zero32, map_y_max, out=my_try)
+        return _clipped_map_det_j_min(x_local, y_local, mx_try, my_try)
+
+    mj1 = _eval_scale(1.0)
+    if math.isfinite(mj1) and mj1 >= floor:
+        mx_out = mx_try.copy()
+        my_out = my_try.copy()
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj1, False)
+
+    lo = 0.0
+    hi = 1.0
+    best_target: tuple[np.ndarray, np.ndarray, float] | None = None
+    best_floor: tuple[float, np.ndarray, np.ndarray, float] | None = None
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        mj_m = _eval_scale(mid)
+        if math.isfinite(mj_m) and mj_m >= goal:
+            lo = mid
+            best_target = (mx_try.copy(), my_try.copy(), mj_m)
+        else:
+            if math.isfinite(mj_m) and mj_m >= floor:
+                if best_floor is None or mid > best_floor[0]:
+                    best_floor = (mid, mx_try.copy(), my_try.copy(), mj_m)
+            hi = mid
+
+    if best_target is not None:
+        mx_out, my_out, mj_out = best_target
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj_out, False)
+    if best_floor is not None:
+        _, mx_out, my_out, mj_out = best_floor
+        edx = np.subtract(x_local, mx_out, dtype=np.float32)
+        edy = np.subtract(y_local, my_out, dtype=np.float32)
+        return (edx, edy, mx_out, my_out, mj_out, False)
+
+    z = np.zeros(dx_g.shape, dtype=np.float32)
+    mx0 = np.broadcast_to(x_local, dx_g.shape).astype(np.float32, copy=True)
+    my0 = np.broadcast_to(y_local, dy_g.shape).astype(np.float32, copy=True)
+    return (z, z.copy(), mx0, my0, 1.0, True)
+
+
+def _write_comp_mask_dst(
+    comp_mask_dst: np.ndarray | None,
+    y0: int,
+    y1: int,
+    x0: int,
+    x1: int,
+    cm_roi: np.ndarray,
+    cm_roi_u8: np.ndarray | None = None,
+) -> None:
+    if comp_mask_dst is None:
+        return
+    if comp_mask_dst.dtype == np.uint8:
+        u8 = (
+            cm_roi_u8
+            if cm_roi_u8 is not None
+            else np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
+        )
+        np.maximum(comp_mask_dst[y0:y1, x0:x1], u8, out=comp_mask_dst[y0:y1, x0:x1])
+    else:
+        np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi, out=comp_mask_dst[y0:y1, x0:x1])
 
 
 def _finalize_and_remap_roi(
@@ -673,8 +553,8 @@ def _finalize_and_remap_roi(
     occ_frame: np.ndarray | None,
     *,
     has_external_matte: bool,
-    det_j_clamped: bool,
-    profile_tear: bool,
+    det_j_clamped: bool = False,
+    profile_tear: bool = False,
     capture_field: bool = False,
     compute_latent_mask: bool = True,
     signed_dy_out: list[float] | None = None,
@@ -685,35 +565,58 @@ def _finalize_and_remap_roi(
     latent_mask_dst: np.ndarray | None = None,
     return_full_masks: bool = True,
     ext_person_roi: np.ndarray | None = None,
-    silhouette_alpha_full: np.ndarray | None = None,
-    silhouette_matte: Any = None,
-    tear_ctx: tuple[dict[str, _SingleSideTPSBasis], float, float, float, float] | None = None,
+    compositor_alpha_full: np.ndarray | None = None,
+    compositor_matte: Any = None,
+    shot_clean_plate: Any = None,
+    shot_local_t: int = 0,
     zero_fallback_out: list[bool] | None = None,
+    unobserved_disocc_out: list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
+    """Unified all-yaw premultiplied compositor with pixel Jacobian guard and 2-tier clean-plate recovery."""
+    _ = profile_tear
     h, w = frame_img.shape[:2]
     rh, rw = y1 - y0, x1 - x0
     frame_is_u8 = frame_img.dtype == np.uint8
     out_is_u8 = out_frame.dtype == np.uint8
 
+    if rh <= 0 or rw <= 0:
+        if signed_dy_out is not None:
+            signed_dy_out.append(0.0)
+        if unobserved_disocc_out is not None:
+            unobserved_disocc_out.append(0.0)
+        comp_empty = np.zeros((h, w), dtype=np.float32) if return_full_masks else np.zeros((0, 0), dtype=np.float32)
+        lat_empty = (
+            np.zeros((h, w), dtype=np.float32)
+            if (return_full_masks and compute_latent_mask)
+            else np.zeros((0, 0), dtype=np.float32)
+        )
+        captured = (dx_roi, dy_roi) if capture_field else None
+        return (comp_empty, lat_empty, det_j_clamped, 0.0, False, 1.0, 0.0, captured)
+
     has_occ, occ_roi = _extract_occ_roi(occ_frame, occ_patch, x0, y0, x1, y1, occ_is_u8=occ_is_u8)
 
-    use_silhouette_plate = (silhouette_alpha_full is not None) or (silhouette_matte is not None)
-    if (not has_external_matte) and (not use_silhouette_plate) and has_occ and occ_roi is not None:
+    if (not has_external_matte) and has_occ and occ_roi is not None:
         occ_dil = cv2.dilate((occ_roi > 0.35).astype(np.uint8), _ELLIPSE_5X5)
         dist_o = cv2.distanceTransform((occ_dil == 0).astype(np.uint8), cv2.DIST_L2, 5)
-        ramp_o = float(np.clip(0.08 * min(rh, rw), 10.0, 18.0))
+        ramp_o = float(np.clip(0.10 * min(rh, rw), 14.0, 22.0))
         keep_px = _smoothstep(dist_o / np.float32(ramp_o), 0.0, 1.0).astype(np.float32)
         dx_roi = dx_roi * keep_px
         dy_roi = dy_roi * keep_px
 
+    ext_keep_bool: np.ndarray | None = None
     if ext_person_roi is not None:
         if ext_person_roi.shape != (rh, rw) or not bool(np.all(np.isfinite(ext_person_roi))):
-            keep_ext = np.zeros((rh, rw), dtype=np.float32)
+            ext_keep_bool = np.zeros((rh, rw), dtype=bool)
         else:
-            keep_ext = (ext_person_roi > np.float32(0.0)).astype(np.float32)
+            ext_keep_bool = ext_person_roi > np.float32(0.0)
+        keep_ext = ext_keep_bool.astype(np.float32)
         dx_roi = dx_roi * keep_ext
         dy_roi = dy_roi * keep_ext
         chest_roi = chest_roi * keep_ext
+        if compute_latent_mask and latent_roi.size > 0 and latent_roi.shape == (rh, rw):
+            latent_roi = latent_roi * keep_ext
+
+    dx_roi, dy_roi, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h)
 
     dx_roi, dy_roi, clamped_now, min_det_j_px, zero_fb = _clamp_pixel_det_j_roi_with_status(
         dx_roi, dy_roi, floor=0.20, target=0.205
@@ -723,9 +626,6 @@ def _finalize_and_remap_roi(
     if zero_fb and zero_fallback_out is not None:
         zero_fallback_out.append(True)
 
-    if tear_ctx is not None:
-        profile_tear = _check_profile_tear_from_roi(frame_img, dx_roi, dy_roi, x0, y0, *tear_ctx)
-
     if dx_roi.size:
         mag2 = dx_roi * dx_roi + dy_roi * dy_roi
         eff_disp_px = math.sqrt(float(mag2.max()))
@@ -733,28 +633,112 @@ def _finalize_and_remap_roi(
         mag2 = None
         eff_disp_px = 0.0
 
+    # Fast exact zero-motion identity bypass
+    if eff_disp_px < 1e-4:
+        if signed_dy_out is not None:
+            signed_dy_out.append(0.0)
+        if unobserved_disocc_out is not None:
+            unobserved_disocc_out.append(0.0)
+        comp_mask = np.zeros((h, w), dtype=np.float32) if return_full_masks else np.zeros((0, 0), dtype=np.float32)
+        latent_mask = (
+            np.zeros((h, w), dtype=np.float32)
+            if (return_full_masks and compute_latent_mask)
+            else np.zeros((0, 0), dtype=np.float32)
+        )
+        captured = (dx_roi, dy_roi) if capture_field else None
+        return (comp_mask, latent_mask, det_j_clamped, 0.0, False, min_det_j_px, eff_disp_px, captured)
+
     max_shift = int(math.ceil(max(eff_disp_px, 2.0))) + 4
     sx0, sy0 = max(0, x0 - max_shift), max(0, y0 - max_shift)
     sx1, sy1 = min(w, x1 + max_shift), min(h, y1 + max_shift)
 
+    x_local = np.arange(x0 - sx0, x1 - sx0, dtype=np.float32)[None, :]
+    y_local = np.arange(y0 - sy0, y1 - sy0, dtype=np.float32)[:, None]
+    map_x_max = np.float32(sx1 - sx0 - 1)
+    map_y_max = np.float32(sy1 - sy0 - 1)
+
     map_x = np.empty((rh, rw), dtype=np.float32)
-    np.subtract(np.arange(x0 - sx0, x1 - sx0, dtype=np.float32)[None, :], dx_roi, out=map_x)
-    np.clip(map_x, np.float32(0.0), np.float32(sx1 - sx0 - 1), out=map_x)
+    np.subtract(x_local, dx_roi, out=map_x)
     map_y = np.empty((rh, rw), dtype=np.float32)
-    np.subtract(np.arange(y0 - sy0, y1 - sy0, dtype=np.float32)[:, None], dy_roi, out=map_y)
-    np.clip(map_y, np.float32(0.0), np.float32(sy1 - sy0 - 1), out=map_y)
+    np.subtract(y_local, dy_roi, out=map_y)
 
-    cm_roi = chest_roi * np.clip(np.float32(1.0) - occ_roi, np.float32(0.0), np.float32(1.0)) if occ_roi is not None else chest_roi
+    needs_clip = (
+        float(map_x.min()) < 0.0
+        or float(map_x.max()) > float(map_x_max)
+        or float(map_y.min()) < 0.0
+        or float(map_y.max()) > float(map_y_max)
+    )
+    if needs_clip:
+        np.clip(map_x, np.float32(0.0), map_x_max, out=map_x)
+        np.clip(map_y, np.float32(0.0), map_y_max, out=map_y)
+
+    min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+    remap_modified = needs_clip
+    if not (math.isfinite(min_j_eff) and min_j_eff >= 0.20):
+        det_j_clamped = True
+        remap_modified = True
+        if needs_clip:
+            dx_base, dy_base, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h, alpha=0.70)
+        else:
+            dx_base, dy_base = dx_roi, dy_roi
+        dx_clamped, dy_clamped, _, _, _, zero_fb_g = _scalar_clamp_det_j_preserving_bounds(
+            dx_base, dy_base, x_local, y_local, map_x_max, map_y_max, floor=0.20, target=0.205
+        )
+        np.subtract(x_local, dx_clamped, out=map_x)
+        np.subtract(y_local, dy_clamped, out=map_y)
+        np.clip(map_x, np.float32(0.0), map_x_max, out=map_x)
+        np.clip(map_y, np.float32(0.0), map_y_max, out=map_y)
+        dx_roi = np.subtract(x_local, map_x, dtype=np.float32)
+        dy_roi = np.subtract(y_local, map_y, dtype=np.float32)
+        min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+        if not (math.isfinite(min_j_eff) and min_j_eff >= 0.20):
+            dx_roi = np.zeros(dx_roi.shape, dtype=np.float32)
+            dy_roi = np.zeros(dy_roi.shape, dtype=np.float32)
+            map_x = np.broadcast_to(x_local, dx_roi.shape).astype(np.float32, copy=True)
+            map_y = np.broadcast_to(y_local, dy_roi.shape).astype(np.float32, copy=True)
+            min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+            zero_fb_g = True
+        if zero_fb_g and zero_fallback_out is not None and not zero_fb:
+            zero_fallback_out.append(True)
+    elif needs_clip:
+        det_j_clamped = True
+        dx_roi = np.subtract(x_local, map_x, dtype=np.float32)
+        dy_roi = np.subtract(y_local, map_y, dtype=np.float32)
+
+    min_det_j_px = float(min_j_eff)
+    if remap_modified:
+        mag2 = dx_roi * dx_roi + dy_roi * dy_roi
+        eff_disp_px = math.sqrt(float(mag2.max())) if dx_roi.size else 0.0
+        if eff_disp_px < 1e-4:
+            if signed_dy_out is not None:
+                signed_dy_out.append(0.0)
+            if unobserved_disocc_out is not None:
+                unobserved_disocc_out.append(0.0)
+            comp_mask = np.zeros((h, w), dtype=np.float32) if return_full_masks else np.zeros((0, 0), dtype=np.float32)
+            latent_mask = (
+                np.zeros((h, w), dtype=np.float32)
+                if (return_full_masks and compute_latent_mask)
+                else np.zeros((0, 0), dtype=np.float32)
+            )
+            captured = (dx_roi, dy_roi) if capture_field else None
+            return (comp_mask, latent_mask, det_j_clamped, 0.0, False, min_det_j_px, eff_disp_px, captured)
+
+    cm_roi = (
+        chest_roi * np.clip(np.float32(1.0) - occ_roi, np.float32(0.0), np.float32(1.0))
+        if occ_roi is not None
+        else chest_roi
+    )
     hole_frac = 0.0
+    unobs_frac = 0.0
 
-    # Resolve optional silhouette alpha crop for shape-first premultiplied compositing
+    # Resolve optional compositor alpha crop for unified all-yaw premultiplied compositing
     a0_src: np.ndarray | None = None
-    if silhouette_alpha_full is not None and silhouette_alpha_full.shape[:2] == (h, w):
-        cand_a = silhouette_alpha_full[sy0:sy1, sx0:sx1]
+    if compositor_alpha_full is not None and compositor_alpha_full.shape[:2] == (h, w):
+        cand_a = compositor_alpha_full[sy0:sy1, sx0:sx1]
         if cand_a.size and bool(np.all(np.isfinite(cand_a))):
             a0_src = np.clip(cand_a.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
-    elif silhouette_matte is not None:
-        a0_src = _sample_alpha_roi_crop(silhouette_matte, sx0, sy0, sx1, sy1)
+    elif compositor_matte is not None:
+        a0_src = _sample_alpha_roi_crop(compositor_matte, sx0, sy0, sx1, sy1)
 
     if a0_src is not None:
         if frame_is_u8:
@@ -769,95 +753,130 @@ def _finalize_and_remap_roi(
             )
             orig_roi = src_crop[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
 
-        a0_roi = a0_src[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
-        a1_roi = cv2.remap(a0_src, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+        oy_off, ox_off = y0 - sy0, x0 - sx0
+        a0_roi = a0_src[oy_off : oy_off + rh, ox_off : ox_off + rw]
+        a1_roi = cv2.remap(
+            a0_src,
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
         a1_roi = np.clip(a1_roi, np.float32(0.0), np.float32(1.0))
 
-        if has_occ and occ_roi is not None:
+        if has_external_matte and has_occ and occ_roi is not None:
             _, occ_src = _extract_occ_roi(occ_frame, occ_patch, sx0, sy0, sx1, sy1, occ_is_u8=occ_is_u8)
             if occ_src is None:
                 occ_src = np.zeros((sy1 - sy0, sx1 - sx0), dtype=np.float32)
             occ_dil_src = cv2.dilate((occ_src > 0.25).astype(np.uint8), _ELLIPSE_5X5).astype(np.float32)
             w_src = a0_src * np.clip(np.float32(1.0) - occ_dil_src, np.float32(0.0), np.float32(1.0))
-            w_den = cv2.remap(w_src, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0)
+            w_den = cv2.remap(
+                w_src,
+                map_x,
+                map_y,
+                interpolation=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=0.0,
+            )
+            w_den = np.clip(w_den, np.float32(0.0), np.float32(1.0))
         else:
             w_src = a0_src
             w_den = a1_roi
 
         w_premul = cv2.remap(
-            src_crop * w_src[..., None], map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            src_crop * w_src[..., None],
+            map_x,
+            map_y,
+            interpolation=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
         )
         fg_w = np.where(
-            w_den[..., None] >= np.float32(0.05),
-            np.clip(w_premul / np.maximum(w_den[..., None], np.float32(0.05)), np.float32(0.0), np.float32(1.0)),
+            w_den[..., None] >= np.float32(0.04),
+            np.clip(w_premul / np.maximum(w_den[..., None], np.float32(0.04)), np.float32(0.0), np.float32(1.0)),
             orig_roi,
         )
 
-        moved_sil = (mag2 > np.float32(1e-6)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
+        mag_px = np.sqrt(mag2) if mag2 is not None else np.zeros((rh, rw), dtype=np.float32)
+        moved_sil = (mag2 > np.float32(0.0064)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
         if has_external_matte and has_occ and occ_roi is not None:
-            interior_holes = (w_den < np.float32(0.05)) & (chest_roi > np.float32(0.20)) & (occ_roi < np.float32(0.99)) & moved_sil
-            chest_area = max(float((chest_roi > np.float32(0.20)).sum()), 1.0)
+            fg_chest = (chest_roi > np.float32(0.20)) & (a1_roi >= np.float32(0.04))
+            interior_holes = (w_den < np.float32(0.04)) & fg_chest & (occ_roi < np.float32(0.99)) & moved_sil
+            chest_area = max(float(fg_chest.sum()), 1.0)
             hole_frac = float(interior_holes.sum()) / chest_area
 
-        vacated = (a0_roi > np.float32(0.02)) & (a1_roi < np.float32(0.98)) & moved_sil
-        bg_plate_roi = orig_roi
-        if vacated.any():
-            ys_v, xs_v = np.nonzero(vacated)
-            oy_off, ox_off = y0 - sy0, x0 - sx0
-            sh_c, sw_c = src_crop.shape[:2]
-            ty0 = max(0, int(ys_v.min()) + oy_off - 18)
-            ty1 = min(sh_c, int(ys_v.max()) + oy_off + 19)
-            tx0 = max(0, int(xs_v.min()) + ox_off - 18)
-            tx1 = min(sw_c, int(xs_v.max()) + ox_off + 19)
-            a0_tight = a0_src[ty0:ty1, tx0:tx1]
-            fg_tight = cv2.dilate((a0_tight > 0.08).astype(np.uint8), _ELLIPSE_5X5)
-            if (fg_tight == 0).any():
-                rgb_tight = src_crop[ty0:ty1, tx0:tx1]
-                th_t, tw_t = rgb_tight.shape[:2]
-                rgb_u8 = np.clip(np.rint(rgb_tight * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
-                mask_u8 = (fg_tight > 0).astype(np.uint8) * 255
-                if max(th_t, tw_t) > 96:
-                    sc_t = 96.0 / float(max(th_t, tw_t))
-                    dw_t = max(4, int(round(tw_t * sc_t)))
-                    dh_t = max(4, int(round(th_t * sc_t)))
-                    rgb_s = cv2.resize(rgb_u8, (dw_t, dh_t), interpolation=cv2.INTER_AREA)
-                    mask_s = cv2.resize(mask_u8, (dw_t, dh_t), interpolation=cv2.INTER_NEAREST)
-                    if (mask_s == 0).any():
-                        inp_s = cv2.inpaint(rgb_s, mask_s, 3, cv2.INPAINT_TELEA)
-                        inp_u8 = cv2.resize(inp_s, (tw_t, th_t), interpolation=cv2.INTER_LINEAR)
-                    else:
-                        inp_u8 = cv2.inpaint(rgb_u8, mask_u8, 3, cv2.INPAINT_TELEA)
-                else:
-                    inp_u8 = cv2.inpaint(rgb_u8, mask_u8, 3, cv2.INPAINT_TELEA)
-                inp_f32 = inp_u8.astype(np.float32) * np.float32(1.0 / 255.0)
-                bg_plate_roi = orig_roi.copy()
-                # Paste overlapping slice into destination ROI coordinates
-                iy0_p = max(0, ty0 - oy_off)
-                iy1_p = min(rh, ty1 - oy_off)
-                ix0_p = max(0, tx0 - ox_off)
-                ix1_p = min(rw, tx1 - ox_off)
-                if iy1_p > iy0_p and ix1_p > ix0_p:
-                    sy0_p = iy0_p + oy_off - ty0
-                    sy1_p = iy1_p + oy_off - ty0
-                    sx0_p = ix0_p + ox_off - tx0
-                    sx1_p = ix1_p + ox_off - tx0
-                    bg_plate_roi[iy0_p:iy1_p, ix0_p:ix1_p] = inp_f32[sy0_p:sy1_p, sx0_p:sx1_p]
+        vacated = (
+            (a0_roi > np.float32(0.02))
+            & ((a0_roi - a1_roi) > np.float32(0.05))
+            & (a1_roi < np.float32(0.98))
+            & moved_sil
+        )
+        semi_shifted = (
+            moved_sil
+            & (a0_roi > np.float32(0.02))
+            & (a1_roi < np.float32(0.99))
+            & ((a0_roi - a1_roi) > np.float32(5e-3))
+        )
+        has_vac = bool(vacated.any())
+        if has_vac or bool(semi_shifted.any()):
+            req_mask = vacated if has_vac else semi_shifted
+            if bool((a0_roi < np.float32(0.02)).any()) or not bool((a0_src < np.float32(0.02)).any()):
+                B_roi, u_frac = resolve_clean_plate_roi(
+                    orig_roi,
+                    a0_roi,
+                    shot_plate=shot_clean_plate,
+                    lt=shot_local_t,
+                    x0=x0,
+                    y0=y0,
+                    x1=x1,
+                    y1=y1,
+                    vacated_mask=req_mask,
+                )
+            else:
+                req_src = np.zeros(a0_src.shape, dtype=bool)
+                req_src[oy_off : oy_off + rh, ox_off : ox_off + rw] = req_mask
+                B_src, u_frac = resolve_clean_plate_roi(
+                    src_crop,
+                    a0_src,
+                    shot_plate=shot_clean_plate,
+                    lt=shot_local_t,
+                    x0=sx0,
+                    y0=sy0,
+                    x1=sx1,
+                    y1=sy1,
+                    vacated_mask=req_src,
+                )
+                B_roi = B_src[oy_off : oy_off + rh, ox_off : ox_off + rw]
+            unobs_frac = float(u_frac) if has_vac else 0.0
+        else:
+            B_roi = orig_roi
+            unobs_frac = 0.0
 
-        bg_use = np.where((a0_roi < np.float32(0.02))[..., None], orig_roi, bg_plate_roi)
-        comp = fg_w * a1_roi[..., None] + bg_use * (np.float32(1.0) - a1_roi[..., None])
-        if has_occ and occ_roi is not None:
+        motion_gate = _smootherstep(mag_px, 0.08, 0.40)
+        vac_w = _smootherstep(a0_roi - a1_roi, 0.005, 0.04) * motion_gate
+        B_eff = orig_roi + (B_roi - orig_roi) * vac_w[..., None]
+        comp = a1_roi[..., None] * fg_w + (np.float32(1.0) - a1_roi[..., None]) * B_eff
+        comp = orig_roi + (comp - orig_roi) * motion_gate[..., None]
+        if has_external_matte and has_occ and occ_roi is not None:
             occ_a = np.clip(occ_roi, np.float32(0.0), np.float32(1.0))[..., None]
             comp = comp * (np.float32(1.0) - occ_a) + orig_roi * occ_a
 
         write_mask = (
             moved_sil
             & ((a0_roi > np.float32(0.01)) | (a1_roi > np.float32(0.01)))
-            & ((cm_roi > np.float32(1e-4)) | (a1_roi > np.float32(0.01)))
+            & ((cm_roi > np.float32(1e-4)) | (a1_roi > np.float32(0.01)) | vacated)
         )
-        if has_occ and occ_roi is not None:
+        if has_external_matte and has_occ and occ_roi is not None:
             write_mask = write_mask & (occ_roi < np.float32(0.999))
+        if ext_keep_bool is not None:
+            write_mask = write_mask & ext_keep_bool
 
-        out_roi = np.where(write_mask[..., None], np.clip(comp, np.float32(0.0), np.float32(1.0)), orig_roi)
+        if compute_latent_mask and latent_roi.size > 0 and latent_roi.shape == (rh, rw):
+            latent_roi = np.maximum(latent_roi, vacated.astype(np.float32))
+            latent_roi = np.maximum(latent_roi, (a1_roi * moved_sil.astype(np.float32)) * np.float32(0.5))
+            if ext_keep_bool is not None:
+                latent_roi = np.where(ext_keep_bool, latent_roi, np.float32(0.0))
+
         cm_roi = np.where(
             write_mask,
             np.clip(np.maximum(cm_roi, np.maximum(a0_roi, a1_roi)), np.float32(0.0), np.float32(1.0)),
@@ -865,20 +884,21 @@ def _finalize_and_remap_roi(
         )
 
         if out_is_u8:
-            cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-            roi_u8_out = np.clip(np.rint(out_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-            if write_mask.any():
+            roi_u8_out = np.clip(np.rint(comp * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(
+                np.uint8
+            )
+            if bool(write_mask.any()):
                 out_roi_view = out_frame[y0:y1, x0:x1]
                 if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
                     cv2.copyTo(roi_u8_out, write_mask.view(np.uint8), out_roi_view)
                 else:
                     out_roi_view[write_mask] = roi_u8_out[write_mask]
-            if comp_mask_dst is not None:
-                np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi_u8, out=comp_mask_dst[y0:y1, x0:x1])
+            _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi)
         else:
-            out_frame[y0:y1, x0:x1] = out_roi
-            if comp_mask_dst is not None:
-                np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi, out=comp_mask_dst[y0:y1, x0:x1])
+            if bool(write_mask.any()):
+                out_roi_view = out_frame[y0:y1, x0:x1]
+                out_roi_view[write_mask] = np.clip(comp[write_mask], np.float32(0.0), np.float32(1.0))
+            _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi)
     elif frame_is_u8 and out_is_u8 and not (has_external_matte and has_occ):
         src_view_u8 = frame_img[sy0:sy1, sx0:sx1]
         src_crop_u8 = (
@@ -886,18 +906,23 @@ def _finalize_and_remap_roi(
             if (not frame_img.flags.c_contiguous)
             else (src_view_u8.copy() if in_place_src else src_view_u8)
         )
-        warped_u8 = cv2.remap(src_crop_u8, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        warped_u8 = cv2.remap(
+            src_crop_u8, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
         cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
         moved = (mag2 > np.float32(1e-8)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
         write_mask = (cm_roi_u8 > 0) & moved
-        if write_mask.any():
+        if ext_keep_bool is not None:
+            write_mask = write_mask & ext_keep_bool
+            cm_roi = np.where(ext_keep_bool, cm_roi, np.float32(0.0))
+            cm_roi_u8 = np.where(ext_keep_bool, cm_roi_u8, np.uint8(0))
+        if bool(write_mask.any()):
             out_roi_view = out_frame[y0:y1, x0:x1]
             if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
                 cv2.copyTo(warped_u8, write_mask.view(np.uint8), out_roi_view)
             else:
                 out_roi_view[write_mask] = warped_u8[write_mask]
-        if comp_mask_dst is not None:
-            np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi_u8, out=comp_mask_dst[y0:y1, x0:x1])
+        _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi, cm_roi_u8=cm_roi_u8)
     else:
         if frame_is_u8:
             src_crop = np.ascontiguousarray(frame_img[sy0:sy1, sx0:sx1]).astype(np.float32) * np.float32(1.0 / 255.0)
@@ -919,56 +944,72 @@ def _finalize_and_remap_roi(
             w_bg = np.clip(np.float32(1.0) - alpha_dil, np.float32(0.0), np.float32(1.0))
 
             weighted_img = src_crop * w_bg[..., None]
-            num_roi = cv2.remap(weighted_img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            num_roi = cv2.remap(
+                weighted_img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
             den_roi = cv2.remap(w_bg, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
 
-            valid_den = den_roi >= 0.05
+            valid_den = den_roi >= np.float32(0.05)
             warped_clean = np.where(
                 valid_den[..., None],
                 np.clip(num_roi / np.maximum(den_roi[..., None], np.float32(0.05)), np.float32(0.0), np.float32(1.0)),
                 orig_roi,
             )
 
-            moved_sig = (np.abs(dx_roi) >= 0.1) | (np.abs(dy_roi) >= 0.1)
-            interior_holes = (~valid_den) & (chest_roi > 0.20) & (occ_roi < 0.99) & moved_sig
-            chest_area = max(float((chest_roi > 0.20).sum()), 1.0)
+            moved_sig = (np.abs(dx_roi) >= np.float32(0.1)) | (np.abs(dy_roi) >= np.float32(0.1))
+            interior_holes = (
+                (~valid_den) & (chest_roi > np.float32(0.20)) & (occ_roi < np.float32(0.99)) & moved_sig
+            )
+            chest_area = max(float((chest_roi > np.float32(0.20)).sum()), 1.0)
             hole_frac = float(interior_holes.sum()) / chest_area
-            if int(interior_holes.sum()) > 0:
-                roi_u8 = np.clip(np.round(warped_clean * 255.0), 0, 255).astype(np.uint8)
-                hole_u8 = (interior_holes.astype(np.uint8)) * 255
-                inp_u8 = cv2.inpaint(roi_u8, hole_u8, 3, cv2.INPAINT_TELEA)
-                inp_f32 = inp_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+            if bool(interior_holes.any()):
+                fill_mask = (interior_holes | (~valid_den)).astype(np.float32)
+                hole_alpha = fill_mask if bool((fill_mask < np.float32(0.02)).any()) else interior_holes.astype(np.float32)
+                inp_f32, _ = build_eroded_pull_push_plate(warped_clean, hole_alpha, erode_ksize=3)
                 warped_clean = np.where(interior_holes[..., None], inp_f32, warped_clean)
 
             warped_clean = np.where(moved_sig[..., None], warped_clean, orig_roi)
 
             occ_a = np.clip(occ_roi, np.float32(0.0), np.float32(1.0))[..., None]
             out_roi = warped_clean * (np.float32(1.0) - occ_a) + orig_roi * occ_a
-            out_roi = np.clip(np.where(occ_a >= 0.999, orig_roi, out_roi), np.float32(0.0), np.float32(1.0))
+            out_roi = np.clip(np.where(occ_a >= np.float32(0.999), orig_roi, out_roi), np.float32(0.0), np.float32(1.0))
+            write_f32 = moved_sig & (occ_roi < np.float32(0.999))
             if not out_is_u8:
-                out_roi = np.where((cm_roi > np.float32(1e-6))[..., None], out_roi, orig_roi)
+                write_f32 = write_f32 & (cm_roi > np.float32(1e-6))
+            if ext_keep_bool is not None:
+                write_f32 = write_f32 & ext_keep_bool
+                cm_roi = np.where(ext_keep_bool, cm_roi, np.float32(0.0))
         else:
-            warped_roi = cv2.remap(src_crop, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            warped_roi = cv2.remap(
+                src_crop, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+            )
             moved = (mag2 > np.float32(1e-8)) if mag2 is not None else np.zeros((rh, rw), dtype=bool)
             write_f32 = moved if out_is_u8 else ((cm_roi > np.float32(1e-6)) & moved)
-            out_roi = np.where(write_f32[..., None], np.clip(warped_roi, np.float32(0.0), np.float32(1.0)), orig_roi)
+            if ext_keep_bool is not None:
+                write_f32 = write_f32 & ext_keep_bool
+                cm_roi = np.where(ext_keep_bool, cm_roi, np.float32(0.0))
+            out_roi = np.clip(warped_roi, np.float32(0.0), np.float32(1.0))
 
         if out_is_u8:
-            cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-            roi_u8_out = np.clip(np.rint(out_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(np.uint8)
-            roi_mask = cm_roi_u8 > 0
-            if roi_mask.any():
+            cm_roi_u8 = np.clip(np.rint(cm_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(
+                np.uint8
+            )
+            roi_u8_out = np.clip(np.rint(out_roi * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(
+                np.uint8
+            )
+            roi_mask = (cm_roi_u8 > 0) & write_f32
+            if bool(roi_mask.any()):
                 out_roi_view = out_frame[y0:y1, x0:x1]
                 if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
                     cv2.copyTo(roi_u8_out, roi_mask.view(np.uint8), out_roi_view)
                 else:
                     out_roi_view[roi_mask] = roi_u8_out[roi_mask]
-            if comp_mask_dst is not None:
-                np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi_u8, out=comp_mask_dst[y0:y1, x0:x1])
+            _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi, cm_roi_u8=cm_roi_u8)
         else:
-            out_frame[y0:y1, x0:x1] = out_roi
-            if comp_mask_dst is not None:
-                np.maximum(comp_mask_dst[y0:y1, x0:x1], cm_roi, out=comp_mask_dst[y0:y1, x0:x1])
+            if bool(write_f32.any()):
+                out_roi_view = out_frame[y0:y1, x0:x1]
+                out_roi_view[write_f32] = out_roi[write_f32]
+            _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi)
 
     if latent_mask_dst is not None and compute_latent_mask:
         l_patch = _build_generous_latent_mask_patch(latent_roi, x0, y0, x1, y1, h, w)
@@ -994,61 +1035,7 @@ def _finalize_and_remap_roi(
 
     if signed_dy_out is not None:
         signed_dy_out.append(_signed_dy_from_roi(dx_roi, dy_roi, mag2=mag2))
+    if unobserved_disocc_out is not None:
+        unobserved_disocc_out.append(float(unobs_frac))
     captured = (dx_roi, dy_roi) if capture_field else None
-    return (comp_mask, latent_mask, det_j_clamped, hole_frac, profile_tear, min_det_j_px, eff_disp_px, captured)
-
-
-def _warp_single_frame_float32(
-    frame_f32: np.ndarray,
-    out_frame_f32: np.ndarray,
-    side_bases: dict[str, _SingleSideTPSBasis],
-    deltas_by_side_mm: dict[str, tuple[np.ndarray, np.ndarray]],
-    side_weights: dict[str, float],
-    origin_x: float,
-    origin_y: float,
-    px_per_mm: float,
-    occ_frame: np.ndarray,
-    *,
-    has_external_matte: bool,
-    yaw_rad: float,
-    capture_field: bool = False,
-    signed_dy_out: list[float] | None = None,
-) -> tuple[np.ndarray, np.ndarray, bool, float, bool, float, float, tuple[np.ndarray, np.ndarray] | None]:
-    h, w = frame_f32.shape[:2]
-    built = _build_person_field_roi(
-        frame_f32,
-        side_bases,
-        deltas_by_side_mm,
-        side_weights,
-        origin_x,
-        origin_y,
-        px_per_mm,
-        occ_frame,
-        has_external_matte=has_external_matte,
-        yaw_rad=yaw_rad,
-    )
-    if built is None:
-        if signed_dy_out is not None:
-            signed_dy_out.append(0.0)
-        z = np.zeros((h, w), dtype=np.float32)
-        return (z, z, False, 0.0, False, 1.0, 0.0, None)
-    x0, y0, x1, y1, dx_roi, dy_roi, chest_roi, latent_roi, det_j_clamped, profile_tear = built
-    return _finalize_and_remap_roi(
-        frame_f32,
-        out_frame_f32,
-        x0,
-        y0,
-        x1,
-        y1,
-        dx_roi,
-        dy_roi,
-        chest_roi,
-        latent_roi,
-        occ_frame,
-        has_external_matte=has_external_matte,
-        det_j_clamped=det_j_clamped,
-        profile_tear=profile_tear,
-        capture_field=capture_field,
-        signed_dy_out=signed_dy_out,
-        tear_ctx=(side_bases, origin_x, origin_y, px_per_mm, yaw_rad),
-    )
+    return (comp_mask, latent_mask, det_j_clamped, hole_frac, False, min_det_j_px, eff_disp_px, captured)

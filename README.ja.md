@@ -2,7 +2,7 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚アーキテクチャ**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.3.0`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.0`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須です。実在の人物（非同意の人物）には使用しないでください。
@@ -11,24 +11,27 @@
 
 ---
 
-## v0.3.0 4 層アーキテクチャ（Haar / LBP / HOG / GrabCut を完全撤去）
+## v0.4.0 4 層アーキテクチャ（統一 3D 投影 SVF 刷新・Haar / 2D TPS / Telea 完全撤去）
 
 1. **Layer 1 — 知覚 (`natupy_comfy/perception/`)**：
    - **自動キャッシュ Pure-CPU ONNX (`OnnxCpuBackend`, 合計 `31.77 MB`, Apache-2.0)**：
      - 検出：`YOLOX-nano`（HumanArt+COCO, `3.72 MB`, SHA-256 検証）
      - 姿勢：`RTMPose-s`（Body7 `256×192` SimCC COCO-17, `21.89 MB`, SHA-256 検証）
      - 人物マスク：**Person-ROI クロップ `PP-HumanSegV2-Lite FP32`**（`6.16 MB`, `192×192`, `1.45×` 拡張枠＋中心連結成分抽出で遠景誤検出ゼロ）
-     - 初回利用時に HTTPS 経由で `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models` へアトミック保存・SHA-256 検証し、`NATUPY_OFFLINE=1` / `--offline` では通信を一切行いません。Layer 1 終了直後に全 ONNX セッションを明示解放してピーク RAM を抑えます。
+     - 初回利用時に HTTPS 経由で `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models` へアトミック保存・SHA-256 検証します。`HTTPS_PROXY` 環境での安全な HTTPS CONNECT トンネリングと透過型 TUN / Fake-IP DNS 向けオプトイン `NATUPY_ALLOW_PROXY_DNS=1` に対応しつつ、直接接続時の SSRF パブリック IP ピン留め・HTTPS 限定リダイレクト検証・厳格 TLS 検証を維持します。`NATUPY_OFFLINE=1` / `--offline` では通信を一切行いません。Layer 1 終了直後に全 ONNX セッションを明示解放してピーク RAM を抑えます。
    - **ComfyUI 外部 Pose/Mask ゼロダウンロード直結パス (`ExternalPassthroughBackend`)**：
      - `pose_keypoints` / `pose_keypoints_json`（COCO-17 / OpenPose-18 / Body-25 / WholeBody-133）接続時は YOLOX と RTMPose を完全にスキップします。
      - さらに外部 `person_mask`（`MASK`）を接続（または `bg_lock_mode="external_only"` / `"off"`）すると、**`onnxruntime` の import すら行わず完全ゼロダウンロード**で動作します。
    - **手動 ROI (`ManualPerceptionBackend`)**：基準アンカー付きマルチパッチ追従（マルチスケールズーム・FB チェック・ロスト時ラッチ）を維持し、任意の ROI `PP-HumanSegV2-Lite` マットに対応します。
 2. **Layer 2 — 時系列・運動学・ケイデンス (`natupy_comfy/temporal/`)**：
-   - ショット分割 (`shots.py`)、視点非依存 1 対 1 Hungarian トラックレット結合＋3 フレーム持続フィルタ (`tracklet.py`)、頭回し耐性付き連続 `yaw(t)`・**肩反転による真の 180° 背面抑制**・横向き／斜め時のマット基準前胸壁登録・腕上げ `w_pose` (`kinematics.py`)、RANSAC カメラ補償 (`camera.py`)、前景 2/3 コマ保持検出 (`cadence.py`)、実 COCO-17 肘/手首カプセル遮蔽 (`occlusion.py`)、6 トリガー低信頼ゼロ減衰ステートマシン (`fail_closed.py`)。
+   - ショット分割 (`shots.py`)、視点非依存 1 対 1 Hungarian トラックレット結合＋3 フレーム持続フィルタ (`tracklet.py`)、頭回し耐性付き連続 `yaw(t)`・**肩反転による真の 180° 背面抑制**・横向き／斜め時のマット基準前胸壁登録・腕上げ `w_pose` (`kinematics.py`)、RANSAC カメラ補償＋ショット累積移動量 (`cam_cum_dx`/`cam_cum_dy`) (`camera.py`)、前景 2/3 コマ保持検出 (`cadence.py`)、実 COCO-17 肘/手首カプセル遮蔽 (`occlusion.py`)、6 トリガー低信頼ゼロ減衰ステートマシン (`fail_closed.py`)。
 3. **Layer 3 — 物理 (`natupy_comfy/physics.py`)**：
    - 両側 (`L`/`R`) ベクトル化 NatuPy FEM ステッパー（`0.0–984.55 mL`、`none`/`bikini`/`bra`/`sports`、`softness`/`damping`、開始スパイクを抑えた C2 プリロール）。
-4. **Layer 4 — ワープ＆合成 (`natupy_comfy/warp/` + `composite.py`)**：
-   - ボリューム・条件非依存の基準 TPS 格子 (`tps.py`) ＋ **16 回減衰 Picard 逆写像** ＋ **形状優先・前景シルエット合成 (`bg_lock_mode="auto"`)**（胸の外側輪郭を自然に動かしつつ、未接触の背景画素は `0/255` 完全無変更・腕などの遮蔽物は最前面へ合成）。さらに外部マスク厳格保護（`"external_only"` / `"strict_interior"`）、局所境界 Jacobian 抑制＋IEEE-754/float64 4 隅 `det J >= 0.20` ガード (`jacobian.py`)、`outside_mask == 0` 静止画キャンバス (`still.py`)、遅延 1× Stage-2 合成 (`composite.py`)。
+4. **Layer 4 — 統一 3D 投影微分同相 SVF ワープ＆2 層クリーンプレート合成 (`natupy_comfy/warp/` + `composite.py`)**：
+   - **角度閾値によるモード切替を完全撤廃**：yaw と chest_tilt は 3D 回転行列 `R(yaw, tilt)` と 3D 半球外向き法線可視性 (`surface3d.py`, `tps.py`、25 mm 3D 深度ヒステリシスで正面ジッター反転ゼロ) のみを通じて連続反映され、旧 `45°`/`56.7°`/`70°` の切替段差と横向きの角張り・ビーク現象を解消しました（`20 mm` 標準連続性スイープ `±100°` 全域で `max Δfield <= 0.27 mm / 0.1°`）。
+   - **解剖学的 3D 胸壁ヒンジ回転ドーム＋微分同相 SVF (`surface3d.py`, `svf.py`)**：NatuPy 19 点肋骨付着境界に厳密拘束された 3D 楕円体（画面座標ピンなしで標準基準検証上の鎖骨・正面袖変位 `0.00 mm`）、`C^∞` soft-Z 左右ブレンド、6 段 scaling-and-squaring SVF 積分（`φ⁻¹ = exp(-v)`、Pure CPU **`0.43 ms/frame`** キャッシュ時 / `1.14 ms/frame` コールド時）＋ `C^2` 厳密単調な発散・せん断ソフトニー（`10×` 合成極限入力でも粗格子 SVF `min_det_j >= 0.31`）。
+   - **2 層クリーンプレート復元＆統一プリマルチプライ合成 (`clean_plate.py`, `render.py`)**：Tier-1（既定 `sample_stride=1`・上限 `max_samples=24` 適応サンプリング、パン拡張キャンバス・Welford 分散棄却・局所露出追従・`all_confirmed_adults` / `target_track=K` 両対応のフレーム単位傍観者マスク＆拡張枠除外〔長期検出欠落を含む未カバーフレームは Tier-1 対象外〕・崩壊フレーム除外・`cam_motion_known=True` 時のみ有効のカメラ補償済みショットモザイク）＋ Tier-2（侵食背景ガウシアン pull-push ピラミッド、`cv2.INPAINT_TELEA` による前景にじみを完全排除）。自動推定遮蔽物は距離変換で滑らかに減衰させて二重輪郭継ぎ目を防ぎ、外部遮蔽マットは最前面に合成します。動画 (`pipeline.py`) と静止画 I2V (`still.py`、内蔵マットの `strict_interior` では `alpha < 0.50` の元背景を厳格保護、外部ソフトマスク指定時は `strict_external` として `alpha == 0` を厳格固定) で同一の SVF エンジンを共有します。
+   - **境界クリップ対応 Jacobian 安全ネット＆ひずみテレメトリ (`jacobian.py`, `render.py`, `composite.py`)**：フレーム端減衰＋実際の float32 `cv2.remap` 座標に対する無条件 IEEE-754/float64 4 隅 `det J >= 0.20` 検証、全 VAE ストライドでの `latent_mask` 外部マスク厳格除外、方向性ひずみ指標（`peak_strain_ratio`, `min_singular_value`, `max_singular_value`, `unobserved_disocc_frac`, `warp_engine="svf_3d_v040"`）、遅延 `1×` Stage-2 合成。
 
 ![v0.3.0 Pure-CPU ONNX 知覚ショーケース（実写・アニメ・180°背面・複数人・暗所ネオンアニメ）](docs/v030_onnx_perception_showcase.png)
 
@@ -36,15 +39,10 @@
 
 | モード | 挙動 | 推奨用途 |
 |---|---|---|
-| **`auto`** *（既定）* | 内蔵 ONNX マット時は角度適応で動作：横向き／斜め（`\|yaw\| >= 45°`）では**形状優先シルエット合成**（胸の輪郭自体を動かし、未接触の背景は `0/255` 完全無変更）、正面（`\|yaw\| < 45°`）では鎖骨・袖固定付きの滑らかな内部 `bg_lock`（襟・脇の歪みと背景欠けを防止）。外部 `person_mask` 明示時はネイティブ解像度で厳格除外。マット欠落キャッシュ時は安全停止。 | 一般の実写・2D アニメ動画（正面・斜め・横向き） |
+| **`auto`** *（既定）* | **全角度統一 3D SVF プリマルチプライ合成 (`unified_3d_svf`)**：正面・斜め・横向き・連続ターン全域を**角度切替なし**で連続処理し、2 層クリーンプレート上で胸の輪郭を丸く自然に動かしつつ、未接触背景は `0/255` 完全無変更・3D 肋骨境界で襟や袖の引きずりを防止します。外部 `person_mask` 明示時はネイティブ解像度（1px 穴含む）で厳格除外。マット欠落キャッシュ時は安全停止。 | 一般の実写・2D アニメ動画（正面・斜め・横向き・ターン） |
 | **`external_only`** | 外部 `person_mask`（またはキャッシュ済み外部マット）を必須とし、`person_mask <= 0` 画素（1px 穴含む）をビット単位で無変更維持。マスク未指定時は安全停止（`SKIPPED_MATTE_COLLAPSE`）。 | SAM2 / BiRefNet 等の外部マスク連携 |
 | **`strict_interior`** | 内蔵 ONNX マットを使い、元の背景画素をすべて `0/255` 無変更に保つ内部限定モード（輪郭境界は固定）。 | 厳格な元境界固定が必要な用途 |
 | **`off`** | 背景ロックを無効化し `person_mask` を無視。 | 切抜き済み素材・比較検証 |
-
-> **v0.3.0 Layer 4（2D TPS ワープ）の既知の制限事項**
-> - **極端な高振幅・無拘束の横向き**（例：`743–985 mL` / `none`、上昇変位 `> 35–40 px`）では、2D Thin-Plate Spline の幾何学的限界により上部シルエットの圧縮・角張りや Jacobian クランプによる振幅飽和が生じることがあります。保守的に抑えたい場合は `--strength` 調整、`--bg-lock-mode strict_interior`、または `needs_stage2=True` 時の ComfyUI `latent_mask` Stage-2 連携を使用してください。
-> - **`~45°` または `~70°` をまたぐ連続ターン動作**では、正面/横向き合成切替（`45°`）や両側/片側 TPS 基底切替（`70°`）による見え方の変化が出る場合があります。
-> - 角度分岐のない統一的な **3D 投影 SVF（定常速度場）＋時間方向クリーンプレート合成** への Layer 4 刷新は **`v0.4.0`** で実施予定です。
 
 ### 任意・マルチショット セマンティックアドバイザー (`natupy_comfy/advisor.py`)
 - 既定 `enabled=False`（通信ゼロ）。有効化時は**全対象ショットを検査**します（最大 `max_shots_budget=16`）。
@@ -61,7 +59,7 @@
 | **`NatuPyPromptGateAndInject`** | 共通未成年ガード付き EN/JA 自動プロンプトゲート（`0 mL` パススルー・数値なし自然描写） | `prompt`, `applied`, `gate_reason`, `physics_clause`, `metrics_json` |
 | **`NatuPyTrackAndAnalyze`** | ショット分割、ONNX／外部パススルー／手動知覚（`person_mask`・`bg_lock_mode` 対応）、`#0/#1` ラベル、カメラ補償、連続 yaw・180°背面抑制 | `track`, `occlusion_mask_out`, `track_debug`, `has_eligible_subject`, `track_json` |
 | **`NatuPySemanticAdvisor`** | 任意・マルチショット VLM/LLM アドバイザー（`d1-2B` 向け `systemone` / `chat_json` / `auto`、`safety_strict` 対応） | `advice`, `advice_json` |
-| **`NatuPyPhysicsWarpV2V`** | 両側基準 TPS ワープ（`0.0–984.55 mL`）、形状優先シルエット合成／`AlphaROI` 背景保護、`det J >= 0.20` ガード、複数人対応、`bust_mask` + `latent_mask` | `images`, `bust_mask`, `debug_preview`, `applied`, `gate_reason`, `telemetry_json`, `latent_mask`, `needs_stage2` |
+| **`NatuPyPhysicsWarpV2V`** | 全角度統一 3D 投影微分同相 SVF ワープ（`0.0–984.55 mL`、角度切替なし）、2 層クリーンプレート合成／`AlphaROI` 背景保護、`det J >= 0.20` ガード、複数人対応、`bust_mask` + ひずみ/露出 `latent_mask` | `images`, `bust_mask`, `debug_preview`, `applied`, `gate_reason`, `telemetry_json`, `latent_mask`, `needs_stage2` |
 | **`NatuPyCompositeStage2`** | ComfyUI 遅延 `1x` Stage-2 合成（境界リング低周波カラーマッチ付き） | `images`, `used_stage2` |
 | **`NatuPyMotionPreview`** | Pure-OpenCV 3 パネル波形プレビュー（`Thorax Y`, `N3/U3/B3 dY`, `N3 dZ`） | `image`, `summary`, `metrics_json` |
 
@@ -69,61 +67,61 @@
 
 ---
 
-## 実測ベンチマーク＆検証マトリクス（`v0.3.0`・Pure CPU）
+## 実測ベンチマーク＆検証マトリクス（`v0.4.0`・Pure CPU）
 
 ### 1. 単体 CLI 処理時間＆ピークメモリ実測（新規サブプロセス・PyTorch ゼロ・GPU ゼロ）
 
-`natupy-warp`（`743.54 mL` / `none` / `additive` / `bg_lock_mode=auto` / `libx264`＋音声コピー、OpenCV 5.1、`onnxruntime 1.32`、`OPENBLAS_NUM_THREADS=1`）による通し計測：
+`natupy-warp`（`743.54 mL` / `none` / `additive` / `bg_lock_mode=auto` / `libx264`＋音声コピー、OpenCV 5.1、`onnxruntime 1.32`、`OPENBLAS_NUM_THREADS=1`）による通し計測。Layer 4 `build_3d_svf_field`（`56×56`, `n_steps=6`）は Pure CPU で **`0.430 ms/frame`**（キャッシュ時、`1.142 ms/frame` コールド時）です：
 
-| テスト動画 | 解像度 / フレーム数 | v0.2.6（古典 OpenCV） | **v0.3.0（Pure-CPU ONNX）** | 備考 |
+| テスト動画 | 解像度 / フレーム数 | v0.3.0（2D TPS + Telea） | **v0.4.0（3D SVF + クリーンプレート）** | 備考 |
 |---|---|---:|---:|---|
-| **横向き縄跳び（`O1_side`）** | `960×544`, 124f（5.2秒） | `12.9秒` / `472.8 MiB` | **`12.64秒` / `459.2 MiB`** | 省メモリ化、シルエット合成で外側輪郭が追従（壁 `0/255`） |
-| **縦長 720p 実写（`final.mp4`）** | `720×1280`, 192f（8.0秒） | `約28秒` / `1,197.6 MiB` | **`27.86秒` / `872.7 MiB`** | **ピーク RSS `-325 MiB` 削減**、Joint L+R TPS＋襟・袖固定 |
-| **縦長 720p アニメ（`anime1`）** | `720×1280`, 192f（8.0秒） | 手動 ROI 必須（Haar 0 人） | **`31.69秒` / `831.1 MiB`** | **完全自動**で ONNX 骨格＆人物マスク検出 |
+| **横向き縄跳び（`O1_side`）** | `960×544`, 124f（5.2秒） | `12.64秒` / `459.2 MiB` | **`13.63秒` / `451.1 MiB`** | 省メモリ化、丸い凸輪郭・二重輪郭ゼロ・クリップ後 `detJ>=0.205`・壁 `0/255` |
+| **縦長 720p 実写（`final.mp4`）** | `720×1280`, 192f（8.0秒） | `27.86秒` / `872.7 MiB` | **`26.41秒` / `896.1 MiB`** | 高速化、統一 3D SVF・襟/袖歪みなし・クリップ後 `detJ>=0.203` |
+| **縦長 720p アニメ（`anime1`）** | `720×1280`, 192f（8.0秒） | `31.69秒` / `831.1 MiB` | **`27.48秒` / `878.9 MiB`** | **処理時間 `-13%`**、完全自動 ONNX＋統一 3D SVF・クリップ後 `detJ>=0.201` |
 
 ### 2. ボリューム連続掃引検証（`0.0 → 984.55 mL`・横向き縄跳び・同一フレーム `f=10`）
 
-全タイルで**同一フレーム `f=10` の実描画 `N3` 変位**と固定黄色 `REF` ラインを比較。胸の輪郭先端がピンク線まで単調に持ち上がり、未接触の背景壁（`x >= 590`）は **`0/255` 完全無変更**、`outside_mask = 0.0000` を維持しています（なお `100 mL` の生ピークは `O1_side` の静止デッドバンド未満のため正常にスキップされます）。
+全タイルで**同一フレーム `f=10` の実描画 `N3` 変位**と固定黄色 `REF` ラインを比較。胸の輪郭先端が丸い凸形状のままピンク線まで単調に持ち上がり、未接触の背景壁（`x >= 590`）は **`0/255` 完全無変更**、`outside_mask = 0.0000` を維持しています（なお `100 mL` の生ピークは `O1_side` の静止デッドバンド未満のため正常にスキップされます）。
 
 | ボリューム（`none` / `additive`） | `f=10` 実変位 `N3 dY` | `f=10` 実効 `eff` | 動画最大 `eff` | 最小 `det J`（float64） | マスク外差分 |
 |---|---:|---:|---:|---:|---:|
 | `0 mL`（元動画パススルー） | `0.0 px` | `0.0 px` | `0.0 px` | `1.000` | `0.0000` |
-| `200 mL` | `-2.6 px` | `3.0 px` | `8.5 px` | `0.870` | `0.0000` |
-| `300 mL` | `-7.7 px` | `8.0 px` | `13.4 px` | `0.779` | `0.0000` |
-| `534.21 mL` | `-23.3 px` | `24.2 px` | `29.6 px` | `0.606` | `0.0000` |
-| `743.54 mL` | `-35.0 px` | `36.4 px` | `42.2 px` | `0.532` | `0.0000` |
-| `984.55 mL` | **`-37.6 px`** | **`39.4 px`** | **`49.5 px`** | **`0.449`** | **`0.0000`** |
+| `200 mL` | `-2.9 px` | `3.2 px` | `10.7 px` | `0.425` | `0.0000` |
+| `300 mL` | `-8.9 px` | `9.5 px` | `16.5 px` | `0.210` | `0.0000` |
+| `534.21 mL` | `-24.6 px` | `27.5 px` | `31.9 px` | `0.205` | `0.0000` |
+| `743.54 mL` | `-29.0 px` | `33.4 px` | `33.6 px` | `0.205` | `0.0000` |
+| `984.55 mL` | **`-29.9 px`** | **`34.2 px`** | **`34.2 px`** | **`0.205`** | **`0.0000`** |
 
-![0〜984.55 mL 横向き形状優先スイープ検証](docs/verification_0_to_985ml_sweep.png)
+![0〜984.55 mL 横向き 3D-SVF 単調スイープ検証](docs/verification_0_to_985ml_sweep.png)
 
 ### 3. 衣装サポート条件（`sports` / `bra` / `bikini` / `none`）＆ `softness` 検証
 
 | 条件設定（`O1_side`, `f=10`） | `f=10` 実変位 `N3 dY` | `f=10` 実効 `eff` | 動画最大 `eff` | 最小 `det J` |
 |---|---:|---:|---:|---:|
-| `743.54 mL` — **`sports`** | `-13.9 px` | `14.1 px` | `16.9 px` | `0.684` |
-| `743.54 mL` — **`bra`** | `-17.0 px` | `17.6 px` | `23.7 px` | `0.678` |
-| `743.54 mL` — **`bikini`** | `-29.9 px` | `30.7 px` | `35.3 px` | `0.582` |
-| `743.54 mL` — **`none`** | `-35.0 px` | `36.4 px` | `42.2 px` | `0.532` |
-| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.0 px` | `7.7 px` | `12.8 px` | `0.790` |
-| `534.21 mL` — `bra`, **`softness=1.8`** | `-18.6 px` | `19.9 px` | `23.6 px` | `0.710` |
+| `743.54 mL` — **`sports`** | `-13.6 px` | `14.6 px` | `15.9 px` | `0.228` |
+| `743.54 mL` — **`bra`** | `-19.1 px` | `20.8 px` | `24.9 px` | `0.205` |
+| `743.54 mL` — **`bikini`** | `-27.0 px` | `30.4 px` | `32.5 px` | `0.204` |
+| `743.54 mL` — **`none`** | `-29.0 px` | `33.4 px` | `33.6 px` | `0.205` |
+| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.6 px` | `8.1 px` | `12.3 px` | `0.278` |
+| `534.21 mL` — `bra`, **`softness=1.8`** | `-19.8 px` | `21.7 px` | `21.7 px` | `0.224` |
 
 ![衣装条件（sports/bra/bikini/none）および softness 比較検証](docs/verification_conditions_and_softness.png)
 
-### 4. 実写＆アニメ 9 パターン実動検証マトリクス（`v0.3.0`）
+### 4. 実写＆アニメ 9 パターン実動検証マトリクス（`v0.4.0`）
 
 | パターン | 知覚（`OnnxCpuBackend`） | 検証結果 | マスク外差分 |
 |---|---|---|---:|
-| **P1: 正面ジョグ（実写）** | `onnx_yolox_rtmpose` (`front`) | Joint L+R ワープ（`600 mL bra`, `dY=-9.7px`, `eff=12.6px`, `detJ=0.24`）、RANSAC カメラ補償 | `0.0000` |
+| **P1: 正面ジョグ（実写）** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF（`600 mL bra`, `dY=-10.1px`, `eff=10.9px`, `detJ=0.29`）、RANSAC カメラ補償 | `0.0000` |
 | **P2: 静止立位（実写）** | `onnx_yolox_rtmpose` (`front`) | `SKIPPED_STATIC_DEADBAND` — ビット完全一致パススルー（`0/255`） | `0.0000` |
-| **P3: 手・腕の交差遮蔽（実写）** | `onnx_yolox_rtmpose` + 遮蔽 | 前腕をクリーン保護して腕歪みゼロ（`600 mL bra`, `eff=9.1px`, `detJ=0.34`） | `0.0000` |
-| **P4: 180° ターン背面（実写）** | `onnx_yolox_rtmpose` (`back`) | 肩反転で真の背面判定：**`56/124f` 完全 `w_yaw=0.0`**（`0/255`） | `0.0000` |
+| **P3: 手・腕の交差遮蔽（実写）** | `onnx_yolox_rtmpose` + 遮蔽 | 前腕をクリーン保護して腕歪みゼロ（`600 mL bra`, `dY=-7.7px`, `eff=8.5px`, `detJ=0.55`） | `0.0000` |
+| **P4: 180° ターン背面（実写）** | `onnx_yolox_rtmpose` (`back`) | 角度切替なし連続ターン＋肩反転背面抑制：**`56/124f` 完全 `w_yaw=0.0`**（`0/255`, `detJ=0.22`） | `0.0000` |
 | **P5: 成人 2 名並び（実写）** | `onnx_yolox_rtmpose` (`ppl=2`) | 既定フェイルクローズド `SKIPPED_MULTI_PERSON_NO_TARGET`（`0/255`） | `0.0000` |
-| **P6: 横向き縄跳び（実写）** | `onnx_yolox_rtmpose` (`side_right`) | 前腕除外の前胸壁トップ登録＋シルエット合成（`743.54 mL none`, `dY=-39.1px`, `eff=42.2px`, `detJ=0.53`） | `0.0000` |
-| **P7: 縦長 720p 実写** | `onnx_yolox_rtmpose` (`front`) | Joint L+R バウンス（`743.54 mL none`, `dY=-60.2px`, `eff=63.2px`, `detJ=0.21`）、襟・袖歪みなし | `0.0000` |
-| **P8: 縦長 720p アニメ** | `onnx_yolox_rtmpose`（完全自動） | 自動骨格＆人物マスク検出で適用（`743.54 mL none`, `dY=-51.7px`, `eff=57.4px`, `detJ=0.21`） | `0.0000` |
+| **P6: 横向き縄跳び（実写）** | `onnx_yolox_rtmpose` (`side_right`) | 丸い凸輪郭 3D ヒンジ回転 SVF＋2 層クリーンプレート（`743.54 mL none`, `dY=-29.4px`, `eff=33.6px`, `detJ=0.205`, 壁 `0/255`） | `0.0000` |
+| **P7: 縦長 720p 実写** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF バウンス（`743.54 mL none`, `dY=-46.9px`, `eff=53.8px`, `detJ=0.203`）、襟・袖歪みなし | `0.0000` |
+| **P8: 縦長 720p アニメ** | `onnx_yolox_rtmpose`（完全自動） | 自動骨格＆人物マスク検出＋統一 3D SVF（`743.54 mL none`, `dY=-41.6px`, `eff=47.9px`, `detJ=0.201`） | `0.0000` |
 | **P9: 成人アニメ 2 名（`A3`）** | `onnx_yolox_rtmpose` (`ppl=2`) | 2D アニメでもフェイルクローズド `SKIPPED_MULTI_PERSON_NO_TARGET`（`0/255`） | `0.0000` |
 
-![実写＆アニメ 9 パターン検証マトリクス（v0.3.0）](docs/verification_patterns_matrix.png)
+![実写＆アニメ 9 パターン検証マトリクス（v0.4.0）](docs/verification_patterns_matrix.png)
 
 ---
 
@@ -136,7 +134,7 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-キャッシュ探索順：`--model-dir` / `model_dir` → `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models`。オフライン時は `NATUPY_OFFLINE=1` または `--offline` を指定してください。
+キャッシュ探索順：`--model-dir` / `model_dir` → `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models`。オフライン時は `NATUPY_OFFLINE=1` または `--offline` を指定してください。`HTTPS_PROXY` 設定時は安全にプロキシ経由で取得し、透過型 TUN / Fake-IP DNS 環境では `NATUPY_ALLOW_PROXY_DNS=1` を指定できます（HTTPS 限定・厳格 TLS・SHA-256 検証は常に強制）。
 
 ```bash
 # ComfyUI なし・PyTorch なし単体インストール

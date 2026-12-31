@@ -21,7 +21,7 @@ def _compute_bg_lock_keep_roi(
     y0: int,
     x1: int,
     y1: int,
-    yaw_rad: float,
+    yaw_rad: float = 0.0,
     *,
     dx_roi: np.ndarray | None = None,
     dy_roi: np.ndarray | None = None,
@@ -29,7 +29,8 @@ def _compute_bg_lock_keep_roi(
     native_mask_roi: np.ndarray | None = None,
     px_per_mm: float | None = None,
 ) -> np.ndarray:
-    """Build smooth distance-transform foreground weight over TPS ROI [y0:y1, x0:x1] (0.0 strictly outside matte)."""
+    """Build smooth distance-transform foreground weight over warp ROI [y0:y1, x0:x1] (0.0 strictly outside matte)."""
+    _ = (yaw_rad, dx_roi, dy_roi)
     rh, rw = y1 - y0, x1 - x0
     if rh <= 0 or rw <= 0:
         return np.zeros((max(0, rh), max(0, rw)), dtype=np.float32)
@@ -71,11 +72,7 @@ def _compute_bg_lock_keep_roi(
 
     if exact_external:
         bg_bin_u8 = (fg_roi < 0.80).astype(np.uint8)
-        yaw_deg = abs(math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad))))
-        if yaw_deg >= 60.0:
-            k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.7)) + 1))
-        else:
-            k_sz = max(7, min(11, 2 * int(math.ceil(px_step)) + 1))
+        k_sz = max(5, min(9, 2 * int(math.ceil(px_step * 0.85)) + 1))
         bg_dil_u8 = cv2.dilate(bg_bin_u8, _get_ellipse_kernel(k_sz))
         dist = cv2.distanceTransform((bg_dil_u8 == 0).astype(np.uint8), cv2.DIST_L2, 5)
     else:
@@ -102,7 +99,7 @@ def compute_bg_lock_from_alpha_roi(
     y0: int,
     x1: int,
     y1: int,
-    yaw_rad: float,
+    yaw_rad: float = 0.0,
     *,
     dx_roi: np.ndarray | None = None,
     dy_roi: np.ndarray | None = None,
