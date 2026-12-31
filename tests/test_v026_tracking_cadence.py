@@ -1290,3 +1290,80 @@ def test_r2_stepped_actual_strength_and_occ_parity():
     )
     assert abs(ws4.telemetry["min_det_j"] - wc4.telemetry["min_det_j"]) < 0.01
     assert ws4.telemetry["det_j_clamped"] == wc4.telemetry["det_j_clamped"]
+
+
+def test_r3_stepped_deadband_ignores_discarded_held_deltas():
+    """R3 P1 (Astra+Devin): Stage A deadband & max_disp_px ignore discarded held-frame simulation deltas."""
+    from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
+
+    n, h, w = 24, 384, 480
+    bg = _make_textured_bg(h, w, seed=97)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    last_phase = 0.0
+    for t in range(n):
+        fr = bg.copy()
+        if t % 3 == 0:
+            last_phase = 2.0 * math.pi * 2.0 * t / 24.0
+        _draw_anime_cel_character(fr, 240.0, 210.0, pose_phase=last_phase)
+        frames[t] = fr
+
+    tr = tracker.analyze_video_track(
+        frames, fps=24.0, roi_mode="manual", view_angle="front",
+        manual_chest_x=240.0 / w, manual_chest_y=210.0 / h, manual_px_per_mm=0.80,
+    )
+    s = tr.shots[0]
+    assert s.cadence_mode == "stepped_foreground"
+    s.fg_hold_mask = np.array([(t % 3 != 0) for t in range(n)], dtype=bool)
+    s.occ_coverage = np.zeros(n, dtype=np.float32)
+    tr.occlusion_mask = np.zeros((n, h, w), dtype=np.uint8)
+    tr.occ_patches = None
+
+    # 1) Zero active (0 mm) + huge discarded hold (18 mm) -> applied=False, max_disp_px=0.0, 0 changed pixels
+    sim_z = simulate_from_activity(
+        volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
+    )
+    d0 = {k: (0.0, 0.0, 0.0) for k in MOVING_CONTROL_POINTS}
+    d18 = {k: (0.0, 0.018, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim_z.displacements_L = [dict(d0) if (t % 3 == 0) else dict(d18) for t in range(n)]
+    sim_z.displacements_R = [dict(d0) if (t % 3 == 0) else dict(d18) for t in range(n)]
+
+    res_z = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, motion_override=sim_z, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_z.applied is False
+    assert float(res_z.telemetry["shots"][0]["max_disp_px"]) == 0.0
+    assert np.array_equal(res_z.images_rgb, frames)
+
+    # 2) Sub-deadband active (0.5 mm -> ~0.40 px < deadband >= 0.625 px) + above-deadband discarded hold (1.2 mm -> ~0.96 px)
+    #    must skip identically to the frozen-hold control with 0 changed pixels!
+    sim_sub = simulate_from_activity(
+        volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
+    )
+    d_sub = {k: (0.0, 0.0005, 0.0) for k in MOVING_CONTROL_POINTS}
+    d_hold = {k: (0.0, 0.0012, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim_sub.displacements_L = [dict(d_sub) if (t % 3 == 0) else dict(d_hold) for t in range(n)]
+    sim_sub.displacements_R = [dict(d_sub) if (t % 3 == 0) else dict(d_hold) for t in range(n)]
+
+    sim_frozen = simulate_from_activity(
+        volume_ml=743.54, condition="none", activity="jump_rope", frames=n, fps=24.0, confirm_adult_character=True
+    )
+    sim_frozen.displacements_L = [dict(d_sub) for _ in range(n)]
+    sim_frozen.displacements_R = [dict(d_sub) for _ in range(n)]
+
+    res_sub = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, motion_override=sim_sub, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    res_frz = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, motion_override=sim_frozen, roi_mode="manual", warp_mode="additive", compact_output=True,
+    )
+    assert res_sub.applied is False
+    assert res_frz.applied is False
+    assert "SKIPPED_STATIC_DEADBAND" in res_sub.telemetry["reason"]
+    assert float(res_sub.telemetry["shots"][0]["max_disp_px"]) == float(res_frz.telemetry["shots"][0]["max_disp_px"])
+    assert np.array_equal(res_sub.images_rgb, frames)

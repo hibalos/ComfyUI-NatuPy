@@ -2346,6 +2346,9 @@ def warp_video_self_refine(
             shot_deltas_unit: list[dict[str, tuple[np.ndarray, np.ndarray]]] | None = [] if is_stepped_plan else None
             shot_side_weights: list[dict[str, float]] = []
             shot_max_px = 0.0
+            plan_state_kind: str | None = None
+            plan_unit_d: dict[str, tuple[np.ndarray, np.ndarray]] | None = None
+            plan_sw_map: dict[str, float] | None = None
 
             for lt in range(n):
                 yaw_t = float(p_shot.yaw_rad[lt])
@@ -2360,6 +2363,7 @@ def warp_video_self_refine(
 
                 per_side_d: dict[str, tuple[np.ndarray, np.ndarray]] = {}
                 per_side_u: dict[str, tuple[np.ndarray, np.ndarray]] | None = {} if is_stepped_plan else None
+                frame_raw_peak_px = 0.0
                 for sd in ("L", "R"):
                     if sw_map[sd] <= 1e-6:
                         continue
@@ -2387,8 +2391,45 @@ def warp_video_self_refine(
                     if per_side_u is not None and du_u_l is not None and dv_u_l is not None:
                         per_side_u[sd] = (np.asarray(du_u_l, dtype=np.float32), np.asarray(dv_u_l, dtype=np.float32))
                     peak_f = float(np.max(np.hypot(du_a, dv_a))) * ppm * sw_map[sd]
-                    if peak_f > shot_max_px:
-                        shot_max_px = peak_f
+                    if peak_f > frame_raw_peak_px:
+                        frame_raw_peak_px = peak_f
+                if is_stepped_plan:
+                    # Mirror Stage B's exact active / zero / hold semantics so discarded held-frame
+                    # simulation deltas NEVER bypass SKIPPED_STATIC_DEADBAND or inflate max_disp_px!
+                    is_hold_p = bool(p_shot.fg_hold_mask[lt])
+                    hz_or_tiny = bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3
+                    if not is_hold_p:
+                        if hz_or_tiny or frame_raw_peak_px < 0.05:
+                            plan_state_kind = "zero"
+                            plan_unit_d = None
+                            plan_sw_map = None
+                            resolved_peak_px = 0.0
+                        else:
+                            plan_state_kind = "active"
+                            plan_unit_d = per_side_u
+                            plan_sw_map = sw_map
+                            resolved_peak_px = frame_raw_peak_px
+                    elif plan_state_kind == "zero":
+                        resolved_peak_px = 0.0
+                    elif plan_state_kind == "active" and plan_unit_d is not None and plan_sw_map is not None:
+                        if hz_or_tiny:
+                            resolved_peak_px = 0.0
+                        else:
+                            hold_peak_px = max(
+                                (
+                                    float(np.max(np.hypot(du_u, dv_u))) * wf * ppm * plan_sw_map[sd]
+                                    for sd, (du_u, dv_u) in plan_unit_d.items()
+                                ),
+                                default=0.0,
+                            )
+                            resolved_peak_px = 0.0 if hold_peak_px < 0.05 else hold_peak_px
+                    else:
+                        # Held frame preceding the first active drawing evaluates directly (matching Stage B).
+                        resolved_peak_px = 0.0 if (hz_or_tiny or frame_raw_peak_px < 0.05) else frame_raw_peak_px
+                    if resolved_peak_px > shot_max_px:
+                        shot_max_px = resolved_peak_px
+                elif frame_raw_peak_px > shot_max_px:
+                    shot_max_px = frame_raw_peak_px
                 shot_deltas_by_side.append(per_side_d)
                 if shot_deltas_unit is not None and per_side_u is not None:
                     shot_deltas_unit.append(per_side_u)
@@ -2463,11 +2504,6 @@ def warp_video_self_refine(
                         dbg_u8[fi_d] = np.clip(np.rint(arr[fi_d] * 255.0), 0.0, 255.0).astype(np.uint8)
             if out_buf is None:
                 out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
-            any_shot_applied = True
-            shot_any_applied = True
-            for pl in active_plans:
-                if pl["shot_max_px"] > max_disp_global_px:
-                    max_disp_global_px = pl["shot_max_px"]
 
             # Sequential Stage B preserves exact warm-started GrabCut GMM trajectory & avoids OpenCV thread oversubscription!
             for lt in range(n):
@@ -2867,6 +2903,31 @@ def warp_video_self_refine(
 
             for pl in active_plans:
                 p_shot = pl["p_shot"]
+                if int(pl["warped_frames"]) <= 0:
+                    shot_persons_tel.append(
+                        {
+                            "track_id": pl["p_tid"],
+                            "volume_ml": round(float(pl["p_vol"]), 2),
+                            "condition": pl["p_cond"],
+                            "applied": False,
+                            "reason": "SKIPPED_STATIC_DEADBAND",
+                            "max_disp_px": 0.0,
+                            "deadband_px": round(pl["deadband_px"], 2),
+                            "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                            "bg_lock_applied": False,
+                            "torso_x_scale": round(float(pl["x_scale"]), 3),
+                            "median_torso_recenter_px": round(float(pl["median_recenter_px"]), 2),
+                            "manual_tracking_lost_frames": int(p_shot.manual_tracking_lost_frames),
+                            "cadence_mode": p_shot.cadence_mode,
+                            "fg_hold_frames": int(np.sum(p_shot.fg_hold_mask)),
+                            "reused_hold_frames": int(pl["reused_hold_frames"]),
+                        }
+                    )
+                    continue
+                shot_any_applied = True
+                any_shot_applied = True
+                if pl["shot_max_px"] > max_disp_global_px:
+                    max_disp_global_px = pl["shot_max_px"]
                 shot_persons_tel.append(
                     {
                         "track_id": pl["p_tid"],
