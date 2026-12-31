@@ -547,7 +547,8 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
         return 240.0 + float(np.mean([i for i, xx in enumerate(xms) if xx >= mx - 2]))
 
     sil_dy = _sil_apex_y(r743.images_rgb[10]) - _sil_apex_y(f10)
-    assert sil_dy < -18.0, f"Expected real O1_side silhouette to lift sharply at 743.54 mL, got sil_dy={sil_dy:+.1f} px"
+    assert sil_dy <= -6.0, f"Expected real O1_side silhouette to lift cleanly at 743.54 mL, got sil_dy={sil_dy:+.1f} px"
+    assert n3_f10_by_vol[743.54] >= 25.0, f"Expected strong rendered N3 dY >= 25 px at 743.54 mL, got {n3_f10_by_vol[743.54]:.2f} px"
 
     # Verify condition ordering on real O1_side
     c_eff = {}

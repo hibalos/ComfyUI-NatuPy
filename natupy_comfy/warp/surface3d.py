@@ -17,14 +17,14 @@ _CANONICAL_V_MIN: float = -165.0
 _CANONICAL_V_MAX: float = 165.0
 
 _HINGE_L_MM: float = 118.0
-_HINGE_BETA: float = 0.75
+_HINGE_BETA: float = 0.80
 _HINGE_LOWER_OUT_SCALE: float = 0.32
-_HINGE_UPPER_OUT_SCALE: float = 1.05
+_HINGE_UPPER_OUT_SCALE: float = 2.25
 _FORE_AFT_DAMP: float = 0.40
 _LAT_DAMP: float = 0.65
 _SOFT_Z_TAU_MM: float = 38.0
-_SAT_K: float = 1.05
-_TANH_SAT_K: float = math.tanh(_SAT_K)
+_BELL_SAT_K: float = 0.45
+_BELL_SAT_NORM: float = math.sqrt(1.0 + _BELL_SAT_K)
 
 _FRAME_CACHE_LOCK = threading.Lock()
 _FRAME_CACHE: dict[tuple[str, float], _BreastFrame3D] = {}
@@ -98,11 +98,11 @@ def _build_breast_frame_3d(side: str, x_scale: float = 1.0) -> _BreastFrame3D:
     p_base = 0.5 * (p_med + p_lat)
     p_n3 = c19["N3"]
     p_core = 0.45 * c19["N2"] + 0.55 * c19["N3"]
-    c_3d = p_core + np.array([0.0, 10.0, 0.0], dtype=np.float64) - 8.0 * e_out
+    c_3d = p_core + np.array([0.0, -6.5, 0.0], dtype=np.float64) - 8.0 * e_out
 
     half_lat = 0.5 * float(np.linalg.norm(chord))
     r_lat = half_lat * 1.04
-    r_up = 98.0 * 1.06
+    r_up = 112.0
     r_out = max(72.0, float(np.dot(p_n3 - p_base, e_out)) + 12.0)
     Q0 = B @ np.diag([r_lat * r_lat, r_up * r_up, r_out * r_out]) @ B.T
     p_hinge = p_n3 - _HINGE_L_MM * e_out
@@ -246,7 +246,7 @@ def _project_side_geometry(
     lat_coord = (frame.sgn / xs) * X0
 
     phi_dome = 1.0 - _smootherstep(d_uv, 0.0, 1.0)
-    clav = 1.0 - _smootherstep(X1, 74.0, 118.0)
+    clav = 1.0 - _smootherstep(X1, 80.0, 120.0)
     imf = _smootherstep(X1, -94.0, -50.0)
     wall = _smootherstep(out_from_base, -40.0, 10.0)
     front = 1.0 - _smootherstep(out_from_base, 68.0, 92.0)
@@ -266,7 +266,7 @@ def _project_side_geometry(
     lat_n3 = (frame.sgn / xs) * float(x_n3[0])
     phi_n3 = float(
         (1.0 - _smootherstep(d_uv_n3, 0.0, 1.0))
-        * (1.0 - _smootherstep(float(x_n3[1]), 74.0, 118.0))
+        * (1.0 - _smootherstep(float(x_n3[1]), 80.0, 120.0))
         * _smootherstep(float(x_n3[1]), -94.0, -50.0)
         * _smootherstep(out_n3, -40.0, 10.0)
         * (1.0 - _smootherstep(out_n3, 68.0, 92.0))
@@ -274,7 +274,8 @@ def _project_side_geometry(
         * (1.0 - _smootherstep(lat_n3, 122.0, 158.0))
     )
     gain_n3 = 1.0 / max(phi_n3, 0.50)
-    phi_norm = np.tanh(phi * (gain_n3 * _SAT_K)) / _TANH_SAT_K
+    phi_scaled = phi * gain_n3
+    phi_norm = (phi_scaled / np.sqrt(1.0 + _BELL_SAT_K * (phi_scaled * phi_scaled))) * _BELL_SAT_NORM
 
     p_hinge = frame.p_hinge
     L_n3 = float(np.clip(float(np.dot(x_n3 - p_hinge, e_out)), 60.0, 180.0))

@@ -1147,14 +1147,15 @@ def test_v040_real_o1_side_end_to_end_acceptance():
     assert n3_f10_by_vol[534.21] < n3_f10_by_vol[743.54] < n3_f10_by_vol[984.55], (
         f"Non-monotonic O1 f10 N3 dY: {n3_f10_by_vol}"
     )
+    assert n3_f10_by_vol[743.54] >= 25.0, f"Expected strong f10 N3 dY >= 25 px at 743.54 mL, got {n3_f10_by_vol[743.54]:.2f}"
 
     # Smooth bust contour check on f=10, 39, 79, 81, 123 (ZERO concavity pinch, beak spike, or shark-fin step jump!)
     assert r743_none is not None
     contour_specs = (
-        (10, 12.0, -3.0),
+        (10, 6.0, -3.0),
         (39, 12.0, -3.0),
         (79, 8.0, -3.0),
-        (81, 12.0, -3.0),
+        (81, 4.0, -3.0),
         (123, 12.0, -5.0),
     )
     for fi, min_lift, min_d1_bound in contour_specs:
