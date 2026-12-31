@@ -346,7 +346,18 @@ def test_strict_advisor_spatial_anchor_mismatch_video_and_still():
 
     # Helper: advisor inspected left person (#0 at x=140, y=155)
     def _adv_with_anchor(end_f: int, tids: tuple[int, ...], anchors: tuple[tuple[int, float, float], ...], pc: int = 2) -> AdvisorResult:
-        sa = ShotAdvice(shot_idx=0, start=0, end=end_f, available=True, status="OK_SYSTEMONE", allow=True)
+        ins_f = (0,) if end_f <= 1 else (0, max(0, end_f // 2), end_f - 1)
+        subj_f = tuple((tid, ins_f) for tid in tids if tid >= 0)
+        sa = ShotAdvice(
+            shot_idx=0,
+            start=0,
+            end=end_f,
+            available=True,
+            status="OK_SYSTEMONE",
+            allow=True,
+            inspected_frames=ins_f,
+            inspected_subject_frames=subj_f,
+        )
         setattr(sa, "start_frame", 0)
         setattr(sa, "end_frame", end_f)
         setattr(sa, "person_count", pc)

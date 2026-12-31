@@ -38,10 +38,15 @@ All classical OpenCV cascade/skin/GrabCut paths have been completely removed and
 
 | Mode | Behavior | Recommended Use |
 |---|---|---|
-| **`auto`** *(default)* | View-aware on internal ONNX mattes: uses **shape-first premultiplied foreground-over-clean-plate compositing** on profile / 3/4 views (`\|yaw\| >= 45°`, letting the bust silhouette lift cleanly while keeping untouched background bit-identical `0/255`) and smooth collar/sleeve-pinned interior `bg_lock` on frontal views (`\|yaw\| < 45°`, eliminating waist/collar distortion). On explicit external `person_mask`, enforces strict native-resolution exclusion. Fails closed if a cached track lacks mattes. | General photo & 2D anime videos (front, 3/4, side) |
+| **`auto`** *(default)* | View-aware on internal ONNX mattes: uses **shape-first premultiplied foreground-over-clean-plate compositing** on profile / 3/4 views (`\|yaw\| >= 45°`, letting the bust silhouette move while keeping untouched background bit-identical `0/255`) and smooth collar/sleeve-pinned interior `bg_lock` on frontal views (`\|yaw\| < 45°`, eliminating waist/collar distortion). On explicit external `person_mask`, enforces strict native-resolution exclusion. Fails closed if a cached track lacks mattes. | General photo & 2D anime videos (front, 3/4, side) |
 | **`external_only`** | Strictly requires an explicit `person_mask` (or cached external matte), preserving every `person_mask <= 0` pixel (including 1-px holes) bit-identically. Fails closed (`SKIPPED_MATTE_COLLAPSE`) if no external mask is provided. | ComfyUI workflows with SAM2 / BiRefNet / custom mattes |
 | **`strict_interior`** | Uses ONNX `PP-HumanSegV2-Lite` with scale-aware interior distance-transform damping so every original background pixel stays bit-identical `0/255` (silhouette contour remains pinned). | Strict original-pixel-boundary interior-only edits |
 | **`off`** | Disables background lock and ignores `person_mask`. | Pre-masked crops / ablation testing |
+
+> **Known Layer 4 (2D TPS Warp) Limitations in `v0.3.0`**
+> - **Extreme high-amplitude unrestrained side profiles** (e.g., `743–985 mL` / `none`, `> 35–40 px` upward bounce) can show upper-silhouette compression / angular contour deformation and Jacobian amplitude saturation under 2D Thin-Plate Spline warping. Use conservative `--warp-strength`, `--bg-lock-mode strict_interior`, or downstream ComfyUI `latent_mask` Stage-2 refinement when `needs_stage2=True`.
+> - **Continuous turning shots crossing `~45°` or `~70°` yaw** can exhibit a visible transition between frontal/profile compositing (`45°`) or joint/single-side TPS bases (`70°`).
+> - A unified, zero-yaw-switch **3D-projected diffeomorphic SVF + temporal clean-plate** Layer 4 renderer is planned for **`v0.4.0`**.
 
 ### Optional Multi-Shot Semantic Advisor (`natupy_comfy/advisor.py`)
 - **100% optional** (`enabled=False` default → zero network).
@@ -76,7 +81,7 @@ Measured end-to-end with `natupy-warp` (`743.54 mL`, `none`, `additive`, `bg_loc
 
 | Clip | Resolution / Frames | v0.2.6 (OpenCV Haar/GrabCut) | **v0.3.0 (Pure-CPU ONNX)** | Notes |
 |---|---|---:|---:|---|
-| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.9s` / `472.8 MiB` | **`12.64s` / `459.2 MiB`** | Lower RSS; real bust silhouette lifts cleanly (`wall = 0/255`) |
+| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.9s` / `472.8 MiB` | **`12.64s` / `459.2 MiB`** | Lower RSS; silhouette plate moves outer chest (`wall = 0/255`) |
 | **Portrait Photo (`final.mp4`)** | `720×1280`, 192f (8.0s) | `~28s` / `1,197.6 MiB` | **`27.86s` / `872.7 MiB`** | **`-325 MiB` Peak RSS**; joint L+R TPS + pinned collar/sleeves |
 | **Portrait Anime (`anime1`)** | `720×1280`, 192f (8.0s) | Manual ROI required (`0` Haar detections) | **`31.69s` / `831.1 MiB`** | **100% automatic** ONNX detection & ROI segmentation |
 

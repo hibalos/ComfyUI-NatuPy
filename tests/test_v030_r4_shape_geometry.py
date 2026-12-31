@@ -561,3 +561,174 @@ def test_real_o1_side_shape_first_monotonic_sweep_and_conditions():
         c_eff[cond] = float(rc.telemetry["effective_disp_px"])
     assert c_eff["sports"] < c_eff["bra"] < c_eff["bikini"] < c_eff["none"], f"O1 condition order broken: {c_eff}"
     assert "torch" not in sys.modules
+
+
+def test_r6_strict_advisor_requires_temporal_evidence_across_all_tracking_paths():
+    """R6 P0: safety_strict=True MUST require non-empty inspected_frames (all paths, independent of retracked)
+    and non-empty per-subject inspected_subject_frames for tracked advice, rejecting empty inner sets too."""
+    from dataclasses import replace as dc_replace
+    from natupy_comfy.advisor import AdvisorResult, ShotAdvice
+
+    n, h, w = 36, 320, 560
+    rng = np.random.default_rng(91)
+    bg = rng.integers(85, 165, size=(h, w, 3), dtype=np.uint8)
+    frames = np.empty((n, h, w, 3), dtype=np.uint8)
+    yy, xx = np.mgrid[0:h, 0:w]
+    poses_2_10: list[dict] = []
+    poses_25_35: list[dict] = []
+    for f in range(n):
+        dy = 14.0 * math.sin(2.0 * math.pi * 2.0 * (f / 24.0))
+        cy = 155.0 + dy
+        fr = bg.copy()
+        fg = np.zeros((h, w), dtype=np.uint8)
+        cv2.ellipse(fg, (140, int(round(cy + 14))), (48, 86), 0, 0, 360, 1, -1)
+        m = fg > 0
+        tex = np.clip(140 + 55 * np.sin((xx - 140.0) * 0.22) * np.cos((yy - cy) * 0.22), 35, 235).astype(np.uint8)
+        fr[m] = np.stack([tex[m], np.clip(tex[m] // 2 + 30, 0, 255).astype(np.uint8), tex[m]], axis=-1)
+        frames[f] = fr
+        xy, cf = _make_coco17_pose(140.0, cy, scale=0.68)
+        flat = [float(v) for i in range(17) for v in (xy[i, 0], xy[i, 1], cf[i])]
+        p_entry = [{"pose_keypoints_2d": flat}]
+        poses_2_10.append({"canvas_width": w, "canvas_height": h, "people": p_entry if 2 <= f <= 10 else []})
+        poses_25_35.append({"canvas_width": w, "canvas_height": h, "people": p_entry if 25 <= f <= 35 else []})
+
+    tr_2_10 = tracker.analyze_video_track(frames, fps=24.0, pose_keypoints=poses_2_10, target_track=0, bg_lock_mode="off")
+    tr_25_35 = tracker.analyze_video_track(frames, fps=24.0, pose_keypoints=poses_25_35, target_track=0, bg_lock_mode="off")
+    assert tr_2_10.has_eligible_subject and tr_25_35.has_eligible_subject
+    anc0 = (0, float(np.median(tr_2_10.shots[0].anchor_x_px[2:11])), float(np.median(tr_2_10.shots[0].anchor_y_px[2:11])))
+
+    # Base strict ShotAdvice for #0 observed on 2..10
+    sa_base = ShotAdvice(
+        shot_idx=0, start=0, end=n, start_frame=0, end_frame=n,
+        person_count=1, inspected_track_ids=(0,), inspected_anchors=(anc0,),
+        inspected_frames=(0, 6, 18, 23, 35), inspected_subject_frames=((0, (6,)),),
+        available=True, status="OK_SYSTEMONE", allow=True,
+    )
+    adv_no_temporal = AdvisorResult(
+        available=True, status="OK_SYSTEMONE", allow=True, safety_strict=True,
+        per_shot={0: dc_replace(sa_base, inspected_frames=(), inspected_subject_frames=())},
+    )
+    adv_no_subj_frames = AdvisorResult(
+        available=True, status="OK_SYSTEMONE", allow=True, safety_strict=True,
+        per_shot={0: dc_replace(sa_base, inspected_subject_frames=())},
+    )
+    adv_empty_inner = AdvisorResult(
+        available=True, status="OK_SYSTEMONE", allow=True, safety_strict=True,
+        per_shot={0: dc_replace(sa_base, inspected_frames=(0, 6, 35), inspected_subject_frames=((0, ()),))},
+    )
+
+    # 1) Fresh analysis (track=None) with missing temporal fields -> FAIL CLOSED
+    r_fresh = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=None, pose_keypoints=poses_25_35, target_track=0,
+        advisor_result=adv_no_temporal, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_fresh.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_fresh.reason
+    assert np.array_equal(r_fresh.images_rgb, frames)
+
+    # 2) Incompatible cached track (1-px width mismatch discarded -> fresh analysis) -> FAIL CLOSED
+    tr_bad_w = dc_replace(tr_2_10, width=w - 1)
+    r_bad_w = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_bad_w, pose_keypoints=poses_25_35, target_track=0,
+        advisor_result=adv_no_temporal, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_bad_w.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_bad_w.reason
+    assert np.array_equal(r_bad_w.images_rgb, frames)
+
+    # 3) Separately cached track (retracked=False) with missing temporal fields -> FAIL CLOSED
+    r_sep = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_25_35, target_track=0,
+        advisor_result=adv_no_temporal, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_sep.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_sep.reason
+    assert np.array_equal(r_sep.images_rgb, frames)
+
+    # 4) Forced retrack with inspected_subject_frames stripped (only inspected_frames containing f=35) -> FAIL CLOSED
+    tr_force = tracker.analyze_video_track(frames, fps=24.0, pose_keypoints=poses_2_10, target_track=0, bg_lock_mode="off")
+    tr_force.shots[0].selected_track = 99
+    r_no_sf = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_force, pose_keypoints=poses_25_35, target_track=0,
+        advisor_result=adv_no_subj_frames, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_no_sf.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_no_sf.reason
+    assert np.array_equal(r_no_sf.images_rgb, frames)
+
+    # 5) Empty inner tuple in inspected_subject_frames -> FAIL CLOSED
+    r_empty_in = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_2_10, target_track=0,
+        advisor_result=adv_empty_inner, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_empty_in.applied is False and "ADVISOR_STRICT_COVERAGE_INCOMPLETE" in r_empty_in.reason
+
+    # 6) Positive controls: valid tracked advice AND valid trackless full-frame advice (person_count=0) apply cleanly!
+    adv_ok = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, safety_strict=True, per_shot={0: sa_base})
+    r_ok = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_2_10, target_track=0,
+        advisor_result=adv_ok, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_ok.applied is True
+
+    sa_trackless = ShotAdvice(
+        shot_idx=0, start=0, end=n, start_frame=0, end_frame=n,
+        person_count=0, inspected_track_ids=(), inspected_anchors=(),
+        inspected_frames=(0, 6, 18, 23, 35), inspected_subject_frames=(),
+        available=True, status="OK_SYSTEMONE", allow=True,
+    )
+    adv_tl = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, safety_strict=True, per_shot={0: sa_trackless})
+    r_tl = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=650.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr_2_10, target_track=0,
+        advisor_result=adv_tl, bg_lock_mode="off", warp_mode="additive", compact_output=True,
+    )
+    assert r_tl.applied is True
+
+
+def test_r6_cli_zero_ml_passthrough_ref_matches_active_render_exact_px():
+    """R6 P1: CLI _prepare_guide_context 0 mL passthrough REF must match active 743.54 mL render
+    to 0.00 px horizontally and vertically (including x_scale, lobe choice, and fractional rounding)."""
+    frames, masks, poses = _make_synthetic_person_clip(n=16, h=384, w=384, hop_amp=16.0)
+    # Apply subtle -0.102 px vertical pose offset to test half-pixel rounding parity
+    poses_frac = []
+    for pd in poses:
+        p0 = list(pd["people"][0]["pose_keypoints_2d"])
+        for i in range(1, len(p0), 3):
+            p0[i] = float(p0[i]) - 0.102
+        poses_frac.append({"canvas_width": pd["canvas_width"], "canvas_height": pd["canvas_height"], "people": [{"pose_keypoints_2d": p0}]})
+
+    tr = tracker.analyze_video_track(frames, fps=24.0, pose_keypoints=poses_frac, person_mask=masks, bg_lock_mode="external_only")
+    r0 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=0.0, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, bg_lock_mode="external_only", warp_mode="additive", compact_output=True,
+    )
+    r743 = warp.warp_video_self_refine(
+        frames, fps=24.0, volume_ml=743.54, condition="none",
+        confirm_adult_character=True, confirm_generated_or_cg=True,
+        track=tr, bg_lock_mode="external_only", warp_mode="additive", compact_output=True,
+    )
+    assert r0.applied is False and r743.applied is True
+
+    ctx0 = cli._prepare_guide_context(frames, r0, tr, volume_ml=0.0, condition="none", fps=24.0)
+    ctx743 = cli._prepare_guide_context(frames, r743, tr, volume_ml=743.54, condition="none", fps=24.0)
+    valid = ctx743["apex_valid"]
+    assert int(valid.sum()) >= 12
+    dx_max = float(np.max(np.abs(ctx0["anchor_x"][valid] - ctx743["anchor_x"][valid])))
+    dy_max = float(np.max(np.abs(ctx0["anchor_y"][valid] - ctx743["anchor_y"][valid])))
+    assert dx_max == 0.0, f"0 mL vs 743 mL horizontal REF drift: {dx_max:.4f} px"
+    assert dy_max == 0.0, f"0 mL vs 743 mL vertical REF drift: {dy_max:.4f} px"
+    # Verify integer row parity too!
+    rows0 = [int(round(float(v))) for v in ctx0["anchor_y"][valid]]
+    rows743 = [int(round(float(v))) for v in ctx743["anchor_y"][valid]]
+    assert rows0 == rows743

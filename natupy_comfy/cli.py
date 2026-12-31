@@ -36,11 +36,12 @@ from .tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
 from .warp.pipeline import _tilt_rad_for_yaw
 from .warp.tps import (
-    _project_n3_apex_xy,
     _side_visibility_weights_for_yaw,
     _signed_dy_from_roi,
     _thorax_origin_from_anchor,
+    compute_frontal_x_scale,
     get_canonical_rest,
+    project_primary_n3_lobe_xy,
 )
 
 _BG_LOCK_CHOICES: tuple[str, ...] = tuple(
@@ -956,20 +957,34 @@ def _prepare_guide_context(
         except Exception:
             canon_rest_pair = None
 
-        def _shot_n3_xy(sh: Any, lt: int) -> tuple[float, float]:
+        def _select_primary_subshot(sh: Any) -> Any:
+            subs = getattr(sh, "sub_tracks", None) or ()
+            if not subs:
+                return sh
+            sel_tid = int(getattr(sh, "selected_track", -1))
+            if sel_tid >= 0:
+                for sub in subs:
+                    if int(getattr(sub, "selected_track", -1)) == sel_tid and bool(getattr(sub, "eligible", True)):
+                        return sub
+            elig_subs = [sub for sub in subs if bool(getattr(sub, "eligible", False))]
+            if elig_subs:
+                return min(elig_subs, key=lambda sub: int(getattr(sub, "selected_track", 0)))
+            return sh
+
+        def _shot_n3_xy(sh: Any, lt: int, x_scale_val: float) -> tuple[float, float]:
             ax_raw = float(sh.anchor_x_px[lt])
             ay_raw = float(sh.anchor_y_px[lt])
             if not (math.isfinite(ax_raw) and math.isfinite(ay_raw)):
                 return (ax_raw, ay_raw)
             if canon_rest_pair is None:
-                return (ax_raw, ay_raw)
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
             ppm_raw = getattr(sh, "px_per_mm", 0.0)
             try:
                 ppm_val = float(ppm_raw)
             except (TypeError, ValueError):
-                return (ax_raw, ay_raw)
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
             if not math.isfinite(ppm_val) or ppm_val <= 0.0:
-                return (ax_raw, ay_raw)
+                return (round(float(np.float32(ax_raw)), 2), round(float(np.float32(ay_raw)), 2))
             yaw_arr = getattr(sh, "yaw_rad", ())
             yaw_val = float(yaw_arr[lt]) if lt < len(yaw_arr) else 0.0
             if not math.isfinite(yaw_val):
@@ -987,12 +1002,17 @@ def _prepare_guide_context(
             ox, oy = _thorax_origin_from_anchor(
                 ax_raw, ay_raw, anchor_type, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val
             )
-            return _project_n3_apex_xy(ox, oy, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val)
+            px, py = project_primary_n3_lobe_xy(
+                ox, oy, rest_l, rest_r, sw_map, yaw_val, tilt_val, ppm_val, x_scale=x_scale_val
+            )
+            return (round(float(np.float32(px)), 2), round(float(np.float32(py)), 2))
 
         if track.frames == 1 and b > 1:
             elig_s = next((sh for sh in track.shots if sh.eligible and len(sh.anchor_y_px) >= 1 and len(sh.anchor_x_px) >= 1), None)
             if elig_s is not None:
-                ax0, ay0 = _shot_n3_xy(elig_s, 0)
+                sub_s = _select_primary_subshot(elig_s)
+                xs_s = compute_frontal_x_scale(sub_s)
+                ax0, ay0 = _shot_n3_xy(sub_s, 0, xs_s)
                 if math.isfinite(ay0) and math.isfinite(ax0):
                     anchor_y[:] = ay0
                     anchor_x[:] = ax0
@@ -1000,10 +1020,12 @@ def _prepare_guide_context(
         else:
             for sh in track.shots:
                 if sh.eligible and sh.length > 0:
+                    sub_s = _select_primary_subshot(sh)
                     s_end = min(b, sh.end)
                     n_s = s_end - sh.start
-                    if n_s > 0 and len(sh.anchor_y_px) >= n_s and len(sh.anchor_x_px) >= n_s:
-                        proj_pts = [_shot_n3_xy(sh, lt) for lt in range(n_s)]
+                    if n_s > 0 and len(sub_s.anchor_y_px) >= n_s and len(sub_s.anchor_x_px) >= n_s:
+                        xs_s = compute_frontal_x_scale(sub_s)
+                        proj_pts = [_shot_n3_xy(sub_s, lt, xs_s) for lt in range(n_s)]
                         raw_ax = np.asarray([p[0] for p in proj_pts], dtype=np.float32)
                         raw_ay = np.asarray([p[1] for p in proj_pts], dtype=np.float32)
                         finite_s = np.isfinite(raw_ay) & np.isfinite(raw_ax)

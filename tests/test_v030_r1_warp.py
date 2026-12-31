@@ -632,6 +632,7 @@ def test_strict_advisor_coverage_after_retrack_and_nonstrict_isolation():
         status="OK_SYSTEMONE",
         allow=True,
         inspected_frames=(0, 3, 6, 9, 11),
+        inspected_subject_frames=((0, (0, 6, 11)), (1, (0, 6, 11))),
     )
     setattr(sa_both, "inspected_track_ids", (0, 1))
     setattr(sa_both, "person_count", 2)
@@ -675,6 +676,7 @@ def test_strict_advisor_coverage_after_retrack_and_nonstrict_isolation():
         status="OK_SYSTEMONE",
         allow=True,
         inspected_frames=(12, 16, 18, 20, 23),
+        inspected_subject_frames=((0, (12, 18, 23)),),
         inspected_track_ids=(0,),
     )
     adv_s0_veto = AdvisorResult(available=True, status="OK_SYSTEMONE", allow=True, per_shot={0: sa0_veto, 1: sa1_pass}, safety_strict=True)

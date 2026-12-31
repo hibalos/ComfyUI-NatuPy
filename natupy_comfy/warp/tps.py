@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import threading
 from dataclasses import dataclass, field
+from typing import Any
 
 import cv2
 import numpy as np
@@ -107,6 +108,68 @@ def solve_rendered_n3_displacement(
     return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
 
 
+def compute_frontal_x_scale(shot: Any) -> float:
+    """Compute subject-matched lateral breast half-width scale from frontal shoulder span."""
+    if shot is None or str(getattr(shot, "detection_method", "")) == "manual":
+        return 1.0
+    try:
+        ppm = float(getattr(shot, "px_per_mm", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(ppm) or ppm <= 0.0:
+        return 1.0
+    pose_list = getattr(shot, "pose_per_frame", None)
+    if pose_list is None:
+        pose_list = ()
+    yaw_arr = getattr(shot, "yaw_rad", None)
+    if yaw_arr is None:
+        yaw_arr = ()
+    n_len = int(getattr(shot, "length", len(pose_list)) or 0)
+    sh_w_samples: list[float] = []
+    for lt_s in range(min(n_len, len(pose_list), len(yaw_arr))):
+        pd_s = pose_list[lt_s]
+        if not pd_s:
+            continue
+        l_sh_s = pd_s.get("l_sh")
+        r_sh_s = pd_s.get("r_sh")
+        if not l_sh_s or not r_sh_s or len(l_sh_s) < 3 or len(r_sh_s) < 3:
+            continue
+        if float(l_sh_s[2]) < 0.35 or float(r_sh_s[2]) < 0.35:
+            continue
+        c_yaw_s = abs(math.cos(float(yaw_arr[lt_s])))
+        if c_yaw_s < 0.55:
+            continue
+        sh_w_s = abs(float(l_sh_s[0]) - float(r_sh_s[0]))
+        if sh_w_s > 40.0 * ppm:
+            sh_w_samples.append(sh_w_s / max(c_yaw_s, 0.55))
+    if not sh_w_samples:
+        return 1.0
+    half_sh_mm = (0.5 * float(np.median(np.asarray(sh_w_samples, dtype=np.float64)))) / ppm
+    return float(np.clip((0.82 * half_sh_mm) / 140.9, 0.72, 1.0))
+
+
+def project_primary_n3_lobe_xy(
+    ox: float,
+    oy: float,
+    rest_L: dict[str, tuple[float, float, float]],
+    rest_R: dict[str, tuple[float, float, float]],
+    side_weights: dict[str, float],
+    yaw_rad: float,
+    tilt_rad: float,
+    px_per_mm: float,
+    *,
+    x_scale: float = 1.0,
+) -> tuple[float, float]:
+    """Project the deterministic primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
+    w_L = float(side_weights.get("L", 0.0))
+    w_R = float(side_weights.get("R", 0.0))
+    if w_L > 0.25 and w_R > 0.25:
+        primary = "R" if w_R > w_L + 1e-3 else "L"
+        p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
+        return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+    return _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+
+
 def evaluate_rendered_n3_lobes(
     ox: float,
     oy: float,
@@ -126,17 +189,9 @@ def evaluate_rendered_n3_lobes(
     x_scale: float = 1.0,
 ) -> tuple[float, float, float, float, bool]:
     """Evaluate actual rendered N3 apex (apex_x, apex_y, dx_n3, dy_n3, valid), picking lobe deterministically from pose weights."""
-    w_L = float(side_weights.get("L", 0.0))
-    w_R = float(side_weights.get("R", 0.0))
-    if w_L > 0.25 and w_R > 0.25:
-        primary = "R" if w_R > w_L + 1e-3 else "L"
-        p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
-        px, py = _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
-        dx_n3, dy_n3, ok = solve_rendered_n3_displacement(px, py, x0, y0, x1, y1, dx_roi, dy_roi)
-        if ok:
-            return (px, py, dx_n3, dy_n3, True)
-        return (px, py, 0.0, 0.0, False)
-    ax, ay = _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+    ax, ay = project_primary_n3_lobe_xy(
+        ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale
+    )
     dx_n3, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx_roi, dy_roi)
     return (ax, ay, dx_n3, dy_n3, ok)
 

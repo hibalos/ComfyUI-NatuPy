@@ -61,6 +61,7 @@ from .tps import (
     _side_visibility_weights_for_yaw,
     _smoothstep,
     _thorax_origin_from_anchor,
+    compute_frontal_x_scale,
     evaluate_rendered_n3_lobes,
     get_canonical_rest,
 )
@@ -787,45 +788,52 @@ def _check_strict_advisor_coverage(
                         f"not present in inspected_frames."
                     )
                 fset.add(fi)
+            if not fset:
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} inspected_subject_frames entry "
+                    f"for track #{cid_i} is empty."
+                )
             subj_frames_map[cid_i] = fset
 
-        if not inspected_frames_set and not inspected_set and not parsed_anchors:
+        if not inspected_frames_set:
             return (
-                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} has empty inspection metadata "
-                f"(inspected_frames, inspected_track_ids, and inspected_anchors are all empty)."
+                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} lacks temporal inspection evidence "
+                f"(inspected_frames is empty)."
             )
 
-        if retracked and not inspected_frames_set and not subj_frames_map:
+        has_per_track_ids = any(t >= 0 for t in inspected_set)
+        has_per_track_anchors = any(a_cid >= 0 for a_cid, _, _ in parsed_anchors)
+        requires_subject_frames = (not whole_union_ok) and (has_per_track_ids or has_per_track_anchors or sa_pc > 0)
+        if requires_subject_frames and not subj_frames_map:
             return (
-                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} retracked without temporal inspection evidence "
-                f"(inspected_frames and inspected_subject_frames are both empty)."
+                f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} tracked advice lacks "
+                f"inspected_subject_frames for per-subject temporal verification."
             )
 
-        if inspected_frames_set or subj_frames_map:
-            for sub in final_subs:
-                tid = _canonical_track_id(sub)
-                obs = _observed_frames_for_track(sub, shot)
-                if not obs:
-                    return (
-                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} has no observed frames "
-                        f"for temporal verification."
-                    )
-                if inspected_frames_set and not (obs & inspected_frames_set):
+        for sub in final_subs:
+            tid = _canonical_track_id(sub)
+            obs = _observed_frames_for_track(sub, shot)
+            if not obs:
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} has no observed frames "
+                    f"for temporal verification."
+                )
+            if not (obs & inspected_frames_set):
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} observed frames "
+                    f"do not overlap advisor inspected_frames {sorted(inspected_frames_set)}."
+                )
+            if tid in subj_frames_map:
+                if not (obs & subj_frames_map[tid]):
                     return (
                         f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} observed frames "
-                        f"do not overlap advisor inspected_frames {sorted(inspected_frames_set)}."
+                        f"do not overlap advisor inspected_subject_frames {sorted(subj_frames_map[tid])}."
                     )
-                if tid in subj_frames_map:
-                    if not (obs & subj_frames_map[tid]):
-                        return (
-                            f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} observed frames "
-                            f"do not overlap advisor inspected_subject_frames {sorted(subj_frames_map[tid])}."
-                        )
-                elif subj_frames_map and not whole_union_ok:
-                    return (
-                        f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} missing from "
-                        f"advisor inspected_subject_frames."
-                    )
+            elif (requires_subject_frames or subj_frames_map) and not whole_union_ok:
+                return (
+                    f"ADVISOR_STRICT_COVERAGE_INCOMPLETE: shot {s_idx} track #{tid} missing from "
+                    f"advisor inspected_subject_frames."
+                )
 
         if inspected_set:
             covered_by_ids = all(tid >= 0 and tid in inspected_set for tid in active_tids)
@@ -1515,29 +1523,7 @@ def warp_video_self_refine(
             w_smooth = _smooth_shot_weights_preserving_hard_zeros(w_raw, hard_zero)
 
             ppm = float(p_shot.px_per_mm)
-            sh_w_samples: list[float] = []
-            if p_shot.detection_method != "manual" and ppm > 0.0:
-                for lt_s in range(n):
-                    pd_s = p_shot.pose_per_frame[lt_s] if lt_s < len(p_shot.pose_per_frame) else None
-                    if not pd_s:
-                        continue
-                    l_sh_s = pd_s.get("l_sh")
-                    r_sh_s = pd_s.get("r_sh")
-                    if not l_sh_s or not r_sh_s or len(l_sh_s) < 3 or len(r_sh_s) < 3:
-                        continue
-                    if float(l_sh_s[2]) < 0.35 or float(r_sh_s[2]) < 0.35:
-                        continue
-                    c_yaw_s = abs(math.cos(float(p_shot.yaw_rad[lt_s])))
-                    if c_yaw_s < 0.55:
-                        continue
-                    sh_w_s = abs(float(l_sh_s[0]) - float(r_sh_s[0]))
-                    if sh_w_s > 40.0 * ppm:
-                        sh_w_samples.append(sh_w_s / max(c_yaw_s, 0.55))
-            if sh_w_samples:
-                half_sh_mm = (0.5 * float(np.median(np.asarray(sh_w_samples, dtype=np.float64)))) / ppm
-                x_scale = float(np.clip((0.82 * half_sh_mm) / 140.9, 0.72, 1.0))
-            else:
-                x_scale = 1.0
+            x_scale = compute_frontal_x_scale(p_shot)
 
             # Pure AlphaROI background lock (ZERO GrabCut, ZERO YCrCb, ZERO GMM, ZERO RNG!)
             if bg_lock_mode == "off":
