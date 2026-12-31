@@ -29,10 +29,10 @@ import cv2
 import numpy as np
 
 from . import __version__
-from .advisor import AdvisorResult, query_semantic_advisor, select_advisor_frame_indices
+from .advisor import AdvisorResult, query_semantic_advisor, select_advisor_frame_indices_by_shot
 from .physics import ACTIVITIES, CONDITIONS, simulate_from_activity
 from .prompt_gate import check_minor_guard, evaluate_and_inject_prompt, evaluate_prompt_gate
-from .tracker import TrackAnalysisResult, analyze_video_track
+from .tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
 from .warp import WARP_MODES, WarpResult, warp_still_image_canvas, warp_video_self_refine
 
 _IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"}
@@ -1104,8 +1104,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Multi-person policy (default: skip_if_multiple fail-closed).",
     )
     p.add_argument("--per-track-volumes", default="", help='Optional per-track JSON map, e.g. \'{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}\'.')
-    p.add_argument("--pose-json", default="", help="Optional path to OpenPose/DWPose keypoints JSON file.")
+    p.add_argument("--pose-json", default="", help="Optional path to OpenPose/DWPose/COCO-17 keypoints JSON file.")
     p.add_argument("--occlusion-mask", default="", help="Optional external grayscale occlusion mask image/video path.")
+    p.add_argument("--person-mask", default="", help="Optional external grayscale person foreground mask image/video path (enables zero-download bg_lock).")
+    p.add_argument("--bg-lock-mode", choices=BG_LOCK_MODES, default="auto", help="Background-lock matte source: auto (external mask or PP-HumanSegV2-Lite), external_only, or off (default: auto).")
+    p.add_argument("--model-dir", default="", help="Optional custom ONNX model cache directory (overrides $NATUPY_MODEL_DIR).")
+    p.add_argument("--offline", action="store_true", help="Never download models from the network (equivalent to NATUPY_OFFLINE=1).")
     p.add_argument("--manual-chest-x", type=float, default=0.56, help="Normalized manual chest X [0..1] when --roi-mode manual.")
     p.add_argument("--manual-chest-y", type=float, default=0.74, help="Normalized manual chest Y [0..1] when --roi-mode manual.")
     p.add_argument("--manual-px-per-mm", type=float, default=0.0, help="Manual px/mm scale (0 = auto).")
@@ -1126,6 +1130,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--advisor-backend", choices=("auto", "systemone", "chat_json"), default="auto", help="Advisor API backend (default: auto).")
     p.add_argument("--advisor-timeout", type=float, default=8.0, help="Advisor wall-clock timeout in seconds (default: 8.0).")
     p.add_argument("--advisor-on-unavailable", choices=("use_rules", "skip"), default="use_rules", help="Behavior when advisor is unreachable (default: use_rules).")
+    p.add_argument("--advisor-safety-strict", action="store_true", help="Fail closed across ALL shots on advisor error/timeout/over-budget, tighten under-18 veto 0.20->0.10, and treat uncertain garments cautiously.")
 
     # Optional diagnostic / verification outputs
     p.add_argument("--debug-out", default="", help="Optional debug preview MP4 path (control points, #0/#1 labels, occlusion overlay).")
@@ -1283,6 +1288,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "input": in_path,
                 "--pose-json": Path(args.pose_json) if args.pose_json else None,
                 "--occlusion-mask": Path(args.occlusion_mask) if args.occlusion_mask else None,
+                "--person-mask": Path(args.person_mask) if args.person_mask else None,
             },
             {
                 "output": args.output,
@@ -1370,6 +1376,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
             return 2
 
+    person_mask: np.ndarray | None = None
+    if args.person_mask:
+        try:
+            person_mask = _load_occlusion_mask(
+                Path(args.person_mask),
+                num_frames=b,
+                height=h,
+                width=w,
+                start_frame=int(args.start_frame),
+            )
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            print(f"[natupy-warp] ERROR: {exc}", file=sys.stderr)
+            return 2
+
+    model_dir_arg = str(args.model_dir).strip() or None
+    offline_arg = bool(args.offline)
+    bg_lock_mode_arg = str(args.bg_lock_mode)
+
     # ---- Mode 2: Read-only multi-person / shot inspection (`--inspect`) ----
     if args.inspect:
         try:
@@ -1378,6 +1402,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 roi_mode=str(args.roi_mode),
                 view_angle=str(args.view_angle),
@@ -1472,6 +1500,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fps=fps,
                 pose_keypoints_json=pose_json_str,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 roi_mode=str(args.roi_mode),
                 view_angle=str(args.view_angle),
@@ -1487,8 +1519,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             _trim_process_heap()
             if (args.advisor_url or "").strip():
-                crop_ids, mid_id = select_advisor_frame_indices(b, track)
-                needed_ids = set(crop_ids) | {mid_id}
+                by_shot_spec, _ = select_advisor_frame_indices_by_shot(b, track)
+                needed_ids: set[int] = set()
+                for c_ids, m_id in by_shot_spec.values():
+                    needed_ids.update(c_ids)
+                    needed_ids.add(m_id)
                 sampled_f32 = {
                     fi: frames_u8[fi].astype(np.float32) * (1.0 / 255.0)
                     for fi in needed_ids
@@ -1504,7 +1539,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     enabled=True,
                     timeout_s=float(args.advisor_timeout),
                     on_unavailable=str(args.advisor_on_unavailable),
-                    sampled_frame_spec=(crop_ids, mid_id),
+                    safety_strict=bool(args.advisor_safety_strict),
+                    sampled_frame_spec=by_shot_spec,
                 )
 
         if is_still:
@@ -1542,6 +1578,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 track=track,
                 advice=advice,
                 occlusion_mask=occ_mask,
+                person_mask=person_mask,
+                bg_lock_mode=bg_lock_mode_arg,
+                model_dir=model_dir_arg,
+                offline=offline_arg,
                 target_track=int(args.target_track),
                 warp_strength=float(args.strength),
                 roi_mode=str(args.roi_mode),

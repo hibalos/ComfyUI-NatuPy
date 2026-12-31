@@ -1,4 +1,4 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.2.1 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.3.0 (7 nodes)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ if __package__:
         apply_monotonic_advice,
         neutral_advice,
         query_semantic_advisor,
-        select_advisor_frame_indices,
+        select_advisor_frame_indices_by_shot,
     )
     from .natupy_comfy.composite import composite_stage2_frames
     from .natupy_comfy.physics import (
@@ -27,7 +27,7 @@ if __package__:
         simulate_from_activity,
     )
     from .natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
-    from .natupy_comfy.tracker import TrackAnalysisResult, analyze_video_track
+    from .natupy_comfy.tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
     from .natupy_comfy.warp import (
         MULTI_PERSON_MODES,
         VAE_STRIDES,
@@ -41,7 +41,7 @@ else:  # pragma: no cover - direct top-level import
         apply_monotonic_advice,
         neutral_advice,
         query_semantic_advisor,
-        select_advisor_frame_indices,
+        select_advisor_frame_indices_by_shot,
     )
     from natupy_comfy.composite import composite_stage2_frames
     from natupy_comfy.physics import (
@@ -54,7 +54,7 @@ else:  # pragma: no cover - direct top-level import
         simulate_from_activity,
     )
     from natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
-    from natupy_comfy.tracker import TrackAnalysisResult, analyze_video_track
+    from natupy_comfy.tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
     from natupy_comfy.warp import (
         MULTI_PERSON_MODES,
         VAE_STRIDES,
@@ -304,6 +304,8 @@ class NatuPyTrackAndAnalyze:
                 "chest_tilt_deg": ("FLOAT", {"default": -12.0, "min": -35.0, "max": 35.0, "step": 1.0}),
                 "render_debug": ("BOOLEAN", {"default": False}),
                 "track_all_people": ("BOOLEAN", {"default": False}),
+                "person_mask": ("MASK",),
+                "bg_lock_mode": (list(BG_LOCK_MODES), {"default": "auto"}),
             },
         }
 
@@ -324,15 +326,20 @@ class NatuPyTrackAndAnalyze:
         chest_tilt_deg: float = -12.0,
         render_debug: bool = False,
         track_all_people: bool = False,
+        person_mask: Any = None,
+        bg_lock_mode: str = "auto",
     ) -> tuple[TrackAnalysisResult, Any, Any, bool, str]:
         arr = _images_to_numpy(images)
         occ = _mask_to_numpy(occlusion_mask)
+        pmask = _mask_to_numpy(person_mask)
         res = analyze_video_track(
             arr,
             fps=fps,
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
             occlusion_mask=occ,
+            person_mask=pmask,
+            bg_lock_mode=bg_lock_mode,
             target_track=target_track,
             roi_mode=roi_mode,
             view_angle=view_angle,
@@ -392,6 +399,7 @@ class NatuPySemanticAdvisor:
                         "tooltip": "Increment to force ComfyUI cache re-evaluation without network side-effects during hashing.",
                     },
                 ),
+                "safety_strict": ("BOOLEAN", {"default": False}),
             },
         }
 
@@ -408,12 +416,13 @@ class NatuPySemanticAdvisor:
         timeout_s: float = 8.0,
         on_unavailable: str = "use_rules",
         refresh_token: int = 0,
+        safety_strict: bool = False,
     ) -> Any:
         # Pure deterministic cache fingerprint — ZERO network sockets opened during graph hashing!
         if not enabled:
             return "disabled"
         allow_remote = os.environ.get("NATUPY_ALLOW_REMOTE_ADVISOR", "").strip() == "1"
-        return (base_url, model, backend, on_unavailable, prompt, int(refresh_token), allow_remote)
+        return (base_url, model, backend, on_unavailable, prompt, int(refresh_token), allow_remote, bool(safety_strict))
 
     def advise(
         self,
@@ -427,10 +436,11 @@ class NatuPySemanticAdvisor:
         timeout_s: float = 8.0,
         on_unavailable: str = "use_rules",
         refresh_token: int = 0,
+        safety_strict: bool = False,
     ) -> tuple[AdvisorResult, str]:
         # Short-circuit BEFORE converting full video tensor to numpy!
         if not enabled:
-            res = neutral_advice("DISABLED")
+            res = neutral_advice("DISABLED", safety_strict=bool(safety_strict))
             return (res, res.to_json())
 
         minor_hit = check_minor_guard(prompt or "")
@@ -442,17 +452,21 @@ class NatuPySemanticAdvisor:
                 veto_reason=f"BLOCKED_MINOR_OR_AMBIGUOUS_AGE ({minor_hit})",
                 strength_cap=0.0,
                 cautious_occlusion=True,
+                safety_strict=bool(safety_strict),
             )
             return (res, res.to_json())
 
         if track is not None and not track.has_eligible_subject:
-            res = neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK")
+            res = neutral_advice("SKIPPED_UPSTREAM_INELIGIBLE_TRACK", safety_strict=bool(safety_strict))
             return (res, res.to_json())
 
-        # Slice ONLY the <= 5 selected frames before CPU/numpy conversion to minimize peak RAM!
+        # Slice ONLY the selected frames across ALL eligible shots before CPU/numpy conversion!
         n_frames = _batch_frame_count(images)
-        crop_ids, mid_id = select_advisor_frame_indices(n_frames, track)
-        needed = set(crop_ids) | {mid_id}
+        by_shot_spec, _ = select_advisor_frame_indices_by_shot(n_frames, track)
+        needed: set[int] = set()
+        for c_ids, m_id in by_shot_spec.values():
+            needed.update(c_ids)
+            needed.add(m_id)
         sampled_frames = {idx: _slice_single_frame_to_numpy(images, idx) for idx in needed}
 
         res = query_semantic_advisor(
@@ -465,7 +479,8 @@ class NatuPySemanticAdvisor:
             enabled=True,
             timeout_s=timeout_s,
             on_unavailable=on_unavailable,
-            sampled_frame_spec=(crop_ids, mid_id),
+            safety_strict=bool(safety_strict),
+            sampled_frame_spec=by_shot_spec,
         )
         return (res, res.to_json())
 
@@ -532,6 +547,8 @@ class NatuPyPhysicsWarpV2V:
                 "render_debug": ("BOOLEAN", {"default": False}),
                 "multi_person_mode": (list(MULTI_PERSON_MODES), {"default": "skip_if_multiple"}),
                 "per_track_volumes_json": ("STRING", {"default": "", "multiline": False}),
+                "person_mask": ("MASK",),
+                "bg_lock_mode": (list(BG_LOCK_MODES), {"default": "auto"}),
             },
         }
 
@@ -570,6 +587,8 @@ class NatuPyPhysicsWarpV2V:
         render_debug: bool = False,
         multi_person_mode: str = "skip_if_multiple",
         per_track_volumes_json: str = "",
+        person_mask: Any = None,
+        bg_lock_mode: str = "auto",
     ) -> tuple[Any, Any, Any, bool, str, str, Any, bool]:
         # Fast passthrough BEFORE touching video tensor on disabled/unconfirmed/minor-blocked paths!
         minor_hit = check_minor_guard(prompt or "")
@@ -613,6 +632,7 @@ class NatuPyPhysicsWarpV2V:
 
         arr = _images_to_numpy(images)
         occ = _mask_to_numpy(occlusion_mask)
+        pmask = _mask_to_numpy(person_mask)
         b = arr.shape[0]
 
         if b == 1:
@@ -642,6 +662,8 @@ class NatuPyPhysicsWarpV2V:
                 track=track,
                 advice=advice,
                 occlusion_mask=occ,
+                person_mask=pmask,
+                bg_lock_mode=bg_lock_mode,
                 target_track=target_track,
                 warp_strength=warp_strength,
                 thorax_scale=thorax_scale,
@@ -679,6 +701,8 @@ class NatuPyPhysicsWarpV2V:
                 pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
                 occlusion_mask=occ,
+                person_mask=pmask,
+                bg_lock_mode=bg_lock_mode,
                 target_track=target_track,
                 manual_chest_x=manual_chest_x,
                 manual_chest_y=manual_chest_y,

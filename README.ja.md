@@ -2,102 +2,41 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を ComfyUI の動画生成ワークフロー（MiniMax-H3 / `ComfyUI-Mie-Tela`・Wan・LTX・HunyuanVideo など）へ統合するカスタムノードパック（`v0.2.6`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚アーキテクチャ**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要**・OpenCV 4/5 両対応）で統合するカスタムノードパック（`v0.3.0`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
-> - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須であり、実在人物の無断加工ではなく AI 生成・CG・アニメキャラクター用途に限定されます。
-> - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` の LLM 出力再検査を含む）と `NatuPyPhysicsWarpV2V` の双方で共通ガード `check_minor_guard` を実行し、18 歳未満の数字／英語スペル年齢・ハイフン付き学校表現・成人語併記時の混合未成年語を強制ブロックします。
+> - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須です。
+> - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` 出力再検査含む）と `NatuPyPhysicsWarpV2V` の双方で `check_minor_guard` を強制実行します。
 > - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品性能の根拠には使用できません。
 
 ---
 
-## v0.2 アーキテクチャ（デフォルト純 2.5D ワープ ＋ 損傷時のみ遅延 Stage-2 修復）
+## v0.3.0 4 層アーキテクチャ（Haar / LBP / HOG / GrabCut を完全撤去）
 
-1. **ショット分割・両側シミュレーション・高速正規化 TPS ワープ**：
-   - `NatuPyTrackAndAnalyze` がカット境界を自動分割（カット跨ぎゼロ）、`view_angle` 指定に依存しない視点非依存の検出・追従・検出器間調停（`person_count`／選択 ID の完全不変）、複数人物時のフェイルクローズド判定、実写顔（Haar）・アニメ／イラスト顔（同梱 MIT `lbpcascade_animeface.xml`）・全身（HOG）・茶髪／ポニーテール分離付き肌領域フォールバックの自動検出、基準パッチ＋ロスト時ゼロワープ安全装置付きの手動 ROI 追従、背景パンに影響されない前景 2 コマ／3 コマ／混在ケイデンス検出、パララックス外れ値・横パン減衰付きカメラ補償 3D 胸郭ドライブ、連続 `yaw(t)`、腕上げガード、SNR ゲート付き既存揺れ観測、遮蔽マスクを出力します。
-   - `NatuPyPhysicsWarpV2V` は **`side="L"` と `side="R"` の両側**をショット毎に独立シミュレーションし、リミテッドアニメの保持フレームでは局所変位場を再利用しつつ現在フレームの背景・遮蔽・安全ゲートと合成します（パン背景は 24 fps 滑らか）。自動モードと **`roi_mode="manual"` の双方**で GrabCut 背景ロック（`bg_lock`）を適用し（手動モードは `f=0` アンカーを完全保持、`view_angle="auto"` 既定は `"front"`）、事前計算した正規化 TPS 基底＋ **`det J >= 0.2` ヤコビアン反転ガード**＋残差デジューム＋静止デッドバンドを適用します。
-2. **損傷駆動の遅延（Lazy）Stage-2 合成（`NatuPyCompositeStage2`）**：
-   - `needs_stage2` は固定ピクセル閾値ではなく、**実際のワープ損傷**（`det J` クランプ発生・遮蔽解除ホール面積 `> 4%`・横顔シルエット破綻・静止画キャンバス `B == 1`）時のみ `True` になります。
-   - `NatuPyCompositeStage2` は ComfyUI の `check_lazy_status` により `needs_stage2=False` 時は Stage-2 V2V 枝を実行せずスキップします。実行時はマスク外縁リングの低周波色合わせ後に `1x` 等倍合成し、背景・遮蔽物を一切汚しません。（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください。）
-3. **任意のゼロ VRAM セマンティックアドバイザー（`NatuPySemanticAdvisor`）**：
-   - 標準ライブラリ `urllib.request` のみで動作（依存追加ゼロ・重み同梱ゼロ・リダイレクト/プロキシ無効・1 MiB 応答上限・既定は `127.0.0.1` ループバック限定、トークン等はサーバー側環境変数 `NATUPY_ADVISOR_API_KEY` / `NATUPY_ALLOW_REMOTE_ADVISOR=1` 経由）。
-   - **単調拒否（`final = min(rules, advice)`）** のみ許可：鎧／厚手コート・非生物・低閾値安全拒否を衣服判定より先に独立評価して保持し、衣服可動域の縮小（`sports` / `bra` / `bikini` のみ、`none` は決して推定しない）、接触遮蔽時の慎重フェード切替のみ行い、未起動時はルール結果へ無劣化フォールバックします。
+1. **Layer 1 — 知覚 (`natupy_comfy/perception/`)**：
+   - **自動キャッシュ Pure-CPU ONNX (`OnnxCpuBackend`, 合計 `31.77 MB`, Apache-2.0)**：
+     - 検出：`YOLOX-nano`（HumanArt+COCO, `3.72 MB`, SHA-256 検証）
+     - 姿勢：`RTMPose-s`（Body7 `256×192` SimCC COCO-17, `21.89 MB`, SHA-256 検証）
+     - 人物マスク：**Person-ROI クロップ `PP-HumanSegV2-Lite FP32`**（`6.16 MB`, `192×192`, `1.45×` 拡張枠＋中心連結成分抽出で遠景誤検出ゼロ）
+     - 初回利用時に HTTPS 経由で `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models` へアトミック保存・SHA-256 検証し、`NATUPY_OFFLINE=1` / `--offline` では通信を一切行いません。Layer 1 終了直後に全 ONNX セッションを明示解放します。
+   - **ComfyUI 外部 Pose/Mask ゼロダウンロード直結パス (`ExternalPassthroughBackend`)**：
+     - `pose_keypoints` / `pose_keypoints_json`（COCO-17 / OpenPose-18 / Body-25 / WholeBody-133）接続時は YOLOX と RTMPose を完全にスキップします。
+     - さらに外部 `person_mask`（`MASK`）を接続（または `bg_lock_mode="external_only"` / `"off"`）すると、**`onnxruntime` の import すら行わず完全ゼロダウンロード**で動作します。
+   - **手動 ROI (`ManualPerceptionBackend`)**：基準アンカー付きマルチパッチ追従（マルチスケールズーム・FB チェック・ロスト時ラッチ）を維持し、任意の ROI `PP-HumanSegV2-Lite` マットに対応します。
+2. **Layer 2 — 時系列・運動学・ケイデンス (`natupy_comfy/temporal/`)**：
+   - ショット分割 (`shots.py`)、視点非依存 1 対 1 トラックレット結合＋3 フレーム持続フィルタ (`tracklet.py`)、境界安全 `ppm(t)`（`hip_conf >= 0.45` かつ `hip_y <= 0.92 * H`）・連続 `yaw(t)`・**肩反転による真の 180° 背面抑制**・腕上げ `w_pose` (`kinematics.py`)、RANSAC カメラ補償 (`camera.py`)、前景 2/3 コマ保持検出 (`cadence.py`)、実 COCO-17 肘/手首カプセル遮蔽 (`occlusion.py`)、6 トリガー低信頼ゼロ減衰ステートマシン (`fail_closed.py`, `τ_down=4f`, `τ_up=6f`, `<0.02 -> 0.0`)。
+3. **Layer 3 — 物理 (`natupy_comfy/physics.py`)**：両側 (`L`/`R`) ベクトル化 NatuPy FEM ステッパー（変更なし）。
+4. **Layer 4 — ワープ＆合成 (`natupy_comfy/warp/` + `composite.py`)**：
+   - 正規化 TPS (`tps.py`)、`AlphaROI` 直接入力の決定的 `distanceTransform` `bg_lock`（**GrabCut / YCrCb 肌色救済 / GMM / RNG ゼロ**、マット崩壊時は無マスクワープせずスキップ）(`bg_lock.py`)、IEEE-754 + float64 4 隅 `det J >= 0.20` ガード (`jacobian.py`)、ハイブリッド遮蔽リマップ＋保持フレーム再利用 (`render.py`)、`AlphaROI` ＋ Telea 静止画キャンバス (`still.py`)、遅延 1× Stage-2 合成 (`composite.py`)。
 
----
-
-## 同梱 7 ノード（カテゴリ：`NatuPy/Physics`）
-
-- **`NatuPySimulate`**：両側（`L`＋`R`）対応の NatuPy `mL` 物理シミュレーター（`0.0〜984.55 mL`、`0〜100 mL` は `100 mL` 基準の線形補間）。
-- **`NatuPyPromptGateAndInject`**：日英自動判定ゲート（共通未成年ガード＋`0 mL` 素通り＋任意 `allow_male_subjects` 成人男性大胸筋ユーモア描写＋LLM 出力再検査）＋生数値ゼロの映像言語翻訳。
-- **`NatuPyTrackAndAnalyze`**：ショット分割・`#0/#1` 番号ラベル付き複数人物保護（任意 `track_all_people=True`）・カメラ補償・連続 `yaw`・既存揺れ観測・遮蔽マスク解析。
-- **`NatuPySemanticAdvisor`**：任意の外付け軽量 VLM/LLM アドバイザー（`d1-2B` `/v1/systemone`・OpenAI 互換 `/v1/chat/completions`・`auto`）。
-- **`NatuPyPhysicsWarpV2V`**：両側正規化 TPS ワープ（`0.0〜984.55 mL`）、`det J >= 0.2` ガード、ハイブリッド遮蔽リマップ、任意 `multi_person_mode="all_confirmed_adults"`＋人物別 `per_track_volumes_json`（例 `{"0": 0, "1": 635}`）、`bust_mask`＋`latent_mask`・`needs_stage2` 出力。
-- **`NatuPyCompositeStage2`**：ComfyUI Lazy 対応の `1x` Stage-2 色合わせ合成ノード。
-- **`NatuPyMotionPreview`**：Pure-OpenCV 3 段波形プレビュー描画ノード。
-
----
-
-## ノード接続ガイド（ComfyUI 実画面スクショ）
-
-`examples/` 配下のワークフロー JSON は、そのまま ComfyUI のキャンバスへドラッグ＆ドロップして読み込めます。実行前に `confirm_adult_character`（および `NatuPyPhysicsWarpV2V` の `confirm_generated_or_cg`）を成人 AI／CG 映像の確認後に `true` へ切り替えてください。
-
-### 1. 基本構成：動画・アニメ自動追従ワープ ＋ 遅延 Stage-2 合成（推奨）
-- **JSON**: [examples/workflow_02_self_refine_v2v.json](examples/workflow_02_self_refine_v2v.json)
-- **接続手順**:
-  1. 左端の `IMAGE` Reroute へ、動画フレーム（VHS `LoadVideo` や T2V の `VAEDecode` 出力）または静止画（`LoadImage`）を接続し、**`NatuPyTrackAndAnalyze.images`** と **`NatuPyPhysicsWarpV2V.images`** の両方へ分岐します。
-  2. `NatuPyTrackAndAnalyze.track` → `NatuPyPhysicsWarpV2V.track`（実写顔・アニメ顔・全身・遮蔽・カメラ移動を自動解析）。
-  3. 任意で `NatuPyPromptGateAndInject` の `prompt` → `NatuPyPhysicsWarpV2V.prompt`、`applied` → `enable_gate` を接続するとプロンプト側からも自動ゲート連動します。
-  4. `NatuPyPhysicsWarpV2V` の `images` / `bust_mask` / `needs_stage2` → `NatuPyCompositeStage2` の `base_images` / `composite_mask` / `needs_stage2` → `PreviewImage`（または動画保存ノード）へ接続します。
-  5. **通常は `stage2_images` 未接続のまま（純 2.5D 高速モード）で完結**します。Stage-2 V2V サンプラーを繋ぐ場合のみ `latent_mask` をサンプラーへ渡し、その出力を `stage2_images` へ接続してください（※遅延 Stage-2 枝に直接 `PreviewImage` を繋がないでください）。
-
-![ComfyUI 標準 V2V ノード接続例（workflow_02）](docs/workflow_02_v2v_connection.png)
-
-### 2. プロンプト自動強化 ＋ 両側波形プレビュー
-- **JSON**: [examples/workflow_01_gated_prompt_physics.json](examples/workflow_01_gated_prompt_physics.json)
-- **接続手順**:
-  - 上段：`NatuPyPromptGateAndInject.prompt`（`STRING`）をお使いの T2V／V2V テキストエンコーダーへ接続（日英自動判定・生数値ゼロの映像表現へ変換）。
-  - 下段：`NatuPySimulate.motion` → `NatuPyMotionPreview.motion` → `PreviewImage` で指定 `mL`・衣装条件の物理応答波形を事前確認できます。
-
-![ComfyUI プロンプト連携・波形プレビュー接続例（workflow_01）](docs/workflow_01_prompt_preview.png)
-
-### 3. 任意オプション：ゼロ VRAM CPU アドバイザー（`d1-2B`）連携
-- **JSON**: [examples/workflow_03_semantic_advisor_d1.json](examples/workflow_03_semantic_advisor_d1.json)
-- **接続手順**:
-  - `IMAGE` を `NatuPyTrackAndAnalyze`・`NatuPySemanticAdvisor`・`NatuPyPhysicsWarpV2V` の 3 ノードへ分岐し、`NatuPyTrackAndAnalyze.track` を `NatuPySemanticAdvisor.track` と `NatuPyPhysicsWarpV2V.track` へ、`NatuPySemanticAdvisor.advice` を `NatuPyPhysicsWarpV2V.advice` へ接続します（未起動時は `use_rules` で無劣化フォールバック）。
-
-![ComfyUI 任意 CPU アドバイザー連携例（workflow_03）](docs/workflow_03_semantic_advisor.png)
+### 任意・マルチショット セマンティックアドバイザー (`natupy_comfy/advisor.py`)
+- 既定 `enabled=False`（通信ゼロ）。有効化時は**全対象ショットを検査**します（最大 `max_shots_budget=16`）。
+- いずれか 1 ショットでも `possible_under_18` が閾値（既定 `0.20`、`safety_strict=True` 時 `0.10`）を超えた場合は**動画全体をハード Veto**。鎧／非生物／衣装上限／遮蔽慎重フラグはショット単位で独立適用されます。
+- **`safety_strict=True`（`--advisor-safety-strict`）**：接続エラー・タイムアウト・不正 JSON・予算超過の未検査ショットが存在する場合に全ショットをフェイルクローズド停止し、`garment_support=="uncertain"` を慎重遮蔽扱いします。
 
 ---
 
-## 実動画パターンの検証結果（`v0.2.1`・全 8 パターン）
-
-`pip install -r requirements.txt`（`opencv-python 4.x`）の標準構成・外部ポーズ JSON なし・CPU のみで、`960x544`（`24 fps`・124 フレーム）の多様な実生成動画を検証済みです。全パターンで **4 隅ピクセル `det J >= 0.20`（画素反転ゼロ）** と **マスク外差分 `0.0000`** を満たしています（Haar / HOG が同梱されない Debian 版 OpenCV や OpenCV 5.0 環境では自動でフォールバック追従します）。
-
-### 1. `0.0 → 984.55 mL` 連続スイープ（横向き縄跳び・胸部拡大）
-- **`0 mL`（`residual` 既定）**：元動画の既存揺れを逆位相で抑制（制振、`per_track_volumes_json` 内でも同様）。
-- **`0 mL`（`additive`）**：完全ビット同一素通り（`per_track_volumes_json` で特定人物を完全無変化にする用途向け）。
-- **`100 → 984.55 mL`（`none`）**：4 隅 `det J >= 0.20` と `outside_mask = 0.0000` を保ったまま、実効ピーク変位 `eff`（`0.0 → 3.4 → 13.0 → 30.4 → 37.4 → 38.8 px`）と胸部 ROI の `p95` 差分（`0.0 → 6.4 → 14.6 → 28.3 → 29.6 → 35.4`）が全領域で単調増加します。
-
-![0〜984.55 mL 横向き胸部拡大スイープ](docs/verification_0_to_985ml_sweep.png)
-
-### 2. 多様パターン検証マトリクス
-
-| パターン | 検出・ゲート（`opencv-python 4.x`） | 検証された挙動 | マスク外差分 |
-|---|---|---|---:|
-| **P1: 正面ジョギング（移動カメラ）** | `opencv_haar`（正面） | 両側 L+R 独立ワープ（`400 → 744 mL` 単調増加）、RANSAC カメラ補償 | `0.0000` |
-| **P2: 静止立ち姿** | `opencv_haar`（正面） | 静止デッドバンドで既定 `bra` `residual` を自動スキップ（完全ビット同一素通り） | `0.0000` |
-| **P3: 手が胸元を横切る遮蔽** | `opencv_haar`＋DIS オクルージョン | 胸前の腕を自動赤マスクで保護、腕が開くと滑らかに再開 | `0.0000` |
-| **P4: 正面 → 180° 背面 → 正面** | `opencv_haar`＋HOG ブリッジ＋顔向き判定 | ドリフトなし追従＋顔肌連続性による背面区間の `w_yaw → 0.0` ベストエフォート減衰（逆光の明るい髪等で一部残存するため、完全な背面無効化には DWPose 等のポーズ入力推奨） | `0.0000` |
-| **P5: 実動画 2 人同時** | `opencv_haar`（`ppl=2`） | 既定は `#0/#1` ラベル表示＋安全スキップ／`all_confirmed_adults` で `#0=0mL`（`additive` 無変化）・`#1=744mL` の個別適用 | `0.0000` |
-| **P6: 成人男性大胸筋ユーモア版** | `allow_male_subjects=True`（`opencv_haar` 横向き） | 既定は男性単体スキップ／明示 ON で大胸筋ユーモア描写＋横向きワープ（未成年ガードは変わらず厳格） | `0.0000` |
-| **P7: シーンカット混在（3 カット）** | `detect_shot_cuts`（`shots=3`） | カット跨ぎゼロ：非人物（`0.0000`）→ 正面ジョグ（適用）→ 静止（`0.0000`） | `0.0000` |
-| **P8: 非人物動画** | 自動ゲート（`ppl=0`） | 安全スキップ（完全ビット同一） | `0.0000` |
-
-![多様 6 パターン検証マトリクス](docs/verification_patterns_matrix.png)
-
----
-
-## インストールと任意の CPU `d1-2B` 連携
+## インストール・オフライン運用・CLI
 
 ```bash
 cd ComfyUI/custom_nodes
@@ -106,49 +45,29 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-### スタンドアロン CLI（ComfyUI・PyTorch 不要）
-物理計算・追従・安全ゲート・ワープ本体は ComfyUI にも PyTorch にも依存せず CPU 単体で動作します。`pip install -e .`（または `python -m natupy_comfy.cli`）で、既存 MP4 動画や静止画をターミナルからそのまま処理できます（`ffmpeg` がある環境では音声も無劣化コピーされます）：
+キャッシュ探索順：`--model-dir` / `model_dir` → `$NATUPY_MODEL_DIR` → `$XDG_CACHE_HOME/natupy/models` → `~/.cache/natupy/models`。オフライン時は `NATUPY_OFFLINE=1` または `--offline` を指定してください。
 
 ```bash
-# 1. 事前確認のみ（#0/#1 ラベル・検出人数・向きの確認、ワープなし）
-natupy-warp input.mp4 --inspect --debug-out inspect.mp4 --print-json
-
-# 2. 動画への物理ワープ適用（補助線・ヒートマップ・同期波形付き検証動画も同時出力）
+# 1 コマンド Pure-CPU CLI（初回のみ 31.77 MB Apache-2.0 ONNX を自動キャッシュ）
 natupy-warp input.mp4 -o output.mp4 --guide-out verify.mp4 \
   --volume 534.21 --condition none --warp-mode additive \
   --confirm-adult --confirm-cg
 
-# 3. 2 人同時の個別 mL 指定（#0 は additive 0 mL 無変化、#1 のみ 743.54 mL 適用）
-natupy-warp two_adults.mp4 -o output.mp4 \
-  --multi-person all_confirmed_adults \
-  --per-track-volumes '{"0": 0, "1": {"volume_ml": 743.54, "condition": "none"}}' \
-  --warp-mode additive --confirm-adult --confirm-cg
+# 外部 pose + person_mask による完全オフライン・ゼロダウンロード実行
+natupy-warp input.mp4 -o output.mp4 \
+  --pose-json pose.json --person-mask person_matte.mp4 --offline \
+  --volume 400 --condition bra --confirm-adult --confirm-cg
 
-# 4. 静止画 1 枚から物理揺れ MP4 を生成
-natupy-warp character.png -o bounce.mp4 --volume 400 --condition bra \
-  --activity jump_rope --frames 48 --fps 24 --confirm-adult --confirm-cg
-
-# 5. プロンプト変換のみ（動画不要）
-natupy-warp --prompt-only --prompt "体育館で縄跳びをする20代の女性、横向き固定カメラ。" \
-  --volume 534 --condition none --confirm-adult
+# マルチショットアドバイザー（厳格フェイルクローズド）
+natupy-warp input.mp4 -o output.mp4 \
+  --advisor-url http://127.0.0.1:8080 --advisor-safety-strict \
+  --volume 400 --condition bra --confirm-adult --confirm-cg
 ```
-
-- CLI でも ComfyUI ノードと完全に同一の安全設計（`--confirm-adult`・`--confirm-cg` 必須、日英ハード未成年ガード、入力ファイル上書き拒否、任意 `--advisor-url` は既定 loopback 限定）を強制します。
-
-**通常利用では `d1-2B` などの外部モデルは不要です**（`workflow_01`・`workflow_02` および上記すべての検証結果は CPU 単体・外部モデルなしで動作します）。鎧・厚手コート・マネキン／銅像・胸元の静止接触遮蔽・スポブラ等の過剰揺れ抑制・画像側での未成年疑い Veto といった**特殊エッジケースの追加安全ブレーキ**を有効にしたい場合のみ、任意で `NatuPySemanticAdvisor` に **`LiquidAI/d1-2B`** を CPU のみ（動画生成用 GPU VRAM 消費ゼロ）で接続してください：
-```bash
-llama-server -hf LiquidAI/d1-2B-GGUF:Q8_0 \
-  -ngl 0 --no-mmproj-offload -b 8192 -ub 8192 --host 127.0.0.1 --port 8080
-```
-- より軽量な `:Q4_K_M` 量子化や、既存のローカル VLM（Ollama / LM Studio の `Qwen3-VL-2B` 等、`backend="chat_json"` または `"auto"`）でも接続できます。
-- サーバー側環境変数（ワークフロー JSON へ秘匿鍵を保存しません）：`NATUPY_ADVISOR_API_KEY`・`NATUPY_LLM_API_KEY`・`NATUPY_ALLOW_REMOTE_ADVISOR=1`・`NATUPY_ALLOW_REMOTE_LLM=1`・`NATUPY_ADVISOR_ALLOWED_ORIGINS`・`NATUPY_LLM_ALLOWED_ORIGINS`（非ループバックへ認証ヘッダを送る場合は明示的なオリジン許可リストが必要）。
-- **外部モデルライセンス注記**：`LiquidAI/d1-2B` 等の重みは本リポジトリには同梱・自動ダウンロードされません。別途ご利用の際は **LFM Open License v1.0** の条件をご確認ください。
-- 作例ワークフローは `examples/` 配下に 3 本（プロンプト連携・標準 Track→Warp→Lazy Stage-2・`d1-2B` アドバイザー連携）同梱しています。
 
 ---
 
 ## ライセンス・謝辞
 
 - **ComfyUI-NatuPy**：[MIT License](LICENSE)
-- **NatuPy 本体**：[MIT License](https://github.com/mino-minomushi/NatuPy/blob/main/LICENSE)（`Copyright (c) 2026 るー (@ru__ru__ru__ru)`）。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
-- **同梱 `lbpcascade_animeface.xml`**：[MIT License](http://anime.udp.jp/data/lbpcascade_animeface.xml)（`Copyright (C) 2011 by nagadomi@nurs.or.jp`）。詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
+- **NatuPy 本体**：[MIT License](https://github.com/mino-minomushi/NatuPy/blob/main/LICENSE)（`Copyright (c) 2026 るー (@ru__ru__ru__ru)`）
+- **自動キャッシュ ONNX モデル**（リポジトリ非同梱・Apache-2.0）：`YOLOX-nano HumanArt` / `RTMPose-s Body7` / `PP-HumanSegV2-Lite FP32`。データセット注記を含む詳細は [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) を参照してください。
