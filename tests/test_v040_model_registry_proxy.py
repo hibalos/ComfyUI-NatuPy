@@ -594,3 +594,236 @@ def test_ensure_model_end_to_end_proxy_sha256_verification(
     assert model_path.read_bytes() == payload
     ok, reason = reg.verify_model_file(model_path, spec)
     assert ok is True and reason == "ok"
+
+
+def test_resolve_https_proxy_rejects_https_and_socks_schemes_accepts_http_and_bare(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Opus P3: _resolve_https_proxy rejects https:// & socks5:// proxy schemes; accepts http:// and bare host:port."""
+    url = "https://huggingface.co/Tau-J/RTMPose/resolve/main/model.onnx"
+
+    for bad_proxy in (
+        "https://proxy.corp:8443",
+        "HTTPS://proxy.corp:8443",
+        "socks5://proxy.corp:1080",
+        "socks5h://proxy.corp:1080",
+        "ftp://proxy.corp:21",
+        "http:///missing-host",
+    ):
+        monkeypatch.setattr(urllib.request, "getproxies", lambda _p=bad_proxy: {"https": _p})
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._resolve_https_proxy(url)
+
+    for good_proxy in (
+        "http://proxy.corp:8080",
+        "http://alice:s3cr3t@proxy.corp:3128",
+        "proxy.corp:8080",
+    ):
+        monkeypatch.setattr(urllib.request, "getproxies", lambda _p=good_proxy: {"https": _p})
+        assert reg._resolve_https_proxy(url) == good_proxy
+
+
+def test_validate_https_url_rejects_non_canonical_ipv4_literals_all_modes(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P2: Reject decimal/hex/octal/shorthand IPv4 literals in direct, HTTPS_PROXY, ALLOW_PROXY_DNS, and redirect modes."""
+    non_canonical_urls = (
+        "https://2130706433/m.onnx",   # decimal 127.0.0.1
+        "https://0x7f000001/m.onnx",   # hex 127.0.0.1
+        "https://0177.0.0.1/m.onnx",   # octal 127.0.0.1
+        "https://127.1/m.onnx",        # shorthand 127.0.0.1
+        "https://2852039166/m.onnx",   # decimal 169.254.169.254
+    )
+    dst = tmp_path / "blocked_ipv4.onnx"
+
+    # Canonical public IPv4 remains accepted syntactically
+    assert reg._validate_https_url("https://93.184.216.34/m.onnx") == ("93.184.216.34", 443)
+
+    monkeypatch.setattr(
+        urllib.request,
+        "build_opener",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("build_opener must not run on non-canonical IPv4")),
+    )
+
+    # 1) Direct mode
+    for bad_u in non_canonical_urls:
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._validate_https_url(bad_u)
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._download_https_to_path(bad_u, dst)
+
+    # 2) Explicit HTTPS_PROXY mode
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp:8080")
+    for bad_u in non_canonical_urls:
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._resolve_https_proxy(bad_u)
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._download_https_to_path(bad_u, dst)
+    monkeypatch.delenv("HTTPS_PROXY")
+
+    # 3) NATUPY_ALLOW_PROXY_DNS=1 mode
+    monkeypatch.setenv("NATUPY_ALLOW_PROXY_DNS", "1")
+    for bad_u in non_canonical_urls:
+        with pytest.raises(reg.ModelUnavailableError):
+            reg._download_https_to_path(bad_u, dst)
+    monkeypatch.delenv("NATUPY_ALLOW_PROXY_DNS")
+
+    # 4) Redirect modes (direct and proxy-routed)
+    req0 = urllib.request.Request("https://huggingface.co/model.onnx")
+    for resolve_dns, enforce_bypass in ((True, False), (False, False), (False, True)):
+        for bad_u in non_canonical_urls:
+            redir = reg._SafeHttpsRedirectHandler(
+                reg.MAX_REDIRECTS,
+                resolve_dns=resolve_dns,
+                enforce_proxy_bypass_dns=enforce_bypass,
+            )
+            with pytest.raises(reg.ModelUnavailableError):
+                redir.redirect_request(req0, None, 302, "Found", {}, bad_u)
+
+
+def test_no_proxy_port_specific_implicit_443_redirect_hop_bypasses_proxy(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P2: NO_PROXY=cdn.example:443 bypasses proxy on implicit-port https://cdn.example/model.onnx redirect hop,
+    enforcing _ensure_public_ip when not allow_proxy_dns and connecting directly without tunnel or Proxy-Authorization."""
+    monkeypatch.setenv("HTTPS_PROXY", "http://alice:s3cr3t@proxy.corp:8080")
+    monkeypatch.setenv("NO_PROXY", "cdn.example:443")
+
+    # 1) Redirect validation enforces _ensure_public_ip when not allow_proxy_dns
+    req0 = urllib.request.Request("https://huggingface.co/model.onnx")
+    for private_ip in ("10.0.0.5", "198.18.0.1"):
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, _ip=private_ip, **_k: _fake_addrinfo(_ip))
+        redir = reg._SafeHttpsRedirectHandler(reg.MAX_REDIRECTS, resolve_dns=False, enforce_proxy_bypass_dns=True)
+        with pytest.raises(reg.ModelUnavailableError, match="Refusing non-global destination IP"):
+            redir.redirect_request(req0, None, 302, "Found", {}, "https://cdn.example/model.onnx")
+
+    # 2) Full opener execution across 302 redirect: hop 1 tunnels via proxy; hop 2 connects directly via pinned handler
+    events: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, status: int, body: bytes, location: str | None = None) -> None:
+            self.status = status
+            self.code = status
+            self.reason = "Found" if status == 302 else "OK"
+            self._buf = io.BytesIO(body)
+            self.headers = http.client.HTTPMessage()
+            if location is not None:
+                self.headers["Location"] = location
+            self.msg = self.headers
+            self.url = ""
+
+        def info(self) -> http.client.HTTPMessage:
+            return self.headers
+
+        def geturl(self) -> str:
+            return self.url
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def close(self) -> None:
+            return None
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_exc: object) -> bool:
+            self.close()
+            return False
+
+    def _make_conn_cls(kind: str):
+        class _Conn:
+            debuglevel = 0
+
+            def __init__(self, host: str, timeout: float = 0.0, *, context: ssl.SSLContext | None = None) -> None:
+                self._rec: dict[str, Any] = {
+                    "kind": kind,
+                    "host": host,
+                    "tunnel_host": None,
+                    "tunnel_port": None,
+                    "tunnel_headers": {},
+                    "headers": {},
+                    "selector": "",
+                }
+                self.sock = None
+
+            def set_debuglevel(self, _lvl: int) -> None:
+                return None
+
+            def set_tunnel(self, host: str, port: int | None = None, headers: dict[str, str] | None = None) -> None:
+                self._rec["tunnel_host"] = host
+                self._rec["tunnel_port"] = port
+                self._rec["tunnel_headers"] = dict(headers or {})
+
+            def request(self, method: str, selector: str, body: Any, headers: dict[str, str], **_k: Any) -> None:
+                self._rec["method"] = method
+                self._rec["selector"] = selector
+                self._rec["headers"] = dict(headers)
+                events.append(self._rec)
+
+            def getresponse(self) -> _FakeResp:
+                if self._rec["tunnel_host"] == "huggingface.co":
+                    return _FakeResp(302, b"", location="https://cdn.example/model.onnx")
+                return _FakeResp(200, b"direct-cdn-payload")
+
+            def close(self) -> None:
+                return None
+
+        return _Conn
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("93.184.216.34"))
+    with monkeypatch.context() as mp:
+        mp.setattr(http.client, "HTTPSConnection", _make_conn_cls("proxy_https"))
+        mp.setattr(reg, "_PinnedPublicHTTPSConnection", _make_conn_cls("pinned_direct"))
+        dst = tmp_path / "redirect_bypass_strict.onnx"
+        reg._download_https_to_path("https://huggingface.co/model.onnx", dst)
+        assert dst.read_bytes() == b"direct-cdn-payload"
+
+    assert len(events) == 2, f"Expected 2 HTTP hops, got {events!r}"
+    hop1, hop2 = events
+    assert hop1["kind"] == "proxy_https"
+    assert hop1["host"] == "proxy.corp:8080"
+    assert hop1["tunnel_host"] == "huggingface.co"
+    assert "Proxy-Authorization" in hop1["tunnel_headers"]
+    assert all(k.lower() != "proxy-authorization" for k in hop1["headers"])
+
+    assert hop2["kind"] == "pinned_direct"
+    assert hop2["host"] == "cdn.example"
+    assert hop2["tunnel_host"] is None
+    assert hop2["tunnel_headers"] == {}
+    assert all(k.lower() != "proxy-authorization" for k in hop2["headers"])
+
+    # 3) With NATUPY_ALLOW_PROXY_DNS=1, hop 2 STILL bypasses proxy (no tunnel, no Proxy-Authorization)
+    events.clear()
+    monkeypatch.setenv("NATUPY_ALLOW_PROXY_DNS", "1")
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("198.18.0.1"))
+    with monkeypatch.context() as mp:
+        mp.setattr(http.client, "HTTPSConnection", _make_conn_cls("https_direct_or_proxy"))
+        dst_allow = tmp_path / "redirect_bypass_allow_dns.onnx"
+        reg._download_https_to_path("https://huggingface.co/model.onnx", dst_allow)
+        assert dst_allow.read_bytes() == b"direct-cdn-payload"
+
+    assert len(events) == 2
+    assert events[0]["host"] == "proxy.corp:8080" and events[0]["tunnel_host"] == "huggingface.co"
+    assert events[1]["host"] == "cdn.example"
+    assert events[1]["tunnel_host"] is None
+    assert events[1]["tunnel_headers"] == {}
+    assert all(k.lower() != "proxy-authorization" for k in events[1]["headers"])
+
+
+def test_cli_warp_mode_help_describes_zero_ml_passthrough() -> None:
+    """Astra P3: CLI --warp-mode help accurately states 0 mL is a passthrough (no '0 mL dampens')."""
+    from natupy_comfy.cli import build_arg_parser
+
+    parser = build_arg_parser()
+    full_help = parser.format_help()
+    assert "0 mL dampens" not in full_help
+    assert "0 ml dampens" not in full_help.lower()
+
+    warp_mode_actions = [a for a in parser._actions if "--warp-mode" in a.option_strings]
+    assert len(warp_mode_actions) == 1
+    wm_help = warp_mode_actions[0].help or ""
+    assert "0 mL dampens" not in wm_help
+    assert "0 mL" in wm_help and "passthrough" in wm_help.lower()

@@ -1363,7 +1363,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--prompt-only", action="store_true", help="Run prompt gate + NatuPy prose translation only (no input file needed).")
 
     # Core physics & garment parameters
-    p.add_argument("--volume", "--ml", dest="volume_ml", type=float, default=400.0, help="Bust volume in mL (0.0 to 984.55; default: 400.0).")
+    p.add_argument("--volume", "--ml", dest="volume_ml", type=float, default=400.0, help="Bust volume in mL (0.0 to 984.55; 0.0 is a bit-identical passthrough; default: 400.0).")
     p.add_argument(
         "--condition",
         choices=("auto", *CONDITIONS),
@@ -1376,7 +1376,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Activity preset for still-image or --prompt-only mode (default: auto).",
     )
-    p.add_argument("--warp-mode", choices=WARP_MODES, default="residual", help="residual (dampens/replaces Stage-1 bounce; 0 mL dampens) or additive (default: residual).")
+    p.add_argument("--warp-mode", choices=WARP_MODES, default="residual", help="residual (subtracts/replaces Stage-1 bounce when volume > 0 mL) or additive; 0 mL is always a bit-identical passthrough (default: residual).")
     p.add_argument("--volume-mode", choices=("interpolate", "strict"), default="interpolate", help="Interpolate arbitrary mL or require exact NatuPy buckets (default: interpolate).")
     p.add_argument("--strength", type=float, default=1.0, help="Warp displacement strength multiplier (default: 1.0).")
     p.add_argument("--softness", type=float, default=1.0, help="Tissue softness multiplier (default: 1.0).")

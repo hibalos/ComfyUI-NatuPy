@@ -280,8 +280,10 @@ def _project_side_geometry(
     L_n3 = float(np.clip(float(np.dot(x_n3 - p_hinge, e_out)), 60.0, 180.0))
 
     # Pure 3D back-face outward-normal visibility (zero yaw thresholds).
+    # A protruding 3D breast hemisphere extends ~20 deg medially beyond the ribcage chord normal e_out,
+    # so its true grazing horizon is n_out_w ≈ -0.34 (-sin 20 deg).
     n_out_w = float((M @ e_out)[2])
-    vis_3d = float(_smootherstep(n_out_w, 0.02, 0.28))
+    vis_3d = float(_smootherstep(n_out_w, -0.34, 0.02))
 
     # Hinge kinematics lever arms (r_out, r_up) relative to p_hinge with smooth asymmetric upper/lower swing.
     r_out = (

@@ -13,7 +13,7 @@ from .clean_plate import (
     build_eroded_pull_push_plate,
     resolve_clean_plate_roi,
 )
-from .jacobian import _clamp_pixel_det_j_roi_with_status
+from .jacobian import _clamp_pixel_det_j_roi_with_status, compute_pixel_det_j_min
 from .tps import (
     _ELLIPSE_5X5,
     _get_ellipse_kernel,
@@ -352,6 +352,149 @@ def _sample_svf_field_to_roi(
     return (x0, y0, x1, y1, dx_roi, dy_roi, support_roi, latent_roi)
 
 
+def _soft_cap_outward_1d(
+    v: np.ndarray,
+    dist_1d: np.ndarray,
+    *,
+    alpha: float = 0.72,
+    s0: float = 0.50,
+) -> np.ndarray:
+    """C^2 soft-saturation bounding outward displacement v > 0 strictly below alpha * dist_1d.
+
+    Exact identity wherever v <= s0 * alpha * dist_1d; vanishes smoothly to 0 at dist_1d == 0
+    so remap coordinates stay inside frame boundaries with d(coord - v)/dcoord >= 1 - alpha.
+    """
+    lim = dist_1d * np.float32(alpha)
+    knee = lim * np.float32(s0)
+    exceed = v > knee
+    if not bool(exceed.any()):
+        return v
+    m = lim * np.float32(1.0 - s0)
+    r = np.maximum(v - knee, np.float32(0.0))
+    capped = knee + (m * r) / np.maximum(np.hypot(m, r), np.float32(1e-12))
+    return np.where(exceed, capped, v).astype(np.float32, copy=False)
+
+
+def _apply_frame_border_guard(
+    dx_roi: np.ndarray,
+    dy_roi: np.ndarray,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    frame_w: int,
+    frame_h: int,
+    *,
+    alpha: float = 0.72,
+    s0: float = 0.50,
+) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Smoothly bound outward displacements near full-frame borders (zero-overhead no-op on interior ROIs)."""
+    if dx_roi.size == 0 or dy_roi.size == 0:
+        return (dx_roi, dy_roi, False)
+    if not (np.isfinite(dx_roi).all() and np.isfinite(dy_roi).all()):
+        return (dx_roi, dy_roi, False)
+    max_x = float(np.max(np.abs(dx_roi)))
+    max_y = float(np.max(np.abs(dy_roi)))
+    knee_fac = float(alpha * s0)
+    need_l = max_x > (knee_fac * float(x0))
+    need_r = max_x > (knee_fac * float(max(frame_w - x1, 0)))
+    need_t = max_y > (knee_fac * float(y0))
+    need_b = max_y > (knee_fac * float(max(frame_h - y1, 0)))
+    if not (need_l or need_r or need_t or need_b):
+        return (dx_roi, dy_roi, False)
+
+    dx_out = dx_roi
+    dy_out = dy_roi
+    modified = False
+    if need_l:
+        d_l = np.arange(x0, x1, dtype=np.float32)[None, :]
+        dx_new = _soft_cap_outward_1d(dx_out, d_l, alpha=alpha, s0=s0)
+        if dx_new is not dx_out:
+            dx_out = dx_new
+            modified = True
+    if need_r:
+        d_r = (np.float32(frame_w - 1) - np.arange(x0, x1, dtype=np.float32))[None, :]
+        neg_dx = -dx_out
+        neg_new = _soft_cap_outward_1d(neg_dx, d_r, alpha=alpha, s0=s0)
+        if neg_new is not neg_dx:
+            dx_out = (-neg_new).astype(np.float32, copy=False)
+            modified = True
+    if need_t:
+        d_t = np.arange(y0, y1, dtype=np.float32)[:, None]
+        dy_new = _soft_cap_outward_1d(dy_out, d_t, alpha=alpha, s0=s0)
+        if dy_new is not dy_out:
+            dy_out = dy_new
+            modified = True
+    if need_b:
+        d_b = (np.float32(frame_h - 1) - np.arange(y0, y1, dtype=np.float32))[:, None]
+        neg_dy = -dy_out
+        neg_new = _soft_cap_outward_1d(neg_dy, d_b, alpha=alpha, s0=s0)
+        if neg_new is not neg_dy:
+            dy_out = (-neg_new).astype(np.float32, copy=False)
+            modified = True
+    return (dx_out, dy_out, modified)
+
+
+def _clipped_map_det_j_min(
+    x_local: np.ndarray,
+    y_local: np.ndarray,
+    map_x: np.ndarray,
+    map_y: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute exact effective clipped displacement and float32/float64 4-corner minimum Jacobian determinant."""
+    eff_dx32 = (x_local - map_x).astype(np.float32, copy=False)
+    eff_dy32 = (y_local - map_y).astype(np.float32, copy=False)
+    eff_dx64 = x_local.astype(np.float64) - map_x.astype(np.float64)
+    eff_dy64 = y_local.astype(np.float64) - map_y.astype(np.float64)
+    j32 = compute_pixel_det_j_min(eff_dx32, eff_dy32)
+    j64 = compute_pixel_det_j_min(eff_dx64, eff_dy64)
+    min_j = min(j32, j64) if (math.isfinite(j32) and math.isfinite(j64)) else float("nan")
+    return (eff_dx32, eff_dy32, min_j)
+
+
+def _scalar_clamp_det_j_preserving_bounds(
+    dx_g: np.ndarray,
+    dy_g: np.ndarray,
+    x_local: np.ndarray,
+    y_local: np.ndarray,
+    map_x_max: np.float32,
+    map_y_max: np.float32,
+    *,
+    floor: float = 0.20,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float, bool]:
+    """Bisect scalar attenuation s in [0, 1] on border-guarded field until clipped remap satisfies det J >= floor."""
+    def _eval_scale(s_val: float) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float]:
+        s32 = np.float32(s_val)
+        mx = np.clip(x_local - dx_g * s32, np.float32(0.0), map_x_max).astype(np.float32, copy=False)
+        my = np.clip(y_local - dy_g * s32, np.float32(0.0), map_y_max).astype(np.float32, copy=False)
+        edx, edy, mj = _clipped_map_det_j_min(x_local, y_local, mx, my)
+        return (edx, edy, mx, my, mj)
+
+    edx1, edy1, mx1, my1, mj1 = _eval_scale(1.0)
+    if math.isfinite(mj1) and mj1 >= floor:
+        return (edx1, edy1, mx1, my1, mj1, False)
+
+    lo = 0.0
+    hi = 1.0
+    best: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, float] | None = None
+    for _ in range(18):
+        mid = 0.5 * (lo + hi)
+        edx_m, edy_m, mx_m, my_m, mj_m = _eval_scale(mid)
+        if math.isfinite(mj_m) and mj_m >= floor:
+            lo = mid
+            best = (edx_m, edy_m, mx_m, my_m, mj_m)
+        else:
+            hi = mid
+
+    if best is not None:
+        return (best[0], best[1], best[2], best[3], best[4], False)
+
+    z = np.zeros(dx_g.shape, dtype=np.float32)
+    mx0 = np.broadcast_to(x_local, dx_g.shape).astype(np.float32, copy=True)
+    my0 = np.broadcast_to(y_local, dy_g.shape).astype(np.float32, copy=True)
+    return (z, z.copy(), mx0, my0, 1.0, True)
+
+
 def _write_comp_mask_dst(
     comp_mask_dst: np.ndarray | None,
     y0: int,
@@ -430,11 +573,10 @@ def _finalize_and_remap_roi(
 
     has_occ, occ_roi = _extract_occ_roi(occ_frame, occ_patch, x0, y0, x1, y1, occ_is_u8=occ_is_u8)
 
-    use_unified_plate = (compositor_alpha_full is not None) or (compositor_matte is not None)
-    if (not has_external_matte) and (not use_unified_plate) and has_occ and occ_roi is not None:
+    if (not has_external_matte) and has_occ and occ_roi is not None:
         occ_dil = cv2.dilate((occ_roi > 0.35).astype(np.uint8), _ELLIPSE_5X5)
         dist_o = cv2.distanceTransform((occ_dil == 0).astype(np.uint8), cv2.DIST_L2, 5)
-        ramp_o = float(np.clip(0.08 * min(rh, rw), 10.0, 18.0))
+        ramp_o = float(np.clip(0.10 * min(rh, rw), 14.0, 22.0))
         keep_px = _smoothstep(dist_o / np.float32(ramp_o), 0.0, 1.0).astype(np.float32)
         dx_roi = dx_roi * keep_px
         dy_roi = dy_roi * keep_px
@@ -451,6 +593,8 @@ def _finalize_and_remap_roi(
         chest_roi = chest_roi * keep_ext
         if compute_latent_mask and latent_roi.size > 0 and latent_roi.shape == (rh, rw):
             latent_roi = latent_roi * keep_ext
+
+    dx_roi, dy_roi, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h)
 
     dx_roi, dy_roi, clamped_now, min_det_j_px, zero_fb = _clamp_pixel_det_j_roi_with_status(
         dx_roi, dy_roi, floor=0.20, target=0.205
@@ -486,12 +630,54 @@ def _finalize_and_remap_roi(
     sx0, sy0 = max(0, x0 - max_shift), max(0, y0 - max_shift)
     sx1, sy1 = min(w, x1 + max_shift), min(h, y1 + max_shift)
 
+    x_local = np.arange(x0 - sx0, x1 - sx0, dtype=np.float32)[None, :]
+    y_local = np.arange(y0 - sy0, y1 - sy0, dtype=np.float32)[:, None]
+    map_x_max = np.float32(sx1 - sx0 - 1)
+    map_y_max = np.float32(sy1 - sy0 - 1)
+
     map_x = np.empty((rh, rw), dtype=np.float32)
-    np.subtract(np.arange(x0 - sx0, x1 - sx0, dtype=np.float32)[None, :], dx_roi, out=map_x)
-    np.clip(map_x, np.float32(0.0), np.float32(sx1 - sx0 - 1), out=map_x)
+    np.subtract(x_local, dx_roi, out=map_x)
     map_y = np.empty((rh, rw), dtype=np.float32)
-    np.subtract(np.arange(y0 - sy0, y1 - sy0, dtype=np.float32)[:, None], dy_roi, out=map_y)
-    np.clip(map_y, np.float32(0.0), np.float32(sy1 - sy0 - 1), out=map_y)
+    np.subtract(y_local, dy_roi, out=map_y)
+
+    needs_clip = (
+        float(map_x.min()) < 0.0
+        or float(map_x.max()) > float(map_x_max)
+        or float(map_y.min()) < 0.0
+        or float(map_y.max()) > float(map_y_max)
+    )
+    if needs_clip:
+        np.clip(map_x, np.float32(0.0), map_x_max, out=map_x)
+        np.clip(map_y, np.float32(0.0), map_y_max, out=map_y)
+        eff_dx, eff_dy, min_j_eff = _clipped_map_det_j_min(x_local, y_local, map_x, map_y)
+        if math.isfinite(min_j_eff) and min_j_eff >= 0.20:
+            dx_roi = eff_dx
+            dy_roi = eff_dy
+            min_det_j_px = min_j_eff
+            det_j_clamped = True
+        else:
+            dx_g, dy_g, _ = _apply_frame_border_guard(dx_roi, dy_roi, x0, y0, x1, y1, w, h, alpha=0.70)
+            dx_roi, dy_roi, map_x, map_y, min_det_j_px, zero_fb_g = _scalar_clamp_det_j_preserving_bounds(
+                dx_g, dy_g, x_local, y_local, map_x_max, map_y_max, floor=0.20
+            )
+            det_j_clamped = True
+            if zero_fb_g and zero_fallback_out is not None and not zero_fb:
+                zero_fallback_out.append(True)
+        mag2 = dx_roi * dx_roi + dy_roi * dy_roi
+        eff_disp_px = math.sqrt(float(mag2.max())) if dx_roi.size else 0.0
+        if eff_disp_px < 1e-4:
+            if signed_dy_out is not None:
+                signed_dy_out.append(0.0)
+            if unobserved_disocc_out is not None:
+                unobserved_disocc_out.append(0.0)
+            comp_mask = np.zeros((h, w), dtype=np.float32) if return_full_masks else np.zeros((0, 0), dtype=np.float32)
+            latent_mask = (
+                np.zeros((h, w), dtype=np.float32)
+                if (return_full_masks and compute_latent_mask)
+                else np.zeros((0, 0), dtype=np.float32)
+            )
+            captured = (dx_roi, dy_roi) if capture_field else None
+            return (comp_mask, latent_mask, det_j_clamped, 0.0, False, min_det_j_px, eff_disp_px, captured)
 
     cm_roi = (
         chest_roi * np.clip(np.float32(1.0) - occ_roi, np.float32(0.0), np.float32(1.0))
@@ -535,7 +721,7 @@ def _finalize_and_remap_roi(
         )
         a1_roi = np.clip(a1_roi, np.float32(0.0), np.float32(1.0))
 
-        if has_occ and occ_roi is not None:
+        if has_external_matte and has_occ and occ_roi is not None:
             _, occ_src = _extract_occ_roi(occ_frame, occ_patch, sx0, sy0, sx1, sy1, occ_is_u8=occ_is_u8)
             if occ_src is None:
                 occ_src = np.zeros((sy1 - sy0, sx1 - sx0), dtype=np.float32)
@@ -575,7 +761,12 @@ def _finalize_and_remap_roi(
             chest_area = max(float(fg_chest.sum()), 1.0)
             hole_frac = float(interior_holes.sum()) / chest_area
 
-        vacated = (a0_roi > np.float32(0.03)) & (a1_roi < np.float32(0.92)) & moved_sil
+        vacated = (
+            (a0_roi > np.float32(0.02))
+            & ((a0_roi - a1_roi) > np.float32(0.05))
+            & (a1_roi < np.float32(0.98))
+            & moved_sil
+        )
         semi_shifted = (
             moved_sil
             & (a0_roi > np.float32(0.02))
@@ -622,7 +813,7 @@ def _finalize_and_remap_roi(
         B_eff = orig_roi + (B_roi - orig_roi) * vac_w[..., None]
         comp = a1_roi[..., None] * fg_w + (np.float32(1.0) - a1_roi[..., None]) * B_eff
         comp = orig_roi + (comp - orig_roi) * motion_gate[..., None]
-        if has_occ and occ_roi is not None:
+        if has_external_matte and has_occ and occ_roi is not None:
             occ_a = np.clip(occ_roi, np.float32(0.0), np.float32(1.0))[..., None]
             comp = comp * (np.float32(1.0) - occ_a) + orig_roi * occ_a
 
@@ -631,7 +822,7 @@ def _finalize_and_remap_roi(
             & ((a0_roi > np.float32(0.01)) | (a1_roi > np.float32(0.01)))
             & ((cm_roi > np.float32(1e-4)) | (a1_roi > np.float32(0.01)) | vacated)
         )
-        if has_occ and occ_roi is not None:
+        if has_external_matte and has_occ and occ_roi is not None:
             write_mask = write_mask & (occ_roi < np.float32(0.999))
         if ext_keep_bool is not None:
             write_mask = write_mask & ext_keep_bool

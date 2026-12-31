@@ -18,6 +18,7 @@ _ELLIPSE_CACHE: dict[int, np.ndarray] = {5: _ELLIPSE_5X5, 7: _ELLIPSE_7X7, 9: _E
 _CANONICAL_REST_LOCK = threading.Lock()
 _CANONICAL_REST_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
 _CANONICAL_REST_19_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
+_CANONICAL_OUTWARD_NORMALS_CACHE: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
 
 
 def _ensure_canonical_rest_19_locked() -> None:
@@ -127,8 +128,33 @@ def solve_rendered_n3_displacement(
     return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
 
 
+def _get_canonical_outward_normals() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return cached unit 3D breast outward normals (e_out_L, e_out_R) from canonical ribcage chords."""
+    global _CANONICAL_OUTWARD_NORMALS_CACHE
+    with _CANONICAL_REST_LOCK:
+        if _CANONICAL_OUTWARD_NORMALS_CACHE is not None:
+            return _CANONICAL_OUTWARD_NORMALS_CACHE
+        _ensure_canonical_rest_19_locked()
+        e_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+        normals: dict[str, tuple[float, float, float]] = {}
+        for sd in ("L", "R"):
+            r19 = _CANONICAL_REST_19_CACHE[sd]
+            p_med = 0.5 * (np.asarray(r19["N1"], dtype=np.float64) + np.asarray(r19["M1"], dtype=np.float64))
+            p_lat = 0.5 * (np.asarray(r19["N5"], dtype=np.float64) + np.asarray(r19["M5"], dtype=np.float64))
+            chord = p_lat - p_med
+            v_lat = np.array([chord[0], 0.0, chord[2]], dtype=np.float64)
+            e_lat = v_lat / max(float(np.linalg.norm(v_lat)), 1e-6)
+            e_out = np.cross(e_up, e_lat)
+            if e_out[2] < 0.0:
+                e_out = -e_out
+            e_out = e_out / max(float(np.linalg.norm(e_out)), 1e-6)
+            normals[sd] = (float(e_out[0]), float(e_out[1]), float(e_out[2]))
+        _CANONICAL_OUTWARD_NORMALS_CACHE = (normals["L"], normals["R"])
+        return _CANONICAL_OUTWARD_NORMALS_CACHE
+
+
 def compute_frontal_x_scale(shot: Any) -> float:
-    """Compute subject-matched lateral breast half-width scale from frontal shoulder span."""
+    """Compute subject-matched lateral breast half-width scale via smooth Bayesian frontal-weight shrinkage."""
     if shot is None or str(getattr(shot, "detection_method", "")) == "manual":
         return 1.0
     try:
@@ -144,7 +170,9 @@ def compute_frontal_x_scale(shot: Any) -> float:
     if yaw_arr is None:
         yaw_arr = ()
     n_len = int(getattr(shot, "length", len(pose_list)) or 0)
-    sh_w_samples: list[float] = []
+    x_samples: list[float] = []
+    w_samples: list[float] = []
+    n_valid = 0
     for lt_s in range(min(n_len, len(pose_list), len(yaw_arr))):
         pd_s = pose_list[lt_s]
         if not pd_s:
@@ -155,16 +183,39 @@ def compute_frontal_x_scale(shot: Any) -> float:
             continue
         if float(l_sh_s[2]) < 0.35 or float(r_sh_s[2]) < 0.35:
             continue
-        c_yaw_s = abs(math.cos(float(yaw_arr[lt_s])))
-        if c_yaw_s < 0.55:
+        yaw_val = float(yaw_arr[lt_s])
+        lx = float(l_sh_s[0])
+        rx = float(r_sh_s[0])
+        if not (math.isfinite(yaw_val) and math.isfinite(lx) and math.isfinite(rx)):
             continue
-        sh_w_s = abs(float(l_sh_s[0]) - float(r_sh_s[0]))
-        if sh_w_s > 40.0 * ppm:
-            sh_w_samples.append(sh_w_s / max(c_yaw_s, 0.55))
-    if not sh_w_samples:
+        n_valid += 1
+        c_yaw = abs(math.cos(yaw_val))
+        sh_w_mm = abs(lx - rx) / ppm
+        w_sh = float(_smootherstep(sh_w_mm, 28.0, 52.0))
+        w_i = (c_yaw * c_yaw) * w_sh
+        if w_i <= 1e-12:
+            continue
+        raw_half_mm = (0.5 * sh_w_mm) / max(c_yaw, 1e-6)
+        raw_x = float(np.clip((0.82 * raw_half_mm) / 140.9, 0.72, 1.0))
+        x_samples.append(raw_x)
+        w_samples.append(w_i)
+    if n_valid == 0 or not x_samples:
         return 1.0
-    half_sh_mm = (0.5 * float(np.median(np.asarray(sh_w_samples, dtype=np.float64)))) / ppm
-    return float(np.clip((0.82 * half_sh_mm) / 140.9, 0.72, 1.0))
+    xa = np.asarray(x_samples, dtype=np.float64)
+    wa = np.asarray(w_samples, dtype=np.float64)
+    w_sum = float(np.sum(wa))
+    if w_sum <= 1e-12:
+        return 1.0
+    mu = float(np.sum(wa * xa) / w_sum)
+    for _ in range(3):
+        hw = wa / np.hypot(1.0, (xa - mu) / 0.04)
+        hw_sum = float(np.sum(hw))
+        if hw_sum <= 1e-12:
+            break
+        mu = float(np.sum(hw * xa) / hw_sum)
+    w_avg = w_sum / float(n_valid)
+    alpha = 1.0 - math.exp(-((w_avg / 0.28) ** 2))
+    return float(np.clip(1.0 + alpha * (mu - 1.0), 0.72, 1.0))
 
 
 def project_primary_n3_lobe_xy(
@@ -179,14 +230,29 @@ def project_primary_n3_lobe_xy(
     *,
     x_scale: float = 1.0,
 ) -> tuple[float, float]:
-    """Project the deterministic primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
+    """Project the camera-facing primary N3 bust apex lobe from thorax origin (ox, oy) to pixel coordinates."""
     w_L = float(side_weights.get("L", 0.0))
     w_R = float(side_weights.get("R", 0.0))
-    if w_L > 0.25 and w_R > 0.25:
-        primary = "R" if w_R > w_L + 1e-3 else "L"
-        p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
-        return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
-    return _project_n3_apex_xy(ox, oy, rest_L, rest_R, side_weights, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
+    if w_L > 1e-6 and w_R <= 1e-6:
+        primary = "L"
+    elif w_R > 1e-6 and w_L <= 1e-6:
+        primary = "R"
+    else:
+        xs_c = max(0.50, min(1.0, float(x_scale)))
+        cy = math.cos(float(yaw_rad))
+        sy = math.sin(float(yaw_rad))
+        ct = math.cos(float(tilt_rad))
+        st = math.sin(float(tilt_rad))
+        n3_L = rest_L["N3"]
+        n3_R = rest_R["N3"]
+        z_L = -sy * (float(n3_L[0]) * xs_c) + cy * (float(n3_L[1]) * st + float(n3_L[2]) * ct)
+        z_R = -sy * (float(n3_R[0]) * xs_c) + cy * (float(n3_R[1]) * st + float(n3_R[2]) * ct)
+        if abs(z_R - z_L) > 1e-6:
+            primary = "R" if z_R > z_L else "L"
+        else:
+            primary = "R" if w_R > w_L + 1e-6 else "L"
+    p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
+    return _project_n3_apex_xy(ox, oy, rest_L, rest_R, p_sw, yaw_rad, tilt_rad, px_per_mm, x_scale=x_scale)
 
 
 def evaluate_rendered_n3_lobes(
@@ -234,10 +300,15 @@ def _smootherstep(x: float | np.ndarray, edge0: float, edge1: float):
 
 
 def _side_visibility_weights_for_yaw(yaw_rad: float) -> dict[str, float]:
-    """C1-smooth per-side visibility weights across 50..70 deg yaw (ZERO jump at 70 deg!)."""
-    deg = math.degrees(math.atan2(math.sin(yaw_rad), math.cos(yaw_rad)))
-    w_L = float(1.0 - _smoothstep(deg, 50.0, 70.0))
-    w_R = float(1.0 - _smoothstep(-deg, 50.0, 70.0))
+    """Pure 3D outward-normal per-side visibility weights via R(yaw, 0) (matching surface3d.py)."""
+    y_f = float(yaw_rad)
+    cy = math.cos(y_f)
+    sy = math.sin(y_f)
+    e_out_L, e_out_R = _get_canonical_outward_normals()
+    n_out_w_L = -sy * e_out_L[0] + cy * e_out_L[2]
+    n_out_w_R = -sy * e_out_R[0] + cy * e_out_R[2]
+    w_L = float(_smootherstep(n_out_w_L, -0.34, 0.02))
+    w_R = float(_smootherstep(n_out_w_R, -0.34, 0.02))
     return {"L": w_L, "R": w_R}
 
 
@@ -313,7 +384,7 @@ def _thorax_origin_from_anchor(
     tilt_rad: float,
     px_per_mm: float,
 ) -> tuple[float, float]:
-    """Dynamically resolve 2D thorax midline origin from model.rest (smooth across 50..70 deg yaw)."""
+    """Dynamically resolve 2D thorax midline origin from model.rest using 3D normal visibility weights."""
     if anchor_type == "thorax_midline":
         return (anchor_x, anchor_y)
     w_L, w_R = side_weights["L"], side_weights["R"]

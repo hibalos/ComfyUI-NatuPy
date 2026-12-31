@@ -219,7 +219,7 @@ def _ensure_public_ip(ip_str: str, url: str) -> None:
 
 
 def _validate_https_url(url: str) -> tuple[str, int]:
-    """Syntactically validate HTTPS-only URL, rejecting userinfo, localhost/.local/.internal, and non-global IP literals."""
+    """Syntactically validate HTTPS-only URL, rejecting userinfo, localhost/.local/.internal, and non-global or non-canonical IP literals."""
     try:
         parsed = urllib.parse.urlparse(url)
         port = parsed.port
@@ -234,12 +234,35 @@ def _validate_https_url(url: str) -> tuple[str, int]:
     host_l = parsed.hostname.lower().rstrip(".")
     if not host_l or host_l == "localhost" or host_l.endswith(_BLOCKED_HOST_SUFFIXES):
         raise ModelUnavailableError(f"Refusing local/internal host for model URL: {url!r}")
+    # Explicitly reject single-label pure-numeric or 0x-hex hostnames (decimal/hex IPv4 literals or overflows).
+    if "." not in host_l and ":" not in host_l:
+        if host_l.isdigit() or (
+            host_l.startswith("0x")
+            and len(host_l) > 2
+            and all(ch in "0123456789abcdef" for ch in host_l[2:])
+        ):
+            raise ModelUnavailableError(f"Refusing numeric/hex IP literal host for model URL: {url!r}")
+    ip_checked = False
     try:
         ipaddress.ip_address(host_l)
     except ValueError:
         pass
     else:
         _ensure_public_ip(host_l, url)
+        ip_checked = True
+    # Reject non-canonical IPv4 literals accepted by POSIX inet_aton (decimal, hex, octal, shorthand like 127.1).
+    try:
+        packed_v4 = socket.inet_aton(host_l)
+    except OSError:
+        packed_v4 = None
+    if packed_v4 is not None:
+        ip_obj = ipaddress.IPv4Address(packed_v4)
+        if str(ip_obj) != host_l:
+            raise ModelUnavailableError(
+                f"Refusing non-canonical IPv4 literal {host_l!r} (resolves to {ip_obj}) for model URL: {url!r}"
+            )
+        if not ip_checked:
+            _ensure_public_ip(str(ip_obj), url)
     eff_port = 443 if port is None else int(port)
     if not (1 <= eff_port <= 65535):
         raise ModelUnavailableError(f"Malformed port in model URL: {url!r}")
@@ -290,10 +313,50 @@ def _resolve_https_proxy(url: str) -> str | None:
     if any(ch in proxy_url for ch in ("\r", "\n", "\x00")):
         raise ModelUnavailableError("Refusing malformed HTTPS proxy URL containing control characters.")
     if "://" in proxy_url:
-        p_scheme = urllib.parse.urlparse(proxy_url).scheme.lower()
-        if p_scheme not in ("http", "https"):
-            raise ModelUnavailableError(f"Refusing unsupported HTTPS proxy scheme: {p_scheme!r}")
+        try:
+            parsed_proxy = urllib.parse.urlparse(proxy_url)
+        except ValueError as exc:
+            raise ModelUnavailableError("Refusing malformed HTTPS proxy URL.") from exc
+        p_scheme = (parsed_proxy.scheme or "").lower()
+        if p_scheme != "http":
+            raise ModelUnavailableError(
+                f"Refusing unsupported HTTPS proxy scheme {p_scheme!r}: "
+                "only 'http://' proxy URLs or bare 'host:port' are supported by stdlib HTTPS CONNECT tunneling."
+            )
+        if not parsed_proxy.hostname:
+            raise ModelUnavailableError("Refusing malformed HTTPS proxy URL (missing proxy host).")
     return proxy_url
+
+
+class _DynamicHttpsProxyHandler(urllib.request.ProxyHandler):
+    """Per-request HTTPS ProxyHandler honoring host:port NO_PROXY rules on every hop (including redirects)."""
+
+    def __init__(self, proxies: dict[str, str] | str | None = None) -> None:
+        if isinstance(proxies, str):
+            self.proxies = {"https": proxies}
+        elif isinstance(proxies, dict):
+            self.proxies = {k.lower(): v for k, v in proxies.items() if k.lower() == "https"}
+        else:
+            self.proxies = {}
+
+    def https_open(self, req: urllib.request.Request):
+        # Clear any stale proxy state before evaluating NO_PROXY for the current target URL.
+        if getattr(req, "_tunnel_host", None):
+            req.host = req._tunnel_host
+        elif req.has_proxy():
+            parsed = urllib.parse.urlsplit(req.full_url)
+            req.host = parsed.netloc
+            req.selector = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        req._tunnel_host = None
+        req.type = "https"
+        for hdr_dict in (req.headers, req.unredirected_hdrs):
+            for key in list(hdr_dict.keys()):
+                if key.lower() == "proxy-authorization":
+                    del hdr_dict[key]
+        target_proxy = _resolve_https_proxy(req.full_url)
+        if target_proxy is None:
+            return None
+        return self.proxy_open(req, target_proxy, "https")
 
 
 class _BlockHttpHandler(urllib.request.HTTPHandler):
@@ -396,9 +459,10 @@ def _download_https_to_path(url: str, dst: pathlib.Path, *, timeout_s: float = D
     ssl_ctx = _build_ssl_context()
     if proxy_url is not None:
         # Proxy-routed HTTPS mode: standard CONNECT tunneling with full TLS verification.
-        # Only configure the "https" proxy key (never "http", as plain HTTP is blocked).
+        # Only configure the "https" proxy key (never "http", as plain HTTP is blocked),
+        # and re-evaluate NO_PROXY (including host:port rules) dynamically on every hop.
         opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({"https": proxy_url}),
+            _DynamicHttpsProxyHandler({"https": proxy_url}),
             _BlockHttpHandler(),
             _ProxyAwareHTTPSHandler(context=ssl_ctx, allow_direct_private_dns=allow_proxy_dns),
             _SafeHttpsRedirectHandler(

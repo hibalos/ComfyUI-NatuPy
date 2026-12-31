@@ -128,6 +128,7 @@ class ShotTrack:
     w_track_no_matte: np.ndarray | None = None
     cam_cum_dx: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     cam_cum_dy: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
+    cam_motion_known: bool = False
 
     @property
     def length(self) -> int:
@@ -172,6 +173,7 @@ class TrackAnalysisResult:
                     "view_angle": s.view_angle,
                     "px_per_mm": round(float(s.px_per_mm), 3),
                     "camera_comp_method": s.camera_comp_method,
+                    "cam_motion_known": bool(s.cam_motion_known),
                     "tracker_noise_px": round(float(s.tracker_noise_px), 3),
                     "mean_yaw_deg": round(float(math.degrees(float(np.mean(s.yaw_rad)))), 1) if len(s.yaw_rad) else 0.0,
                     "mean_occ_coverage": round(float(np.mean(s.occ_coverage)), 3) if len(s.occ_coverage) else 0.0,
@@ -253,6 +255,7 @@ def _make_ineligible_shot(
         fail_closed_reasons=[reason] * n,
         cam_cum_dx=zf.copy(),
         cam_cum_dy=zf.copy(),
+        cam_motion_known=False,
     )
 
 
@@ -813,6 +816,7 @@ def _build_track_from_obs(
                     )
                 )
             ok_cam, cdx, cdy = compute_camera_motion_step(grays_s[t - 1], grays_s[t], sboxes, (cx_s, cy_s), scale_inv)
+            ok_cam = bool(ok_cam and math.isfinite(cdx) and math.isfinite(cdy))
             ransac_valid[t - 1] = ok_cam
             if ok_cam:
                 cam_dx[t] = cdx
@@ -843,29 +847,136 @@ def _build_track_from_obs(
             blob_s: np.ndarray | None = None
             if cx1 - cx0 >= 12 and cy1 - cy0 >= 12:
                 fl_c = fl[cy0:cy1, cx0:cx1]
-                res_x = fl_c[..., 0] / scale_x - subj_vx[t]
-                res_y = fl_c[..., 1] / scale_y - subj_vy[t]
-                res_mag = np.hypot(res_x, res_y)
+                fl_x = fl_c[..., 0] / scale_x
+                fl_y = fl_c[..., 1] / scale_y
+                res_mag = np.hypot(fl_x - subj_vx[t], fl_y - subj_vy[t])
+                has_anc_vel = bool(
+                    (not use_manual_ref)
+                    and selected_obs[t] is not None
+                    and selected_obs[t - 1] is not None
+                )
+                anc_vx = float(anchor_x[t] - anchor_x[t - 1]) if has_anc_vel else float(subj_vx[t])
+                anc_vy = float(anchor_y[t] - anchor_y[t - 1]) if has_anc_vel else float(subj_vy[t])
+                if has_anc_vel:
+                    res_mag = np.minimum(res_mag, np.hypot(fl_x - anc_vx, fl_y - anc_vy))
                 med_res = float(np.median(res_mag))
                 mad_res = float(np.median(np.abs(res_mag - med_res)))
-                out_thr = max(4.0, med_res + 3.0 * max(mad_res, 0.8))
-                outliers = (res_mag > out_thr).astype(np.uint8)
-                outliers = cv2.morphologyEx(outliers, cv2.MORPH_OPEN, _ELLIPSE_3X3)
-                outliers = cv2.morphologyEx(outliers, cv2.MORPH_CLOSE, _ELLIPSE_5X5)
-                num_c, lbls, st_c, _ = cv2.connectedComponentsWithStats(outliers, connectivity=8)
-                box_area = float((cx1 - cx0) * (cy1 - cy0))
-                for cid in range(1, num_c):
-                    frac_c = float(st_c[cid, cv2.CC_STAT_AREA]) / max(box_area, 1.0)
-                    if 0.015 <= frac_c <= 0.70:
-                        if blob_s is None:
-                            blob_s = np.zeros((hs, ws), dtype=np.uint8)
-                        cm = lbls == cid
-                        med_fx = float(np.median(fl_c[..., 0][cm]))
-                        med_fy = float(np.median(fl_c[..., 1][cm]))
-                        ys_b, xs_b = np.nonzero(cm)
-                        dst_x = np.clip(np.round(xs_b + cx0 + med_fx).astype(np.int32), 0, ws - 1)
-                        dst_y = np.clip(np.round(ys_b + cy0 + med_fy).astype(np.int32), 0, hs - 1)
-                        blob_s[dst_y, dst_x] = 1
+                cam_dx_t = float(cam_dx[t])
+                cam_dy_t = float(cam_dy[t])
+                subj_speed = max(
+                    math.hypot(float(subj_vx[t]), float(subj_vy[t])),
+                    math.hypot(anc_vx, anc_vy) if has_anc_vel else 0.0,
+                )
+                out_thr = max(4.0, 0.35 * subj_speed, med_res + 3.0 * max(mad_res, 0.8))
+                bg_res_mag = np.hypot(fl_x - cam_dx_t, fl_y - cam_dy_t)
+                bg_thr = max(2.5, 0.35 * subj_speed)
+                outlier_bool = (res_mag > out_thr) & (bg_res_mag > bg_thr)
+                alpha_c: np.ndarray | None = None
+                if bool(outlier_bool.any()):
+                    if ext_person_shot is not None:
+                        xs_m = (np.arange(cx0, cx1, dtype=np.float32) + np.float32(0.5)) / np.float32(scale_x) - np.float32(0.5)
+                        ys_m = (np.arange(cy0, cy1, dtype=np.float32) + np.float32(0.5)) / np.float32(scale_y) - np.float32(0.5)
+                        gx_m, gy_m = np.meshgrid(xs_m, ys_m)
+                        alpha_c = cv2.remap(
+                            ext_person_shot[t - 1].astype(np.float32, copy=False),
+                            gx_m,
+                            gy_m,
+                            cv2.INTER_LINEAR,
+                            borderMode=cv2.BORDER_CONSTANT,
+                            borderValue=0.0,
+                        )
+                    else:
+                        obs_prev = selected_obs[t - 1]
+                        m_subj = (
+                            obs_prev.person_matte
+                            if (obs_prev is not None and obs_prev.person_matte is not None)
+                            else (obs_t.person_matte if obs_t is not None else None)
+                        )
+                        if (
+                            m_subj is not None
+                            and m_subj.mask_f32 is not None
+                            and m_subj.mask_f32.size > 0
+                            and bool(np.all(np.isfinite(m_subj.mask_f32)))
+                        ):
+                            mh_s, mw_s = m_subj.mask_f32.shape[:2]
+                            gw_s = max(float(m_subj.x1 - m_subj.x0), 1.0)
+                            gh_s = max(float(m_subj.y1 - m_subj.y0), 1.0)
+                            xs_m = (np.arange(cx0, cx1, dtype=np.float32) + np.float32(0.5)) / np.float32(scale_x) - np.float32(0.5)
+                            ys_m = (np.arange(cy0, cy1, dtype=np.float32) + np.float32(0.5)) / np.float32(scale_y) - np.float32(0.5)
+                            mx_m = (xs_m - np.float32(m_subj.x0) + np.float32(0.5)) * np.float32(mw_s / gw_s) - np.float32(0.5)
+                            my_m = (ys_m - np.float32(m_subj.y0) + np.float32(0.5)) * np.float32(mh_s / gh_s) - np.float32(0.5)
+                            gx_m, gy_m = np.meshgrid(mx_m, my_m)
+                            alpha_c = cv2.remap(
+                                m_subj.mask_f32.astype(np.float32, copy=False),
+                                gx_m,
+                                gy_m,
+                                cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_CONSTANT,
+                                borderValue=0.0,
+                            )
+                    if alpha_c is not None:
+                        outlier_bool = outlier_bool & ~((alpha_c < np.float32(0.15)) & (bg_res_mag < 3.5))
+                if bool(outlier_bool.any()):
+                    outliers = outlier_bool.astype(np.uint8)
+                    outliers = cv2.morphologyEx(outliers, cv2.MORPH_OPEN, _ELLIPSE_3X3)
+                    outliers = cv2.morphologyEx(outliers, cv2.MORPH_CLOSE, _ELLIPSE_5X5)
+                    num_c, lbls, st_c, _ = cv2.connectedComponentsWithStats(outliers, connectivity=8)
+                    box_area = float((cx1 - cx0) * (cy1 - cy0))
+                    bg_diff_c: np.ndarray | None = None
+                    subj_diff_c: np.ndarray | None = None
+                    anc_diff_c: np.ndarray | None = None
+                    for cid in range(1, num_c):
+                        frac_c = float(st_c[cid, cv2.CC_STAT_AREA]) / max(box_area, 1.0)
+                        if 0.015 <= frac_c <= 0.70:
+                            if bg_diff_c is None:
+                                g0_c = grays_s[t - 1][cy0:cy1, cx0:cx1].astype(np.float32)
+                                g1_f = grays_s[t].astype(np.float32)
+                                yy_s, xx_s = np.mgrid[cy0:cy1, cx0:cx1].astype(np.float32)
+                                g1_bg = cv2.remap(
+                                    g1_f,
+                                    xx_s + np.float32(cam_dx_t * scale_x),
+                                    yy_s + np.float32(cam_dy_t * scale_y),
+                                    cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE,
+                                )
+                                g1_subj = cv2.remap(
+                                    g1_f,
+                                    xx_s + np.float32(float(subj_vx[t]) * scale_x),
+                                    yy_s + np.float32(float(subj_vy[t]) * scale_y),
+                                    cv2.INTER_LINEAR,
+                                    borderMode=cv2.BORDER_REPLICATE,
+                                )
+                                bg_diff_c = np.abs(g1_bg - g0_c)
+                                subj_diff_c = np.abs(g1_subj - g0_c)
+                                if has_anc_vel:
+                                    g1_anc = cv2.remap(
+                                        g1_f,
+                                        xx_s + np.float32(anc_vx * scale_x),
+                                        yy_s + np.float32(anc_vy * scale_y),
+                                        cv2.INTER_LINEAR,
+                                        borderMode=cv2.BORDER_REPLICATE,
+                                    )
+                                    anc_diff_c = np.abs(g1_anc - g0_c)
+                            cm = lbls == cid
+                            assert subj_diff_c is not None
+                            if (
+                                float(np.percentile(bg_diff_c[cm], 80)) < 14.0
+                                or float(np.percentile(subj_diff_c[cm], 80)) < 14.0
+                                or (anc_diff_c is not None and float(np.percentile(anc_diff_c[cm], 80)) < 14.0)
+                            ):
+                                continue
+                            if alpha_c is not None:
+                                cm = cm & ~((alpha_c < np.float32(0.15)) & (bg_diff_c < np.float32(12.0)))
+                                if (float(cm.sum()) / max(box_area, 1.0)) < 0.015:
+                                    continue
+                            if blob_s is None:
+                                blob_s = np.zeros((hs, ws), dtype=np.uint8)
+                            med_fx = float(np.median(fl_c[..., 0][cm]))
+                            med_fy = float(np.median(fl_c[..., 1][cm]))
+                            ys_b, xs_b = np.nonzero(cm)
+                            dst_x = np.clip(np.round(xs_b + cx0 + med_fx).astype(np.int32), 0, ws - 1)
+                            dst_y = np.clip(np.round(ys_b + cy0 + med_fy).astype(np.int32), 0, hs - 1)
+                            blob_s[dst_y, dst_x] = 1
             if blob_s is not None:
                 blob_s = cv2.morphologyEx(blob_s, cv2.MORPH_CLOSE, _ELLIPSE_3X3)
                 by_nz, bx_nz = np.nonzero(blob_s)
@@ -1030,7 +1141,8 @@ def _build_track_from_obs(
         subj_vy[0] = subj_vy[1]
 
     # Camera compensation + corroborated RANSAC spike/gap repair
-    use_ransac_comp = bool(camera_stabilize and (float(np.mean(ransac_valid)) if n > 1 else 0.0) >= 0.60 and n > 1)
+    valid_step_frac = float(np.mean(ransac_valid)) if (n > 1 and len(ransac_valid) > 0) else 0.0
+    use_ransac_comp = bool(camera_stabilize and n > 1 and valid_step_frac >= 0.60)
     if use_ransac_comp:
         repair_camera_steps(cam_dx, cam_dy, subj_vx, subj_vy, ransac_valid)
         if n >= 2:
@@ -1041,6 +1153,20 @@ def _build_track_from_obs(
     if use_ransac_comp and n >= 2:
         cam_cum_dx[1:] = np.cumsum(cam_dx[1:], dtype=np.float64).astype(np.float32)
         cam_cum_dy[1:] = np.cumsum(cam_dy[1:], dtype=np.float64).astype(np.float32)
+
+    if n <= 1:
+        cam_motion_known = True
+    elif not camera_stabilize:
+        cam_motion_known = False
+    else:
+        cam_motion_known = bool(
+            use_ransac_comp
+            and valid_step_frac >= 0.60
+            and bool(np.all(np.isfinite(cam_dx)))
+            and bool(np.all(np.isfinite(cam_dy)))
+            and bool(np.all(np.isfinite(cam_cum_dx)))
+            and bool(np.all(np.isfinite(cam_cum_dy)))
+        )
 
     # Foreground stepped animation cadence detection & continuous drive reconstruction
     step_px_cad = np.hypot(subj_vx - cam_dx, subj_vy - cam_dy) if use_ransac_comp else np.hypot(subj_vx, subj_vy)
@@ -1386,6 +1512,7 @@ def _build_track_from_obs(
         w_track_no_matte=w_track_no_matte,
         cam_cum_dx=cam_cum_dx,
         cam_cum_dy=cam_cum_dy,
+        cam_motion_known=cam_motion_known,
         detected_people_f0=detected_people_f0
         if detected_people_f0
         else [
@@ -1818,6 +1945,9 @@ def _analyze_single_shot(
         w_track_no_matte=(
             primary_shot.w_track_no_matte.copy() if primary_shot.w_track_no_matte is not None else None
         ),
+        cam_cum_dx=primary_shot.cam_cum_dx.copy(),
+        cam_cum_dy=primary_shot.cam_cum_dy.copy(),
+        cam_motion_known=bool(primary_shot.cam_motion_known),
     )
     return (agg_shot, last_occ)
 

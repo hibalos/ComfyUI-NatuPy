@@ -108,6 +108,41 @@ def _sample_single_matte_window(
     return out
 
 
+def _is_valid_single_matte(matte: Any, frame_h: int, frame_w: int) -> bool:
+    """Return True iff matte is finite, well-shaped, overlaps the frame, and is non-empty (> 0.02)."""
+    if matte is None:
+        return False
+    if isinstance(matte, np.ndarray):
+        if matte.ndim != 2 or matte.shape[:2] != (frame_h, frame_w):
+            return False
+        if not bool(np.all(np.isfinite(matte))):
+            return False
+        return bool((matte > np.float32(0.02)).any())
+    m = getattr(matte, "mask_f32", None)
+    if m is None or not isinstance(m, np.ndarray) or m.size == 0 or m.ndim != 2:
+        return False
+    if not bool(np.all(np.isfinite(m))):
+        return False
+    x0 = max(0, min(frame_w, int(matte.x0)))
+    y0 = max(0, min(frame_h, int(matte.y0)))
+    x1 = max(x0, min(frame_w, int(matte.x1)))
+    y1 = max(y0, min(frame_h, int(matte.y1)))
+    if x1 <= x0 or y1 <= y0:
+        return False
+    return bool((m > np.float32(0.02)).any())
+
+
+def _is_valid_matte_entry(matte_entry: Any, frame_h: int, frame_w: int) -> bool:
+    """Fail-closed validation for a single matte or a per-frame sequence of all-person mattes."""
+    if matte_entry is None:
+        return False
+    if isinstance(matte_entry, (list, tuple)):
+        if len(matte_entry) == 0:
+            return False
+        return all(_is_valid_single_matte(item, frame_h, frame_w) for item in matte_entry)
+    return _is_valid_single_matte(matte_entry, frame_h, frame_w)
+
+
 def _sample_matte_alpha_window(
     matte_entry: Any,
     wx0: int,
@@ -121,11 +156,14 @@ def _sample_matte_alpha_window(
     if matte_entry is None:
         return None
     if isinstance(matte_entry, (list, tuple)):
+        if len(matte_entry) == 0:
+            return None
         acc: np.ndarray | None = None
         for item in matte_entry:
             a = _sample_single_matte_window(item, wx0, wy0, wx1, wy1, frame_h, frame_w)
-            if a is not None:
-                acc = a if acc is None else np.maximum(acc, a)
+            if a is None:
+                return None
+            acc = a if acc is None else np.maximum(acc, a)
         return acc
     return _sample_single_matte_window(matte_entry, wx0, wy0, wx1, wy1, frame_h, frame_w)
 
@@ -135,17 +173,18 @@ def _matte_bbox_xyxy(matte_entry: Any, frame_h: int, frame_w: int) -> tuple[int,
     if matte_entry is None:
         return None
     if isinstance(matte_entry, (list, tuple)):
+        if len(matte_entry) == 0:
+            return None
         bx0, by0, bx1, by1 = frame_w, frame_h, 0, 0
-        found = False
         for item in matte_entry:
             bb = _matte_bbox_xyxy(item, frame_h, frame_w)
-            if bb is not None:
-                bx0 = min(bx0, bb[0])
-                by0 = min(by0, bb[1])
-                bx1 = max(bx1, bb[2])
-                by1 = max(by1, bb[3])
-                found = True
-        return (bx0, by0, bx1, by1) if (found and bx1 > bx0 and by1 > by0) else None
+            if bb is None:
+                return None
+            bx0 = min(bx0, bb[0])
+            by0 = min(by0, bb[1])
+            bx1 = max(bx1, bb[2])
+            by1 = max(by1, bb[3])
+        return (bx0, by0, bx1, by1) if (bx1 > bx0 and by1 > by0) else None
     if isinstance(matte_entry, np.ndarray):
         if matte_entry.ndim != 2 or matte_entry.shape[:2] != (frame_h, frame_w):
             return None
@@ -156,7 +195,9 @@ def _matte_bbox_xyxy(matte_entry: Any, frame_h: int, frame_w: int) -> tuple[int,
             return None
         return (int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1)
     m = getattr(matte_entry, "mask_f32", None)
-    if m is None or m.size == 0 or m.ndim != 2 or not bool(np.all(np.isfinite(m))):
+    if m is None or not isinstance(m, np.ndarray) or m.size == 0 or m.ndim != 2 or not bool(np.all(np.isfinite(m))):
+        return None
+    if not bool((m > np.float32(0.02)).any()):
         return None
     x0 = max(0, min(frame_w, int(matte_entry.x0)))
     y0 = max(0, min(frame_h, int(matte_entry.y0)))
@@ -185,6 +226,30 @@ class ShotCleanPlate:
     cam_cum_dx: np.ndarray  # (n,) float32
     cam_cum_dy: np.ndarray  # (n,) float32
     _premul_4ch: np.ndarray | None = field(default=None, init=False, repr=False)
+
+    @property
+    def ref_x0(self) -> int:
+        return int(self.x0)
+
+    @property
+    def ref_y0(self) -> int:
+        return int(self.y0)
+
+    @property
+    def ref_x1(self) -> int:
+        return int(self.x1)
+
+    @property
+    def ref_y1(self) -> int:
+        return int(self.y1)
+
+    @property
+    def mosaic_w(self) -> int:
+        return int(self.bg_rgb_f32.shape[1]) if self.bg_rgb_f32.ndim >= 2 else max(0, int(self.x1) - int(self.x0))
+
+    @property
+    def mosaic_h(self) -> int:
+        return int(self.bg_rgb_f32.shape[0]) if self.bg_rgb_f32.ndim >= 2 else max(0, int(self.y1) - int(self.y0))
 
     def _get_premul_4ch(self) -> np.ndarray:
         if self._premul_4ch is None:
@@ -218,7 +283,7 @@ class ShotCleanPlate:
         if not (math.isfinite(cdx) and math.isfinite(cdy)):
             return (out_bg, out_valid)
 
-        if math.hypot(cdx, cdy) < 0.25:
+        if math.hypot(cdx, cdy) < 1e-3:
             ix0 = max(rx0_i, self.x0)
             iy0 = max(ry0_i, self.y0)
             ix1 = min(rx1_i, self.x1)
@@ -232,7 +297,7 @@ class ShotCleanPlate:
                 ]
             return (out_bg, out_valid)
 
-        # x_ref = x_lt - cdx; mosaic index mx = x_ref - self.x0
+        # x_ref = x_lt - cdx; mosaic index mx = x_ref - self.ref_x0
         mx_vec = np.arange(rx0_i, rx1_i, dtype=np.float32) - np.float32(cdx + float(self.x0))
         my_vec = np.arange(ry0_i, ry1_i, dtype=np.float32) - np.float32(cdy + float(self.y0))
         in_x = (mx_vec >= np.float32(0.0)) & (mx_vec <= np.float32(mw - 1))
@@ -266,12 +331,92 @@ class ShotCleanPlate:
         return (out_bg, out_valid)
 
 
+def sample_shot_clean_plate_roi(
+    shot_plate: ShotCleanPlate,
+    lt: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample (bg_roi_f32, valid_roi_bool) from ShotCleanPlate for ROI [y0:y1, x0:x1] in frame lt."""
+    return shot_plate.sample_for_frame(lt, x0, y0, x1, y1)
+
+
+_LUMA_W = np.array([0.299, 0.587, 0.114], dtype=np.float32)
+
+
+def _estimate_smooth_frame_gain(
+    rgb_cur: np.ndarray,
+    mask_cur: np.ndarray,
+    mean_sub: np.ndarray,
+    cnt_sub: np.ndarray,
+    cur_gain: float,
+) -> tuple[float, float]:
+    """Estimate a gentle global scalar exposure gain aligning rgb_cur to the mosaic's reference exposure.
+
+    Only activates for smooth, spatially consistent global exposure drift (e.g., lighting fades);
+    leaves abrupt strobes, localized shadows/ghosts, color swaps, and geometric mismatches unscaled
+    so Welford temporal variance filtering rejects them cleanly.
+    Returns (gain_to_apply, updated_cur_gain).
+    """
+    ov = mask_cur & (cnt_sub >= 1)
+    if int(ov.sum()) < 64:
+        return (float(cur_gain), float(cur_gain))
+    m_ov = mean_sub[ov]
+    r_ov = rgb_cur[ov]
+    l_m = m_ov @ _LUMA_W
+    l_r = r_ov @ _LUMA_W
+    bright = (l_m >= np.float32(0.04)) & (l_r >= np.float32(0.02))
+    if int(bright.sum()) < 32:
+        return (1.0, float(cur_gain))
+    ratios = (l_m[bright] + np.float32(1e-4)) / (l_r[bright] + np.float32(1e-4))
+    g_cand = float(np.median(ratios))
+    if not math.isfinite(g_cand) or g_cand < 0.40 or g_cand > 2.50:
+        return (1.0, float(cur_gain))
+    if abs(math.log(max(g_cand, 1e-4) / max(cur_gain, 1e-4))) > 0.35:
+        return (1.0, float(cur_gain))
+    pre_mae = float(np.mean(np.abs(r_ov - m_ov)))
+    r_adj = np.clip(r_ov * np.float32(g_cand), np.float32(0.0), np.float32(1.0))
+    post_mae = float(np.mean(np.abs(r_adj - m_ov)))
+    if abs(g_cand - 1.0) <= 0.015:
+        if post_mae < 0.035:
+            return (1.0, 1.0)
+        return (1.0, float(cur_gain))
+    if post_mae < 0.035 and post_mae < (pre_mae - 0.005):
+        return (g_cand, g_cand)
+    return (1.0, float(cur_gain))
+
+
+def _welford_accumulate(
+    mean_sub: np.ndarray,
+    m2_sub: np.ndarray,
+    cnt_sub: np.ndarray,
+    rgb_cur: np.ndarray,
+    upd_mask: np.ndarray,
+) -> None:
+    """In-place vectorized Welford running mean and M2 update on upd_mask pixels."""
+    if not bool(upd_mask.any()):
+        return
+    c_new = cnt_sub[upd_mask] + np.int32(1)
+    cnt_sub[upd_mask] = c_new
+    inv_c = (np.float32(1.0) / c_new.astype(np.float32))[:, None]
+    x_val = rgb_cur[upd_mask]
+    m_old = mean_sub[upd_mask]
+    delta = x_val - m_old
+    m_new = m_old + delta * inv_c
+    delta2 = x_val - m_new
+    mean_sub[upd_mask] = m_new
+    m2_sub[upd_mask] += delta * delta2
+
+
 def build_shot_clean_plate(
     frames_shot: np.ndarray,
     person_mattes: list[Any],
     *,
     cam_cum_dx: np.ndarray | None = None,
     cam_cum_dy: np.ndarray | None = None,
+    valid_frames: np.ndarray | list[bool] | None = None,
     roi_xyxy: tuple[int, int, int, int] | None = None,
     sample_stride: int = 2,
     dilate_px: int = 15,
@@ -304,6 +449,22 @@ def build_shot_clean_plate(
     if not bool(cam_finite.any()):
         return None
 
+    if valid_frames is not None:
+        vf_raw = np.asarray(valid_frames, dtype=bool).ravel()
+        vf_arr = np.zeros(n, dtype=bool)
+        m_vf = min(n, vf_raw.size)
+        if m_vf > 0:
+            vf_arr[:m_vf] = vf_raw[:m_vf]
+    else:
+        vf_arr = np.ones(n, dtype=bool)
+
+    n_mattes = len(person_mattes)
+    max_valid_n = min(n, n_mattes)
+    frame_ok = [
+        bool(vf_arr[lt]) and bool(cam_finite[lt]) and _is_valid_matte_entry(person_mattes[lt], h, w)
+        for lt in range(max_valid_n)
+    ]
+
     max_s = max(2, int(max_samples))
     stride = max(1, int(sample_stride), int(math.ceil(float(n) / float(max_s))))
     cand_indices = list(range(0, n, stride))
@@ -313,10 +474,9 @@ def build_shot_clean_plate(
         else:
             cand_indices[-1] = n - 1
 
-    n_mattes = len(person_mattes)
-    usable = [lt for lt in cand_indices if lt < n_mattes and person_mattes[lt] is not None and bool(cam_finite[lt])]
+    usable = [lt for lt in cand_indices if lt < max_valid_n and frame_ok[lt]]
     if not usable:
-        all_usable = [lt for lt in range(min(n, n_mattes)) if person_mattes[lt] is not None and bool(cam_finite[lt])]
+        all_usable = [lt for lt in range(max_valid_n) if frame_ok[lt]]
         if not all_usable:
             return None
         step_u = max(1, int(math.ceil(float(len(all_usable)) / float(max_s))))
@@ -324,19 +484,30 @@ def build_shot_clean_plate(
         if usable[-1] != all_usable[-1] and len(usable) < max_s:
             usable.append(all_usable[-1])
 
+    u_dx = cdx_arr[usable]
+    u_dy = cdy_arr[usable]
     finite_dx = cdx_arr[cam_finite]
     finite_dy = cdy_arr[cam_finite]
-    cdx_min, cdx_max = float(finite_dx.min()), float(finite_dx.max())
-    cdy_min, cdy_max = float(finite_dy.min()), float(finite_dy.max())
+
+    # Exact union of all usable frames in frame-0 reference coordinates (may extend < 0 or > w/h!)
+    union_x0 = int(math.floor(-float(u_dx.max())))
+    union_y0 = int(math.floor(-float(u_dy.max())))
+    union_x1 = int(math.ceil(float(w) - float(u_dx.min())))
+    union_y1 = int(math.ceil(float(h) - float(u_dy.min())))
 
     if roi_xyxy is not None:
-        rx0, ry0, rx1, ry1 = (int(roi_xyxy[0]), int(roi_xyxy[1]), int(roi_xyxy[2]), int(roi_xyxy[3]))
-        x0 = max(0, min(w, int(math.floor(float(rx0) - max(cdx_max, 0.0)))))
-        y0 = max(0, min(h, int(math.floor(float(ry0) - max(cdy_max, 0.0)))))
-        x1 = max(x0, min(w, int(math.ceil(float(rx1) - min(cdx_min, 0.0)))))
-        y1 = max(y0, min(h, int(math.ceil(float(ry1) - min(cdy_min, 0.0)))))
+        rx0 = max(0, min(w, int(roi_xyxy[0])))
+        ry0 = max(0, min(h, int(roi_xyxy[1])))
+        rx1 = max(rx0, min(w, int(roi_xyxy[2])))
+        ry1 = max(ry0, min(h, int(roi_xyxy[3])))
+        if rx1 <= rx0 or ry1 <= ry0:
+            return None
+        ref_x0 = int(math.floor(float(rx0) - float(finite_dx.max())))
+        ref_y0 = int(math.floor(float(ry0) - float(finite_dy.max())))
+        ref_x1 = int(math.ceil(float(rx1) - float(finite_dx.min())))
+        ref_y1 = int(math.ceil(float(ry1) - float(finite_dy.min())))
     else:
-        ux0, uy0, ux1, uy1 = float(w), float(h), 0.0, 0.0
+        ux0, uy0, ux1, uy1 = math.inf, math.inf, -math.inf, -math.inf
         found_bb = False
         for lt in usable:
             bb = _matte_bbox_xyxy(person_mattes[lt], h, w)
@@ -352,11 +523,44 @@ def build_shot_clean_plate(
         if not found_bb:
             return None
         pad = 32
-        x0 = max(0, min(w, int(math.floor(ux0)) - pad))
-        y0 = max(0, min(h, int(math.floor(uy0)) - pad))
-        x1 = max(x0, min(w, int(math.ceil(ux1)) + pad))
-        y1 = max(y0, min(h, int(math.ceil(uy1)) + pad))
+        ref_x0 = int(math.floor(ux0)) - pad
+        ref_y0 = int(math.floor(uy0)) - pad
+        ref_x1 = int(math.ceil(ux1)) + pad
+        ref_y1 = int(math.ceil(uy1)) + pad
 
+    # Intersect with actual usable frame coverage (never clamps to frame-0 [0..w, 0..h]!)
+    ref_x0 = max(ref_x0, union_x0)
+    ref_y0 = max(ref_y0, union_y0)
+    ref_x1 = min(ref_x1, union_x1)
+    ref_y1 = min(ref_y1, union_y1)
+
+    # Sane memory cap: <= 2.5x frame dimensions AND <= +2048 px padding per axis (prevents whip-pan OOM)
+    max_mosaic_w = max(w, min(int(math.ceil(2.5 * float(w))), w + 2048))
+    max_mosaic_h = max(h, min(int(math.ceil(2.5 * float(h))), h + 2048))
+    if (ref_x1 - ref_x0) > max_mosaic_w:
+        cx_cap = (ref_x0 + ref_x1) // 2
+        ref_x0 = cx_cap - (max_mosaic_w // 2)
+        ref_x1 = ref_x0 + max_mosaic_w
+    if (ref_y1 - ref_y0) > max_mosaic_h:
+        cy_cap = (ref_y0 + ref_y1) // 2
+        ref_y0 = cy_cap - (max_mosaic_h // 2)
+        ref_y1 = ref_y0 + max_mosaic_h
+
+    mw_cur = ref_x1 - ref_x0
+    mh_cur = ref_y1 - ref_y0
+    max_pixels = 16_000_000
+    if mw_cur > 0 and mh_cur > 0 and (mw_cur * mh_cur) > max_pixels:
+        sc_cap = math.sqrt(float(max_pixels) / float(mw_cur * mh_cur))
+        new_w = max(2, int(math.floor(mw_cur * sc_cap)))
+        new_h = max(2, int(math.floor(mh_cur * sc_cap)))
+        cx_cap = (ref_x0 + ref_x1) // 2
+        cy_cap = (ref_y0 + ref_y1) // 2
+        ref_x0 = cx_cap - (new_w // 2)
+        ref_x1 = ref_x0 + new_w
+        ref_y0 = cy_cap - (new_h // 2)
+        ref_y1 = ref_y0 + new_h
+
+    x0, y0, x1, y1 = ref_x0, ref_y0, ref_x1, ref_y1
     rh, rw = y1 - y0, x1 - x0
     if rh < 2 or rw < 2:
         return None
@@ -365,29 +569,45 @@ def build_shot_clean_plate(
     dil_kernel = _ellipse_kernel(dil_k) if dil_k > 1 else None
     dil_pad = (dil_k // 2) + 2 if dil_k > 1 else 0
 
-    bg_acc = np.zeros((rh, rw, 3), dtype=np.float32)
-    bg_cnt = np.zeros((rh, rw), dtype=np.float32)
+    bg_mean = np.zeros((rh, rw, 3), dtype=np.float32)
+    bg_m2 = np.zeros((rh, rw, 3), dtype=np.float32)
+    bg_cnt = np.zeros((rh, rw), dtype=np.int32)
     xs_ref = np.arange(x0, x1, dtype=np.float32)
     ys_ref = np.arange(y0, y1, dtype=np.float32)
+    cur_gain = 1.0
 
     for lt in usable:
         cdx_lt = float(cdx_arr[lt])
         cdy_lt = float(cdy_arr[lt])
-        if math.hypot(cdx_lt, cdy_lt) < 0.25:
-            px0, py0 = x0 - dil_pad, y0 - dil_pad
-            px1, py1 = x1 + dil_pad, y1 + dil_pad
+        if math.hypot(cdx_lt, cdy_lt) < 1e-3:
+            ix0, iy0 = max(x0, 0), max(y0, 0)
+            ix1, iy1 = min(x1, w), min(y1, h)
+            if ix1 <= ix0 or iy1 <= iy0:
+                continue
+            ih, iw = iy1 - iy0, ix1 - ix0
+            px0, py0 = ix0 - dil_pad, iy0 - dil_pad
+            px1, py1 = ix1 + dil_pad, iy1 + dil_pad
             alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w)
             if alpha_pad is None:
                 continue
             fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
             dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
-            dil_win = dil_u8[dil_pad : dil_pad + rh, dil_pad : dil_pad + rw] if dil_pad > 0 else dil_u8
-            ext = (dil_win == 0).astype(np.float32)
-            if not bool(ext.any()):
+            dil_win = dil_u8[dil_pad : dil_pad + ih, dil_pad : dil_pad + iw] if dil_pad > 0 else dil_u8
+            rgb_win = _frame_slice_to_f32(frames_shot[lt], iy0, iy1, ix0, ix1)
+            ext_b = (dil_win == 0) & np.all(np.isfinite(rgb_win), axis=-1)
+            if not bool(ext_b.any()):
                 continue
-            rgb_win = _frame_slice_to_f32(frames_shot[lt], y0, y1, x0, x1)
-            bg_acc += rgb_win * ext[..., None]
-            bg_cnt += ext
+            my0, my1 = iy0 - y0, iy1 - y0
+            mx0, mx1 = ix0 - x0, ix1 - x0
+            g_apply, cur_gain = _estimate_smooth_frame_gain(
+                rgb_win, ext_b, bg_mean[my0:my1, mx0:mx1], bg_cnt[my0:my1, mx0:mx1], cur_gain
+            )
+            rgb_in = (
+                np.clip(rgb_win * np.float32(g_apply), np.float32(0.0), np.float32(1.0))
+                if abs(g_apply - 1.0) > 1e-4
+                else rgb_win
+            )
+            _welford_accumulate(bg_mean[my0:my1, mx0:mx1], bg_m2[my0:my1, mx0:mx1], bg_cnt[my0:my1, mx0:mx1], rgb_in, ext_b)
         else:
             fx0 = max(0, int(math.floor(float(x0) + cdx_lt)) - 2)
             fy0 = max(0, int(math.floor(float(y0) + cdy_lt)) - 2)
@@ -404,9 +624,11 @@ def build_shot_clean_plate(
             fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
             dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
             dil_crop = dil_u8[dil_pad : dil_pad + fh_s, dil_pad : dil_pad + fw_s] if dil_pad > 0 else dil_u8
-            ext_src = (dil_crop == 0).astype(np.float32)
-            if not bool(ext_src.any()):
+            rgb_src = _frame_slice_to_f32(frames_shot[lt], fy0, fy1, fx0, fx1)
+            ext_src_b = (dil_crop == 0) & np.all(np.isfinite(rgb_src), axis=-1)
+            if not bool(ext_src_b.any()):
                 continue
+            ext_src = ext_src_b.astype(np.float32)
 
             sx_vec = xs_ref + np.float32(cdx_lt - float(fx0))
             sy_vec = ys_ref + np.float32(cdy_lt - float(fy0))
@@ -420,9 +642,8 @@ def build_shot_clean_plate(
             my0, my1 = int(vy[0]), int(vy[-1]) + 1
             map_x, map_y = np.meshgrid(sx_vec[mx0:mx1], sy_vec[my0:my1])
 
-            rgb_src = _frame_slice_to_f32(frames_shot[lt], fy0, fy1, fx0, fx1)
             packed = np.empty((fh_s, fw_s, 4), dtype=np.float32)
-            packed[..., :3] = rgb_src * ext_src[..., None]
+            packed[..., :3] = np.where(ext_src_b[..., None], rgb_src, np.float32(0.0))
             packed[..., 3] = ext_src
             warped = cv2.remap(
                 packed,
@@ -433,7 +654,7 @@ def build_shot_clean_plate(
                 borderValue=0.0,
             )
             ext_w = warped[..., 3]
-            pure = ext_w > np.float32(0.99)
+            pure = (ext_w > np.float32(0.99)) & np.all(np.isfinite(warped[..., :3]), axis=-1)
             if not bool(pure.any()):
                 continue
             rgb_clean = np.clip(
@@ -441,16 +662,33 @@ def build_shot_clean_plate(
                 np.float32(0.0),
                 np.float32(1.0),
             )
-            pure_f = pure.astype(np.float32)
-            bg_acc[my0:my1, mx0:mx1] += rgb_clean * pure_f[..., None]
-            bg_cnt[my0:my1, mx0:mx1] += pure_f
+            g_apply, cur_gain = _estimate_smooth_frame_gain(
+                rgb_clean, pure, bg_mean[my0:my1, mx0:mx1], bg_cnt[my0:my1, mx0:mx1], cur_gain
+            )
+            rgb_in = (
+                np.clip(rgb_clean * np.float32(g_apply), np.float32(0.0), np.float32(1.0))
+                if abs(g_apply - 1.0) > 1e-4
+                else rgb_clean
+            )
+            _welford_accumulate(bg_mean[my0:my1, mx0:mx1], bg_m2[my0:my1, mx0:mx1], bg_cnt[my0:my1, mx0:mx1], rgb_in, pure)
 
-    valid = bg_cnt >= np.float32(0.95)
+    has_obs = bg_cnt >= 1
+    if not bool(has_obs.any()):
+        return None
+    multi_obs = bg_cnt >= 2
+    rms_std = np.zeros((rh, rw), dtype=np.float32)
+    if bool(multi_obs.any()):
+        var_rgb = np.maximum(
+            bg_m2[multi_obs] / bg_cnt[multi_obs, None].astype(np.float32),
+            np.float32(0.0),
+        )
+        rms_std[multi_obs] = np.sqrt(np.mean(var_rgb, axis=-1))
+    valid = has_obs & ((~multi_obs) | (rms_std <= np.float32(0.08)))
     if not bool(valid.any()):
         return None
     bg_rgb_f32 = np.where(
         valid[..., None],
-        np.clip(bg_acc / np.maximum(bg_cnt[..., None], np.float32(1.0)), np.float32(0.0), np.float32(1.0)),
+        np.clip(bg_mean, np.float32(0.0), np.float32(1.0)),
         np.float32(0.0),
     ).astype(np.float32)
 
@@ -569,8 +807,10 @@ def resolve_clean_plate_roi(
     y1: int = 0,
     vacated_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
-    """Resolve Tier-1 temporal mosaic with Tier-2 eroded pull-push fallback for an ROI."""
-    rh, rw = src_roi_f32.shape[:2]
+    """Resolve Tier-1 temporal mosaic (with exposure matching & residual gate) and Tier-2 pull-push fallback."""
+    src_f32 = np.asarray(src_roi_f32, dtype=np.float32)
+    alpha_f32 = np.asarray(alpha_roi_f32, dtype=np.float32)
+    rh, rw = src_f32.shape[:2]
     eff_x1 = x1 if x1 > x0 else (x0 + rw)
     eff_y1 = y1 if y1 > y0 else (y0 + rh)
 
@@ -582,26 +822,89 @@ def resolve_clean_plate_roi(
 
     if shot_plate is not None:
         bg_t1, valid_t1 = shot_plate.sample_for_frame(lt, x0, y0, eff_x1, eff_y1)
-        if vac_b is not None:
-            if vac_cnt == 0:
-                bg_out = np.where(valid_t1[..., None], bg_t1, src_roi_f32).astype(np.float32, copy=False)
-                return (bg_out, 0.0)
-            unobs_mask = vac_b & (~valid_t1)
-            unobs_cnt = int(unobs_mask.sum())
-            unobs_frac = float(unobs_cnt) / float(vac_cnt)
-            if unobs_cnt == 0:
-                bg_out = np.where(valid_t1[..., None], bg_t1, src_roi_f32).astype(np.float32, copy=False)
-                return (bg_out, 0.0)
-            bg_t2, _ = build_eroded_pull_push_plate(src_roi_f32, alpha_roi_f32)
-            B_roi = np.where(valid_t1[..., None], bg_t1, bg_t2).astype(np.float32, copy=False)
-            return (B_roi, unobs_frac)
+        use_t1 = bool(valid_t1.any())
+        if use_t1:
+            ext_raw_b = (
+                np.isfinite(alpha_f32)
+                & (alpha_f32 < np.float32(0.02))
+                & valid_t1
+                & np.all(np.isfinite(src_f32), axis=-1)
+                & np.all(np.isfinite(bg_t1), axis=-1)
+            )
+            ext_shared = cv2.erode(ext_raw_b.astype(np.uint8), _ellipse_kernel(3)) > 0
+            if int(ext_shared.sum()) >= 16:
+                orig_ext = src_f32[ext_shared]
+                plate_ext = bg_t1[ext_shared]
+                gain = np.ones(3, dtype=np.float32)
+                raw_gains = np.ones(3, dtype=np.float32)
+                active_gains: list[float] = []
+                for ch in range(3):
+                    o_c = orig_ext[:, ch]
+                    p_c = plate_ext[:, ch]
+                    bright_p = p_c >= np.float32(0.04)
+                    if int(bright_p.sum()) >= 8:
+                        r_vals = (o_c[bright_p] + np.float32(1e-4)) / (p_c[bright_p] + np.float32(1e-4))
+                        g_raw = float(np.median(r_vals))
+                        is_active = True
+                    else:
+                        lo_i = max(0, int(0.1 * len(o_c)))
+                        hi_i = max(lo_i + 1, int(0.9 * len(o_c)))
+                        o_tm = float(np.mean(np.sort(o_c)[lo_i:hi_i]))
+                        p_tm = float(np.mean(np.sort(p_c)[lo_i:hi_i]))
+                        if p_tm >= 0.015:
+                            g_raw = (o_tm + 1e-3) / (p_tm + 1e-3)
+                            is_active = True
+                        else:
+                            g_raw = 1.0
+                            is_active = False
+                    if not math.isfinite(g_raw):
+                        g_raw = 1.0
+                    raw_gains[ch] = np.float32(g_raw)
+                    g_clamped = max(0.35, min(2.5, g_raw))
+                    gain[ch] = np.float32(g_clamped)
+                    if is_active:
+                        active_gains.append(g_clamped)
 
-        if bool(valid_t1.all()):
-            return (bg_t1, 0.0)
-        bg_t2, _ = build_eroded_pull_push_plate(src_roi_f32, alpha_roi_f32)
-        B_roi = np.where(valid_t1[..., None], bg_t1, bg_t2).astype(np.float32, copy=False)
-        return (B_roi, 0.0)
+                plate_ext_adj = np.clip(plate_ext * gain[None, :], np.float32(0.0), np.float32(1.0))
+                ext_mae = float(np.mean(np.abs(plate_ext_adj - orig_ext)))
+                gain_hit_clamp = bool(np.any((raw_gains < np.float32(0.35)) | (raw_gains > np.float32(2.5))))
+                channel_div = (
+                    (max(active_gains) / max(min(active_gains), 1e-4)) > 2.0
+                    if len(active_gains) >= 2
+                    else False
+                )
+                if (
+                    (not math.isfinite(ext_mae))
+                    or ext_mae > 0.08
+                    or ((gain_hit_clamp or channel_div) and ext_mae > 0.04)
+                ):
+                    use_t1 = False
+                else:
+                    bg_t1 = np.clip(bg_t1 * gain[None, None, :], np.float32(0.0), np.float32(1.0)).astype(
+                        np.float32, copy=False
+                    )
+
+        if use_t1:
+            if vac_b is not None:
+                if vac_cnt == 0:
+                    bg_out = np.where(valid_t1[..., None], bg_t1, src_f32).astype(np.float32, copy=False)
+                    return (bg_out, 0.0)
+                unobs_mask = vac_b & (~valid_t1)
+                unobs_cnt = int(unobs_mask.sum())
+                unobs_frac = float(unobs_cnt) / float(vac_cnt)
+                if unobs_cnt == 0:
+                    bg_out = np.where(valid_t1[..., None], bg_t1, src_f32).astype(np.float32, copy=False)
+                    return (bg_out, 0.0)
+                bg_t2, _ = build_eroded_pull_push_plate(src_f32, alpha_f32)
+                B_roi = np.where(valid_t1[..., None], bg_t1, bg_t2).astype(np.float32, copy=False)
+                return (B_roi, unobs_frac)
+
+            if bool(valid_t1.all()):
+                return (bg_t1, 0.0)
+            bg_t2, _ = build_eroded_pull_push_plate(src_f32, alpha_f32)
+            B_roi = np.where(valid_t1[..., None], bg_t1, bg_t2).astype(np.float32, copy=False)
+            return (B_roi, 0.0)
 
     unobs_frac = 1.0 if (vac_b is not None and vac_cnt > 0) else 0.0
-    bg_t2, _ = build_eroded_pull_push_plate(src_roi_f32, alpha_roi_f32)
+    bg_t2, _ = build_eroded_pull_push_plate(src_f32, alpha_f32)
     return (bg_t2, unobs_frac)

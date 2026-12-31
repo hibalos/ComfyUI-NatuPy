@@ -40,11 +40,12 @@ from .surface3d import Surface3DGeometryCache, build_3d_svf_field
 from .tps import (
     _active_sides_for_weights,
     _project_3d_to_canonical_mm,
-    _project_n3_apex_xy,
     _side_visibility_weights_for_yaw,
+    _smootherstep,
     _thorax_origin_from_anchor,
     compute_frontal_x_scale,
     get_canonical_rest,
+    project_primary_n3_lobe_xy,
 )
 
 
@@ -316,12 +317,21 @@ def warp_still_image_canvas(
         return _passthrough_result(ref_batch, "SKIPPED_MATTE_COLLAPSE: cached_track_missing_mattes")
 
     ext_zero_hw: np.ndarray | None = (ext_full_hw <= np.float32(0.0)) if ext_full_hw is not None else None
+    strict_bg_hw: np.ndarray | None = (
+        (fg_bin <= np.float32(0.01))
+        if (bg_lock_mode == "strict_interior" and ext_zero_hw is None and matte0 is not None)
+        else None
+    )
+    if ext_zero_hw is not None and strict_bg_hw is not None:
+        bg_lock_zero_hw: np.ndarray | None = ext_zero_hw | strict_bg_hw
+    else:
+        bg_lock_zero_hw = ext_zero_hw if ext_zero_hw is not None else strict_bg_hw
     if ext_zero_hw is not None:
         fg_bin = fg_bin.copy()
         fg_bin[ext_zero_hw] = np.float32(0.0)
     fg_alpha = cv2.GaussianBlur(fg_bin, (5, 5), 1.2)
-    if ext_zero_hw is not None:
-        fg_alpha[ext_zero_hw] = np.float32(0.0)
+    if bg_lock_zero_hw is not None:
+        fg_alpha[bg_lock_zero_hw] = np.float32(0.0)
 
     # Tier-2 eroded-exterior normalized pull-push background plate (ZERO foreground color bleed, ZERO Telea!)
     bg_plate_f32 = build_eroded_pull_push_plate(ref_batch[0], fg_bin)[0]
@@ -343,7 +353,9 @@ def warp_still_image_canvas(
         tilt_rad,
         ppm,
     )
-    apx0, apy0 = _project_n3_apex_xy(ox, oy, canon_rest_L, canon_rest_R, sw_map, yaw0, tilt_rad, ppm, x_scale=x_scale)
+    apx0, apy0 = project_primary_n3_lobe_xy(
+        ox, oy, canon_rest_L, canon_rest_R, sw_map, yaw0, tilt_rad, ppm, x_scale=x_scale
+    )
 
     th_max = float(np.max(sim.thorax_y_mm))
     ty_px = (th_max - sim.thorax_y_mm) * ppm * float(thorax_scale)
@@ -467,38 +479,35 @@ def warp_still_image_canvas(
                 ext_person_roi=(ext_full_hw[by0:by1, bx0:bx1] if ext_full_hw is not None else None),
                 compositor_matte=(matte0 if use_unified_still else None),
             )
-            if ext_zero_hw is not None:
-                warped_subj[ext_zero_hw] = ref_batch[0][ext_zero_hw]
-                cm_f[ext_zero_hw] = np.float32(0.0)
+            if bg_lock_zero_hw is not None:
+                warped_subj[bg_lock_zero_hw] = ref_batch[0][bg_lock_zero_hw]
+                cm_f[bg_lock_zero_hw] = np.float32(0.0)
 
         signed_dy_still.append(round(float(sdy_f[0]), 3) if sdy_f else 0.0)
         if clamped_f:
             any_clamped = True
         min_det_j_all = min(min_det_j_all, min_j_f)
 
-        no_rigid_shift = float(thorax_scale) == 0.0 or (float(tx_px[f]) == 0.0 and float(ty_px[f]) == 0.0)
-        if no_rigid_shift:
+        def _compute_base_composite() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             if use_unified_still:
-                write_support = cm_f > np.float32(1e-4)
-                comp = np.where(write_support[..., None], warped_subj, ref_batch[0])
-                comp_mask_f = np.where(write_support, np.clip(cm_f, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
-                hopped_lm = lm_f
-            else:
-                hopped_subj = warped_subj
-                hopped_alpha_2d = fg_alpha
-                comp = np.clip(
-                    hopped_subj * hopped_alpha_2d[..., None] + bg_plate_f32 * (np.float32(1.0) - hopped_alpha_2d[..., None]),
-                    np.float32(0.0),
-                    np.float32(1.0),
-                )
-                write_support = cm_f > np.float32(1e-4)
-                mask_val = np.maximum(cm_f, hopped_alpha_2d)
-                if ext_zero_hw is not None:
-                    write_support = write_support & (~ext_zero_hw)
-                comp = np.where(write_support[..., None], comp, ref_batch[0])
-                comp_mask_f = np.where(write_support, np.clip(mask_val, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
-                hopped_lm = lm_f
-        else:
+                ws_b = cm_f > np.float32(1e-4)
+                c_b = np.where(ws_b[..., None], warped_subj, ref_batch[0])
+                cm_b = np.where(ws_b, np.clip(cm_f, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+                return (c_b, cm_b, lm_f)
+            c_b = np.clip(
+                warped_subj * fg_alpha[..., None] + bg_plate_f32 * (np.float32(1.0) - fg_alpha[..., None]),
+                np.float32(0.0),
+                np.float32(1.0),
+            )
+            ws_b = cm_f > np.float32(1e-4)
+            mv_b = np.maximum(cm_f, fg_alpha)
+            if bg_lock_zero_hw is not None:
+                ws_b = ws_b & (~bg_lock_zero_hw)
+            c_b = np.where(ws_b[..., None], c_b, ref_batch[0])
+            cm_b = np.where(ws_b, np.clip(mv_b, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+            return (c_b, cm_b, lm_f)
+
+        def _compute_shifted_composite() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             eff_alpha = fg_alpha
             if use_unified_still and fld_f is not None and roi_box_f is not None:
                 bx0, by0, bx1, by1 = roi_box_f
@@ -534,29 +543,48 @@ def warp_still_image_canvas(
                 eff_alpha, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0
             )
             hopped_cm = cv2.warpAffine(cm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            hopped_lm = cv2.warpAffine(lm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
-            comp = np.clip(
+            s_lm = cv2.warpAffine(lm_f, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+            c_s = np.clip(
                 hopped_subj * hopped_alpha_2d[..., None] + bg_plate_f32 * (np.float32(1.0) - hopped_alpha_2d[..., None]),
                 np.float32(0.0),
                 np.float32(1.0),
             )
-            write_support = (
+            ws_s = (
                 (fg_alpha > np.float32(1e-4))
                 | (eff_alpha > np.float32(1e-4))
                 | (hopped_alpha_2d > np.float32(1e-4))
                 | (hopped_cm > np.float32(1e-4))
             )
-            mask_val = np.maximum(np.maximum(hopped_cm, hopped_alpha_2d), np.maximum(fg_alpha, eff_alpha))
-            if ext_zero_hw is not None:
-                write_support = write_support & (~ext_zero_hw)
-            comp = np.where(write_support[..., None], comp, ref_batch[0])
-            comp_mask_f = np.where(write_support, np.clip(mask_val, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+            mv_s = np.maximum(np.maximum(hopped_cm, hopped_alpha_2d), np.maximum(fg_alpha, eff_alpha))
+            if bg_lock_zero_hw is not None:
+                ws_s = ws_s & (~bg_lock_zero_hw)
+            c_s = np.where(ws_s[..., None], c_s, ref_batch[0])
+            cm_s = np.where(ws_s, np.clip(mv_s, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+            return (c_s, cm_s, s_lm)
 
-        if ext_zero_hw is not None:
-            comp[ext_zero_hw] = ref_batch[0][ext_zero_hw]
-            comp_mask_f[ext_zero_hw] = np.float32(0.0)
+        shift_mag = math.hypot(float(tx_px[f]), float(ty_px[f]))
+        shift_gate = 0.0 if float(thorax_scale) <= 0.0 else float(_smootherstep(shift_mag, 0.0, 0.25))
+        if shift_gate <= 0.0:
+            comp, comp_mask_f, hopped_lm = _compute_base_composite()
+        elif shift_gate >= 1.0:
+            comp, comp_mask_f, hopped_lm = _compute_shifted_composite()
+        else:
+            base_comp, base_cm, base_lm = _compute_base_composite()
+            shifted_comp, shifted_cm, shifted_lm = _compute_shifted_composite()
+            g_f32 = np.float32(shift_gate)
+            comp = np.clip(base_comp + (shifted_comp - base_comp) * g_f32, np.float32(0.0), np.float32(1.0))
+            comp_mask_f = np.clip(base_cm + (shifted_cm - base_cm) * g_f32, np.float32(0.0), np.float32(1.0))
+            hopped_lm = np.clip(base_lm + (shifted_lm - base_lm) * g_f32, np.float32(0.0), np.float32(1.0))
+            zero_cm = comp_mask_f <= np.float32(1e-6)
+            if bool(zero_cm.any()):
+                comp = np.where(zero_cm[..., None], ref_batch[0], comp)
+                comp_mask_f = np.where(zero_cm, np.float32(0.0), comp_mask_f)
+
+        if bg_lock_zero_hw is not None:
+            comp[bg_lock_zero_hw] = ref_batch[0][bg_lock_zero_hw]
+            comp_mask_f[bg_lock_zero_hw] = np.float32(0.0)
             hopped_lm = hopped_lm.copy()
-            hopped_lm[ext_zero_hw] = np.float32(0.0)
+            hopped_lm[bg_lock_zero_hw] = np.float32(0.0)
         out_f32[f] = comp
         comp_masks[f] = comp_mask_f
         latent_masks[f] = hopped_lm
@@ -584,6 +612,38 @@ def warp_still_image_canvas(
             dbg_u8[f] = vis
 
     latent_masks = group_latent_mask_temporal(latent_masks, video_vae_stride, shot_bounds=[(0, n)])
+    if bg_lock_zero_hw is not None:
+        latent_masks = latent_masks.copy()
+        latent_masks[:, bg_lock_zero_hw] = np.float32(0.0)
+
+    max_pix_diff = float(np.max(np.abs(out_f32 - ref_batch[0][None, ...]))) if out_f32.size > 0 else 0.0
+    max_cm = float(comp_masks.max()) if comp_masks.size > 0 else 0.0
+    max_lm = float(latent_masks.max()) if latent_masks.size > 0 else 0.0
+    zero_motion = (max_cm <= 1e-6) and (max_lm <= 1e-6) and (max_pix_diff <= 1e-6)
+    if zero_motion:
+        out_f32[:] = ref_batch[0]
+        comp_masks.fill(np.float32(0.0))
+        latent_masks.fill(np.float32(0.0))
+        applied_out = False
+        needs_stage2_out = False
+        reason_out = (
+            f"SKIPPED_ZERO_MOTION: still_image_canvas produced zero pixel change "
+            f"(strength={eff_strength:g}, thorax_scale={float(thorax_scale):g})."
+        )
+    else:
+        applied_out = True
+        needs_stage2_out = bool(
+            float(thorax_scale) > 0.0
+            or any_clamped
+            or any_svf_strain_clamped
+            or peak_strain_all > 2.8
+            or max_lm > 0.05
+        )
+        reason_out = (
+            f"APPLIED (still_image_canvas, {n}f, {shot.detection_method}, "
+            f"view={shot.view_angle}, {sim.volume_ml:g}mL {sim.condition})"
+        )
+
     dbg_f32 = (dbg_u8.astype(np.float32) / 255.0) if render_debug else out_f32[:1]
 
     if bg_lock_mode == "off":
@@ -596,7 +656,7 @@ def warp_still_image_canvas(
         still_strategy = "strict_interior"
 
     telemetry = {
-        "applied": True,
+        "applied": applied_out,
         "mode": "still_image_canvas",
         "warp_engine": "svf_3d_v040",
         "detection_method": shot.detection_method,
@@ -617,7 +677,7 @@ def warp_still_image_canvas(
         "min_singular_value": round(min_sv_all, 3),
         "max_singular_value": round(max_sv_all, 3),
         "d_over_l_ratio": round(max_d_over_l_all, 3),
-        "needs_stage2": True,
+        "needs_stage2": needs_stage2_out,
         "video_vae_stride": video_vae_stride,
         "signed_dy_series_px": signed_dy_still,
         "apex_x_series_px": apex_x_still,
@@ -630,13 +690,10 @@ def warp_still_image_canvas(
         images_rgb=out_f32,
         bust_mask=comp_masks,
         debug_rgb=dbg_f32,
-        applied=True,
-        reason=(
-            f"APPLIED (still_image_canvas, {n}f, {shot.detection_method}, "
-            f"view={shot.view_angle}, {sim.volume_ml:g}mL {sim.condition})"
-        ),
+        applied=applied_out,
+        reason=reason_out,
         telemetry=telemetry,
         sim=sim,
         latent_mask=latent_masks,
-        needs_stage2=True,
+        needs_stage2=needs_stage2_out,
     )

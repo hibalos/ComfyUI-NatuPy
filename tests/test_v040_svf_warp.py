@@ -27,12 +27,15 @@ import cv2
 import numpy as np
 import pytest
 
-from natupy_comfy import tracker, warp
+from natupy_comfy import cli, tracker, warp
 from natupy_comfy.perception.protocol import AlphaROI
 from natupy_comfy.physics import MOVING_CONTROL_POINTS, simulate_from_activity
+from natupy_comfy.warp.bg_lock import alpha_roi_to_full_mask
 from natupy_comfy.warp.clean_plate import (
+    ShotCleanPlate,
     build_eroded_pull_push_plate,
     build_shot_clean_plate,
+    resolve_clean_plate_roi,
 )
 from natupy_comfy.warp.jacobian import compute_pixel_det_j_min
 from natupy_comfy.warp.render import _finalize_and_remap_roi, _sample_svf_field_to_roi
@@ -44,9 +47,13 @@ from natupy_comfy.warp.surface3d import (
 )
 from natupy_comfy.warp.svf import SVFMetrics, integrate_svf
 from natupy_comfy.warp.tps import (
+    _project_n3_apex_xy,
     _side_visibility_weights_for_yaw,
+    compute_frontal_x_scale,
     evaluate_rendered_n3_lobes,
     get_canonical_rest,
+    project_primary_n3_lobe_xy,
+    solve_rendered_n3_displacement,
 )
 
 SMOKE_VIDEO = os.environ.get("NATUPY_SMOKE_VIDEO", "").strip()
@@ -586,25 +593,21 @@ def test_v040_static_iron_rule_ast_and_source_audit():
                 mod = node.module or ""
                 assert not mod.startswith("torch"), f"Forbidden torch import in {py_file}"
 
-    # Zero yaw-threshold comparisons (>= 45, < 45, < 48, >= 60, >= 70) in core warp modules
-    yaw_audited_files = (
-        "surface3d.py",
-        "svf.py",
-        "clean_plate.py",
-        "render.py",
-        "bg_lock.py",
-        "pipeline.py",
-        "still.py",
-    )
+    # Zero yaw-threshold switches (45/48/50/60/70 deg or 0.55 cos-yaw) across EVERY natupy_comfy/warp/*.py module (including tps.py)
+    yaw_audited_paths = sorted(py_files)
+    assert any(p.name == "tps.py" for p in yaw_audited_paths), "tps.py must be audited alongside all warp/*.py modules"
     forbidden_cmp_specs = (
         (ast.GtE, 45.0),
         (ast.Lt, 45.0),
         (ast.Lt, 48.0),
+        (ast.GtE, 50.0),
+        (ast.Lt, 50.0),
         (ast.GtE, 60.0),
         (ast.GtE, 70.0),
     )
-    forbidden_rad_vals = tuple(math.radians(d) for d in (45.0, 48.0, 60.0, 70.0))
-    regex_yaw_thresh = re.compile(r"(?:>=\s*45|(?<!<)<\s*45|(?<!<)<\s*48|>=\s*60|>=\s*70)\b")
+    forbidden_yaw_vals = (45.0, 48.0, 50.0, 60.0, 70.0, 0.55)
+    forbidden_rad_vals = tuple(math.radians(d) for d in (45.0, 48.0, 50.0, 60.0, 70.0))
+    regex_yaw_thresh = re.compile(r"(?:>=\s*45|(?<!<)<\s*45|(?<!<)<\s*48|>=\s*50|(?<!<)<\s*50|>=\s*60|>=\s*70)\b")
 
     def _const_num(node: ast.AST) -> float | None:
         if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
@@ -620,39 +623,53 @@ def test_v040_static_iron_rule_ast_and_source_audit():
 
     def _node_mentions_yaw(node: ast.AST) -> bool:
         for sub in ast.walk(node):
-            if isinstance(sub, ast.Name) and "yaw" in sub.id.lower():
+            if isinstance(sub, ast.Name) and ("yaw" in sub.id.lower() or sub.id.lower() == "deg"):
                 return True
             if isinstance(sub, ast.Attribute) and "yaw" in sub.attr.lower():
                 return True
         return False
 
-    for fname in yaw_audited_files:
-        fpath = WARP_PKG_DIR / fname
+    for fpath in yaw_audited_paths:
+        fname = fpath.name
         assert fpath.is_file(), f"Missing warp module {fpath}"
         src = fpath.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(fpath))
 
-        # AST inspection of all Compare nodes
+        # AST inspection of all Compare nodes and smoothstep/smootherstep yaw ramps
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Compare):
-                continue
-            operands = [node.left, *node.comparators]
-            mentions_yaw = any(_node_mentions_yaw(opnd) for opnd in operands)
-            for op, right in zip(node.ops, node.comparators):
-                val = _const_num(right)
-                if val is None:
-                    continue
-                for f_op_cls, f_val in forbidden_cmp_specs:
-                    if isinstance(op, f_op_cls) and abs(abs(val) - f_val) < 1e-6:
-                        pytest.fail(
-                            f"Forbidden yaw-threshold comparison ({f_op_cls.__name__} {f_val}) "
-                            f"at {fname}:{node.lineno}"
-                        )
-                if mentions_yaw:
-                    if any(abs(abs(val) - d) < 1e-3 for d in (45.0, 48.0, 60.0, 70.0)) or any(
-                        abs(abs(val) - rv) < 1e-3 for rv in forbidden_rad_vals
-                    ):
-                        pytest.fail(f"Forbidden yaw angle threshold ({val}) at {fname}:{node.lineno}")
+            if isinstance(node, ast.Compare):
+                operands = [node.left, *node.comparators]
+                mentions_yaw = any(_node_mentions_yaw(opnd) for opnd in operands)
+                for op, right in zip(node.ops, node.comparators):
+                    val = _const_num(right)
+                    if val is None:
+                        continue
+                    for f_op_cls, f_val in forbidden_cmp_specs:
+                        if isinstance(op, f_op_cls) and abs(abs(val) - f_val) < 1e-6:
+                            pytest.fail(
+                                f"Forbidden yaw-threshold comparison ({f_op_cls.__name__} {f_val}) "
+                                f"at {fname}:{node.lineno}"
+                            )
+                    if mentions_yaw:
+                        if any(abs(abs(val) - d) < 1e-3 for d in forbidden_yaw_vals) or any(
+                            abs(abs(val) - rv) < 1e-3 for rv in forbidden_rad_vals
+                        ):
+                            pytest.fail(f"Forbidden yaw angle threshold ({val}) at {fname}:{node.lineno}")
+            elif isinstance(node, ast.Call):
+                fn_name = (
+                    node.func.id
+                    if isinstance(node.func, ast.Name)
+                    else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                )
+                if fn_name in ("_smoothstep", "_smootherstep") and len(node.args) >= 3:
+                    if _node_mentions_yaw(node.args[0]):
+                        for arg_i in (node.args[1], node.args[2]):
+                            val = _const_num(arg_i)
+                            if val is not None and (
+                                any(abs(abs(val) - d) < 1e-3 for d in forbidden_yaw_vals)
+                                or any(abs(abs(val) - rv) < 1e-3 for rv in forbidden_rad_vals)
+                            ):
+                                pytest.fail(f"Forbidden yaw smoothstep threshold ({val}) at {fname}:{node.lineno}")
 
         # Source regex check on non-comment code lines
         for lineno, line in enumerate(src.splitlines(), start=1):
@@ -1062,21 +1079,26 @@ def test_v040_still_canvas_i2v_unity_and_exact_exclusion():
 @pytest.mark.skipif(not HAS_REAL_O1, reason="NATUPY_SMOKE_VIDEO (O1_side) not set")
 def test_v040_real_o1_side_end_to_end_acceptance():
     """Real O1_side acceptance: volumes, conditions, svf_3d_v040 + unified_3d_svf, far wall 0/255,
-    outside_mask==0, float64 detJ>=0.20, smooth convex upper contour on f=10 & f=81, zero PyTorch, fast CPU SVF."""
+    outside_mask==0, float64 detJ>=0.20, smooth bust contour on f=10,39,79,81,123, occ_cov<0.05 on f=39,79,123,
+    zero PyTorch, fast CPU SVF."""
     cap = cv2.VideoCapture(SMOKE_VIDEO)
     fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
     fs = []
-    for _ in range(90):
+    while True:
         ok, bgr = cap.read()
         if not ok:
             break
         fs.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
     cap.release()
     arr = np.stack(fs, axis=0)
-    assert arr.shape[0] >= 82, f"Expected >= 82 frames in O1_side to cover f=10 and f=81, got {arr.shape[0]}"
+    assert arr.shape[0] >= 124, f"Expected >= 124 frames in O1_side to cover f=10,39,79,81,123, got {arr.shape[0]}"
 
     tr = tracker.analyze_video_track(arr, fps=fps, compact_output=True)
     assert tr.has_eligible_subject is True
+    sh0 = tr.shots[0]
+    for fi_occ in (39, 79, 123):
+        occ_v = float(sh0.occ_coverage[fi_occ])
+        assert occ_v < 0.05, f"False-positive DIS occlusion on O1_side f={fi_occ}: occ_cov={occ_v:.4f}"
 
     eff_by_vol: dict[float, float] = {}
     n3_f10_by_vol: dict[float, float] = {}
@@ -1125,14 +1147,21 @@ def test_v040_real_o1_side_end_to_end_acceptance():
         f"Non-monotonic O1 f10 N3 dY: {n3_f10_by_vol}"
     )
 
-    # Smooth convex upper contour check on f=10 and f=81 (ZERO sharp concavity or beak spike!)
+    # Smooth bust contour check on f=10, 39, 79, 81, 123 (ZERO concavity pinch, beak spike, or shark-fin step jump!)
     assert r743_none is not None
-    for fi, min_lift in ((10, 12.0), (81, 12.0)):
+    contour_specs = (
+        (10, 12.0, -3.0),
+        (39, 12.0, -3.0),
+        (79, 8.0, -3.0),
+        (81, 12.0, -3.0),
+        (123, 12.0, -5.0),
+    )
+    for fi, min_lift, min_d1_bound in contour_specs:
         orig_f = arr[fi]
         out_f = r743_none.images_rgb[fi]
         wall_ref = orig_f[200:350, 620:720].mean(axis=(0, 1))
 
-        def _extract_contour(img: np.ndarray) -> tuple[float, np.ndarray]:
+        def _extract_contour(img: np.ndarray) -> tuple[float, np.ndarray, np.ndarray]:
             dist = np.linalg.norm(img.astype(np.float32) - wall_ref[None, None, :], axis=2)
             jm = (dist > 40.0) & (img[:, :, 0] < 110)
             xs_list = []
@@ -1143,19 +1172,33 @@ def test_v040_real_o1_side_end_to_end_acceptance():
             mx = float(xs_arr.max())
             mean_apex_y = 240.0 + float(np.mean([i for i, v in enumerate(xs_arr) if v >= mx - 2.0]))
             apex_i = int(np.argmax(xs_arr))
-            return (mean_apex_y, xs_arr[max(0, apex_i - 55) : apex_i + 1])
+            upper_seg = xs_arr[max(0, apex_i - 55) : apex_i + 1]
+            full_seg = xs_arr[max(0, apex_i - 55) : min(len(xs_arr), apex_i + 35)]
+            return (mean_apex_y, upper_seg, full_seg)
 
-        orig_apex_y, _ = _extract_contour(orig_f)
-        out_apex_y, upper = _extract_contour(out_f)
+        orig_apex_y, _, _ = _extract_contour(orig_f)
+        out_apex_y, upper, full_bust = _extract_contour(out_f)
         lift_px = float(orig_apex_y - out_apex_y)
         assert lift_px >= min_lift, f"f={fi}: expected real upward bust lift >= {min_lift} px, got {lift_px:+.1f} px"
         assert len(upper) >= 35
 
         d1 = np.diff(upper)
         d2 = np.diff(upper, 2)
-        assert float(d1.min()) >= -3.0, f"f={fi}: sharp upper-contour concavity pinch detected (min d1={d1.min():.1f})"
+        assert float(d1.min()) >= min_d1_bound, (
+            f"f={fi}: sharp upper-contour concavity pinch detected (min d1={d1.min():.1f})"
+        )
         assert float(d1.max()) <= 6.0, f"f={fi}: sharp upper-contour beak spike detected (max d1={d1.max():.1f})"
         assert float(np.max(np.abs(d2))) <= 6.0, f"f={fi}: jagged upper-contour curvature (max |d2|={np.max(np.abs(d2)):.1f})"
+
+        # Full upper-to-lower bust contour must also have zero shark-fin step jump
+        d1_full = np.diff(full_bust)
+        d2_full = np.diff(full_bust, 2)
+        assert float(np.max(np.abs(d1_full))) <= 6.0, (
+            f"f={fi}: shark-fin step jump in bust contour (max |d1|={np.max(np.abs(d1_full)):.1f})"
+        )
+        assert float(np.max(np.abs(d2_full))) <= 6.0, (
+            f"f={fi}: sharp curvature discontinuity in bust contour (max |d2|={np.max(np.abs(d2_full)):.1f})"
+        )
 
     # Condition ordering on real O1_side: sports < bra < bikini < none
     c_eff: dict[str, float] = {"none": eff_by_vol[743.54]}
@@ -1193,3 +1236,996 @@ def test_v040_real_o1_side_end_to_end_acceptance():
 
     # Zero PyTorch anywhere in process
     assert "torch" not in sys.modules
+
+
+# =============================================================================
+# Test 7 — R2 Audit Regression Suite (Astra + Opus + User Shark-Fin Findings)
+# =============================================================================
+
+
+def _cell_four_corner_det_j_f64(dx_f64: np.ndarray, dy_f64: np.ndarray) -> np.ndarray:
+    """Return (H-1, W-1, 4) float64 4-corner Jacobian determinants for backward map (x - dx, y - dy)."""
+    mx = np.arange(dx_f64.shape[1], dtype=np.float64)[None, :] - dx_f64
+    my = np.arange(dx_f64.shape[0], dtype=np.float64)[:, None] - dy_f64
+    dx_t = mx[:-1, 1:] - mx[:-1, :-1]
+    dy_t = my[:-1, 1:] - my[:-1, :-1]
+    dx_b = mx[1:, 1:] - mx[1:, :-1]
+    dy_b = my[1:, 1:] - my[1:, :-1]
+    dx_l = mx[1:, :-1] - mx[:-1, :-1]
+    dy_l = my[1:, :-1] - my[:-1, :-1]
+    dx_r = mx[1:, 1:] - mx[:-1, 1:]
+    dy_r = my[1:, 1:] - my[:-1, 1:]
+    return np.stack(
+        [
+            dx_t * dy_l - dy_t * dx_l,
+            dx_t * dy_r - dy_t * dx_r,
+            dx_b * dy_l - dy_b * dx_l,
+            dx_b * dy_r - dy_b * dx_r,
+        ],
+        axis=-1,
+    )
+
+
+def test_v040_r2_border_clipped_remap_det_j_invariant():
+    """Astra P0-1: Border-clipped remap preserves float64 4-corner detJ >= 0.20 with 0 collapsed cells on all 4 borders."""
+    h, w, ppm = 360, 400, 0.8
+    rng = np.random.default_rng(2026)
+    img_u8 = rng.integers(20, 235, size=(h, w, 3), dtype=np.uint8)
+
+    border_cases = (
+        ("top_exact_repro", 200.0, 75.0, _const_disp_mm(0.0, -25.0, 0.0)),
+        ("bottom_border", 200.0, float(h - 75), _const_disp_mm(0.0, 25.0, 0.0)),
+        ("left_border", 75.0, 180.0, _const_disp_mm(25.0, 0.0, 0.0)),
+        ("right_border", float(w - 75), 180.0, _const_disp_mm(-25.0, 0.0, 0.0)),
+        ("top_left_corner", 75.0, 75.0, _const_disp_mm(25.0, -25.0, 0.0)),
+    )
+
+    for label, ox, oy, disp in border_cases:
+        svf_res = build_3d_svf_field(disp, disp, 0.0, 0.0)
+        samp = _sample_svf_field_to_roi(svf_res, ox, oy, ppm, h, w)
+        assert samp is not None, f"{label}: failed to sample SVF field"
+        x0, y0, x1, y1, dx_raw, dy_raw, sup_roi, lm_roi = samp
+
+        # Confirm exact repro actually touches the frame boundary before border guard
+        if label == "top_exact_repro":
+            assert y0 == 0 and float(np.max(dy_raw)) > 10.0
+
+        out_u8 = img_u8.copy()
+        zero_fb: list[bool] = []
+        _, _, _, _, _, min_det_j_px, eff_disp_px, captured = _finalize_and_remap_roi(
+            img_u8,
+            out_u8,
+            x0,
+            y0,
+            x1,
+            y1,
+            dx_raw.copy(),
+            dy_raw.copy(),
+            sup_roi.copy(),
+            lm_roi.copy(),
+            None,
+            has_external_matte=False,
+            capture_field=True,
+            zero_fallback_out=zero_fb,
+        )
+        assert captured is not None
+        eff_dx, eff_dy = captured
+        assert not zero_fb, f"{label}: unexpected zero-field fallback"
+        assert eff_disp_px > 2.0, f"{label}: border guard crushed displacement to {eff_disp_px:.3f} px"
+        assert min_det_j_px >= 0.20, f"{label}: reported min_det_j_px={min_det_j_px:.4f} < 0.20"
+
+        # Reconstruct exact clipped (map_x, map_y) used by cv2.remap and verify float64 4-corner Jacobian invariant
+        max_shift = int(math.ceil(max(eff_disp_px, 2.0))) + 4
+        sx0, sy0 = max(0, x0 - max_shift), max(0, y0 - max_shift)
+        sx1, sy1 = min(w, x1 + max_shift), min(h, y1 + max_shift)
+        x_local = np.arange(x0 - sx0, x1 - sx0, dtype=np.float32)[None, :]
+        y_local = np.arange(y0 - sy0, y1 - sy0, dtype=np.float32)[:, None]
+        map_x = np.clip(x_local - eff_dx, np.float32(0.0), np.float32(sx1 - sx0 - 1))
+        map_y = np.clip(y_local - eff_dy, np.float32(0.0), np.float32(sy1 - sy0 - 1))
+        clip_dx64 = x_local.astype(np.float64) - map_x.astype(np.float64)
+        clip_dy64 = y_local.astype(np.float64) - map_y.astype(np.float64)
+
+        det_min_f64 = compute_pixel_det_j_min(clip_dx64, clip_dy64)
+        assert det_min_f64 >= 0.20, f"{label}: clipped remap float64 detJ={det_min_f64:.4f} < 0.20"
+        corners = _cell_four_corner_det_j_f64(clip_dx64, clip_dy64)
+        collapsed_cells = int(np.sum(np.any(corners < 0.20, axis=-1)))
+        assert collapsed_cells == 0, f"{label}: {collapsed_cells} collapsed/folded cells (min={corners.min():.4f})"
+
+
+def test_v040_r2_auto_occlusion_no_shark_fin_and_static_bg_dis_gate():
+    """User P0 Shark-Fin + False DIS Blobs: smooth contour with 0/255 occluded region (auto),
+    clean hard alpha-over (external), and 0 false-positive DIS blobs on jumping person vs textured wall."""
+    # --- Part A: Half-occluded moving silhouette ---
+    h, w = 240, 240
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    bg = np.stack(
+        [
+            np.clip(38 + 10 * np.sin(xx * 0.11), 15, 70).astype(np.uint8),
+            np.clip(52 + 10 * np.cos(yy * 0.11), 20, 85).astype(np.uint8),
+            np.clip(78 + 12 * np.sin((xx + yy) * 0.08), 35, 110).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    sil_u8 = np.zeros((h, w), dtype=np.uint8)
+    cv2.ellipse(sil_u8, (88, 124), (72, 62), 0, 0, 360, 255, -1)
+    alpha_full = cv2.GaussianBlur(sil_u8.astype(np.float32) / 255.0, (5, 5), 1.0)
+    fg_tex = np.stack(
+        [
+            np.clip(215 + 15 * np.sin(xx * 0.15), 180, 245).astype(np.uint8),
+            np.clip(185 + 15 * np.cos(yy * 0.15), 150, 220).astype(np.uint8),
+            np.clip(210 + 12 * np.sin((xx - yy) * 0.12), 180, 240).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    img_auto = np.clip(
+        np.rint(fg_tex.astype(np.float32) * alpha_full[..., None] + bg.astype(np.float32) * (1.0 - alpha_full[..., None])),
+        0,
+        255,
+    ).astype(np.uint8)
+
+    # Smooth upward displacement concentrated over silhouette
+    x0, y0, x1, y1 = 16, 20, 220, 220
+    rh, rw = y1 - y0, x1 - x0
+    ry, rx = np.mgrid[y0:y1, x0:x1].astype(np.float32)
+    sup_roi = np.exp(-(((rx - 108.0) / 72.0) ** 2 + ((ry - 120.0) / 68.0) ** 2)).astype(np.float32)
+    dx_roi = np.zeros((rh, rw), dtype=np.float32)
+    dy_roi = (-18.0 * sup_roi).astype(np.float32)
+    lm_roi = (sup_roi > 0.25).astype(np.float32)
+
+    # Occlusion covering lower half of the moving silhouette (y >= 124)
+    occ_full = np.zeros((h, w), dtype=np.float32)
+    occ_full[124:, :] = 1.0
+
+    # 1) has_external_matte=False (auto occlusion): smooth ramp, ZERO shark-fin jump, exact 0/255 inside occ
+    out_auto = img_auto.copy()
+    _finalize_and_remap_roi(
+        img_auto,
+        out_auto,
+        x0,
+        y0,
+        x1,
+        y1,
+        dx_roi.copy(),
+        dy_roi.copy(),
+        sup_roi.copy(),
+        lm_roi.copy(),
+        occ_full,
+        has_external_matte=False,
+        compositor_alpha_full=alpha_full,
+    )
+    assert int(np.max(np.abs(out_auto.astype(np.int16) - img_auto.astype(np.int16))[occ_full > 0.35])) == 0
+    # Upper unoccluded region must actually warp visibly
+    assert int(np.max(np.abs(out_auto[50:105].astype(np.int16) - img_auto[50:105].astype(np.int16)))) > 60
+
+    def _right_contour(img: np.ndarray, y_lo: int = 75, y_hi: int = 165) -> np.ndarray:
+        fg_det = img[:, :, 0].astype(np.int16) > 130
+        xs_c = []
+        for y in range(y_lo, y_hi):
+            hits = np.where(fg_det[y, 60:210])[0]
+            xs_c.append(60 + int(hits[-1]) if len(hits) else 60)
+        return np.asarray(xs_c, dtype=np.float64)
+
+    c_auto = _right_contour(out_auto, 80, 155)
+    d1_auto = np.abs(np.diff(c_auto))
+    d2_auto = np.abs(np.diff(c_auto, 2))
+    assert float(d1_auto.max()) <= 4.0, f"Shark-fin contour step in auto occlusion: max |d1|={d1_auto.max():.1f}"
+    assert float(d2_auto.max()) <= 4.0, f"Shark-fin curvature jump in auto occlusion: max |d2|={d2_auto.max():.1f}"
+
+    # 2) has_external_matte=True: hard alpha-over preserves opaque green occluder bar cleanly right up to boundary
+    img_ext = img_auto.copy()
+    occ_bar = np.zeros((h, w), dtype=np.float32)
+    occ_bar[118:150, 95:195] = 1.0
+    img_ext[occ_bar > 0.5] = (18, 225, 42)  # Distinct saturated green foreground occluder
+    out_ext = img_ext.copy()
+    _finalize_and_remap_roi(
+        img_ext,
+        out_ext,
+        x0,
+        y0,
+        x1,
+        y1,
+        dx_roi.copy(),
+        dy_roi.copy(),
+        sup_roi.copy(),
+        lm_roi.copy(),
+        occ_bar,
+        has_external_matte=True,
+        compositor_alpha_full=alpha_full,
+    )
+    # Exact 0/255 inside external occluder
+    assert int(np.max(np.abs(out_ext.astype(np.int16) - img_ext.astype(np.int16))[occ_bar > 0.5])) == 0
+    # Immediately below the occluder bar (y=151..164, where upward warp samples unoccluded pixels below),
+    # warp stays active right up to the hard edge (no wide auto-occlusion distance-ramp pullback!)
+    below_diff = int(
+        np.max(np.abs(out_ext[151:164, 100:170].astype(np.int16) - img_ext[151:164, 100:170].astype(np.int16)))
+    )
+    assert below_diff > 40, f"External hard alpha-over over-suppressed warp near occluder edge: diff={below_diff}"
+    # Zero saturated green occluder bleed into shifted unoccluded silhouette above bar
+    above_zone = out_ext[90:117, 95:195]
+    green_dom = (above_zone[:, :, 1].astype(np.int16) - np.maximum(above_zone[:, :, 0], above_zone[:, :, 2]).astype(np.int16))
+    assert int(green_dom.max()) < 25, f"Green occluder bled into shifted silhouette: max green dominance={green_dom.max()}"
+
+    # --- Part B: Vertically jumping person (±24 px) against stationary textured wall -> 0 false DIS blobs ---
+    n_j, hj, wj = 18, 384, 384
+    yy_j, xx_j = np.mgrid[0:hj, 0:wj]
+    # High-contrast stationary checkerboard wall (stresses DIS flow discontinuity against moving silhouette)
+    tile_w = (((xx_j // 16) + (yy_j // 16)) & 1).astype(np.uint8)
+    wall = np.where(
+        tile_w[..., None] == 0,
+        np.array([210, 195, 175], dtype=np.uint8),
+        np.array([62, 74, 96], dtype=np.uint8),
+    )
+
+    for yaw_deg in (85.0, 0.0):
+        frames_j = np.empty((n_j, hj, wj, 3), dtype=np.uint8)
+        masks_j = np.zeros((n_j, hj, wj), dtype=np.float32)
+        poses_j: list[dict] = []
+        for f in range(n_j):
+            dy_j = 24.0 * math.sin(2.0 * math.pi * 2.0 * (f / float(n_j)))
+            cx_j, cy_j = wj * 0.5, hj * 0.5 + dy_j
+            xy_j, cf_j = _make_coco17_pose(cx_j, cy_j, scale=0.85, yaw_deg=yaw_deg)
+            # Zero elbow/wrist confidence so pose capsules are disabled -> cleanly isolates DIS outlier gate!
+            cf_j[7:11] = 0.0
+            poses_j.append(_pose_to_openpose(xy_j, cf_j, wj, hj))
+
+            fr = wall.copy()
+            fg_m = np.zeros((hj, wj), dtype=np.uint8)
+            if yaw_deg > 45.0:
+                cv2.circle(fg_m, (int(round(cx_j + 15.0)), int(round(cy_j - 105.0))), 28, 1, -1)
+                cv2.ellipse(fg_m, (int(round(cx_j + 5.0)), int(round(cy_j + 15.0))), (48, 120), 0, 0, 360, 1, -1)
+                cv2.ellipse(fg_m, (int(round(cx_j + 52.0)), int(round(cy_j - 12.0))), (32, 24), 0, 0, 360, 1, -1)
+            else:
+                cv2.circle(fg_m, (int(round(cx_j)), int(round(cy_j - 105.0))), 28, 1, -1)
+                cv2.ellipse(fg_m, (int(round(cx_j)), int(round(cy_j + 15.0))), (64, 120), 0, 0, 360, 1, -1)
+            # Solid dark jumper silhouette (realistic low-texture clothing against textured wall)
+            fr[fg_m > 0] = (32, 38, 62)
+            frames_j[f] = fr
+            masks_j[f] = fg_m.astype(np.float32)
+
+        tr_j = tracker.analyze_video_track(
+            frames_j,
+            fps=24.0,
+            pose_keypoints=poses_j,
+            person_mask=masks_j,
+            bg_lock_mode="external_only",
+        )
+        assert tr_j.has_eligible_subject is True
+        sh_j = tr_j.shots[0]
+        assert float(sh_j.occ_coverage.max()) == 0.0, (
+            f"yaw={yaw_deg}: false-positive DIS occlusion on stationary wall/front bust: max occ_cov={sh_j.occ_coverage.max():.4f}"
+        )
+        if tr_j.occ_patches is not None:
+            assert all(p is None for p in tr_j.occ_patches), f"yaw={yaw_deg}: unexpected DIS occlusion patches"
+        elif tr_j.occlusion_mask is not None and tr_j.occlusion_mask.size > 0:
+            assert float(tr_j.occlusion_mask.max()) == 0.0, f"yaw={yaw_deg}: unexpected DIS occlusion mask pixels"
+
+
+def test_v040_r2_far_lobe_50_to_65_deg_and_tilt_visibility():
+    """Opus P1-1: Far-lobe N3 displacement remains smoothly positive across 45..65 deg yaw and -20 deg tilt."""
+    rest_L, rest_R = get_canonical_rest()
+    d10 = _const_disp_mm(0.0, 10.0, 0.0)
+    ppm = 0.80
+
+    def _far_lobe_disp_mm(yaw_deg: float, tilt_deg: float) -> float:
+        yr = math.radians(yaw_deg)
+        tr = math.radians(tilt_deg)
+        svf_res = build_3d_svf_field(d10, d10, yr, tr)
+        samp = _sample_svf_field_to_roi(svf_res, 250.0, 250.0, ppm, 500, 500)
+        assert samp is not None
+        x0, y0, x1, y1, dx, dy, _, _ = samp
+        far_sd = "L" if yaw_deg >= 0.0 else "R"
+        far_sw = {"L": 1.0, "R": 0.0} if far_sd == "L" else {"L": 0.0, "R": 1.0}
+        ax, ay = _project_n3_apex_xy(250.0, 250.0, rest_L, rest_R, far_sw, yr, tr, ppm)
+        _, dy_n3, ok = solve_rendered_n3_displacement(ax, ay, x0, y0, x1, y1, dx, dy)
+        assert ok is True, f"Far-lobe N3 solver failed at yaw={yaw_deg}, tilt={tilt_deg}"
+        return float(-dy_n3 / ppm)
+
+    for sign in (+1.0, -1.0):
+        vals: dict[float, float] = {}
+        for deg in (45.0, 50.0, 55.0, 60.0, 65.0):
+            vals[deg] = _far_lobe_disp_mm(sign * deg, 0.0)
+            assert vals[deg] > 0.0, f"Far lobe frozen at yaw={sign * deg}"
+
+        assert vals[45.0] > 8.5, f"sign={sign}: 45 deg far lobe {vals[45.0]:.3f} mm <= 8.5 mm"
+        assert vals[50.0] > 8.5, f"sign={sign}: 50 deg far lobe {vals[50.0]:.3f} mm <= 8.5 mm"
+        assert vals[55.0] > 8.5, f"sign={sign}: 55 deg far lobe {vals[55.0]:.3f} mm <= 8.5 mm"
+        assert vals[60.0] > 7.0, f"sign={sign}: 60 deg far lobe {vals[60.0]:.3f} mm <= 7.0 mm"
+        assert vals[65.0] > 2.5, f"sign={sign}: 65 deg far lobe {vals[65.0]:.3f} mm <= 2.5 mm"
+        assert vals[45.0] >= vals[50.0] - 0.1 and vals[50.0] >= vals[55.0] - 0.1
+        assert vals[55.0] > vals[60.0] > vals[65.0]
+
+        tilt_val = _far_lobe_disp_mm(sign * 45.0, -20.0)
+        assert tilt_val > 8.5, f"sign={sign}: 45 deg / tilt=-20 deg far lobe {tilt_val:.3f} mm <= 8.5 mm"
+
+
+def test_v040_r2_x_scale_continuity_and_primary_n3_stepped_hold_parity():
+    """Astra P1-3 & P1-4: Smooth x_scale across 55..58 deg, +50 deg N3 gain in [0.88, 1.12],
+    zero apex jump across 50.3->50.4 deg, and stepped-hold REF parity vs cli._prepare_guide_context (0 mL)."""
+    from types import SimpleNamespace
+
+    # 1) compute_frontal_x_scale sweep across 55.0..58.0 deg (0.1 deg steps, esp. 56.6 -> 56.7 deg)
+    ppm = 0.80
+    sh_half_mm = 132.0  # Narrower shoulders so frontal x_scale ~ 0.77 instead of 1.0
+    vert20 = _const_disp_mm(0.0, 20.0, 0.0)
+    degs_xs = np.round(np.arange(55.0, 58.0 + 1e-9, 0.1), 2)
+    prev_xs: float | None = None
+    prev_field = None
+    for d_val in degs_xs:
+        yr = math.radians(float(d_val))
+        sh_half_px = sh_half_mm * abs(math.cos(yr)) * ppm
+        pose_f = {"l_sh": (200.0 + sh_half_px, 140.0, 0.95), "r_sh": (200.0 - sh_half_px, 140.0, 0.95)}
+        stub_shot = SimpleNamespace(
+            detection_method="onnx_cpu",
+            px_per_mm=ppm,
+            length=6,
+            yaw_rad=np.full(6, yr, dtype=np.float32),
+            pose_per_frame=[pose_f] * 6,
+        )
+        xs = compute_frontal_x_scale(stub_shot)
+        assert 0.72 <= xs <= 1.0
+        cur_field = build_3d_svf_field(vert20, vert20, yr, 0.0, x_scale=xs, compute_latent=False)
+        if prev_xs is not None and prev_field is not None:
+            d_xs = abs(xs - prev_xs)
+            f_jump = float(
+                np.max(np.hypot(cur_field.du_inv_mm - prev_field.du_inv_mm, cur_field.dv_inv_mm - prev_field.dv_inv_mm))
+            )
+            assert d_xs < 0.005, f"x_scale jumped {d_xs:.5f} at {d_val} deg"
+            assert f_jump <= 0.40, f"x_scale-induced field jump {f_jump:.4f} mm (> 0.40 mm) at {d_val} deg"
+        prev_xs = xs
+        prev_field = cur_field
+
+    # 2) Direct project_primary_n3_lobe_xy continuity across 45..55 deg (esp. 50.3 -> 50.4 deg)
+    rest_L, rest_R = get_canonical_rest()
+    prev_ap: tuple[float, float] | None = None
+    for d_val in np.round(np.arange(45.0, 55.0 + 1e-9, 0.1), 2):
+        yr = math.radians(float(d_val))
+        sw = _side_visibility_weights_for_yaw(yr)
+        ax, ay = project_primary_n3_lobe_xy(200.0, 200.0, rest_L, rest_R, sw, yr, 0.0, ppm, x_scale=0.88)
+        if prev_ap is not None:
+            step_px = math.hypot(ax - prev_ap[0], ay - prev_ap[1])
+            assert step_px < 2.0, f"Primary N3 apex jumped {step_px:.2f} px at {d_val} deg"
+        prev_ap = (ax, ay)
+
+    # 3) End-to-end production N3 gain at +50 deg in [0.88, 1.12] & smooth apex across 50.3 -> 50.4 deg
+    n_p = 10
+    yaw_series_p = np.array([49.8, 50.0, 50.1, 50.2, 50.3, 50.4, 50.5, 50.6, 50.8, 51.0], dtype=np.float64)
+    frames_p, masks_p, poses_p = _make_textured_person_clip(
+        n=n_p, h=384, w=384, hop_amp=0.0, yaw_deg_series=yaw_series_p, seed=142
+    )
+    tr_p = tracker.analyze_video_track(
+        frames_p, fps=24.0, pose_keypoints=poses_p, person_mask=masks_p, bg_lock_mode="external_only"
+    )
+    assert tr_p.has_eligible_subject is True
+    _mark_internal_mattes(tr_p)
+    sh_p = tr_p.shots[0]
+    sh_p.yaw_rad = np.deg2rad(yaw_series_p).astype(np.float32)
+    sh_p.w_yaw = np.ones(n_p, dtype=np.float32)
+    sh_p.w_track = np.ones(n_p, dtype=np.float32)
+    sh_p.w_pose = np.ones(n_p, dtype=np.float32)
+    sh_p.w_visible = np.ones(n_p, dtype=np.float32)
+    sh_p.is_quasi_static = np.zeros(n_p, dtype=bool)
+    sh_p.tracker_noise_px = 0.05
+
+    sim_p = simulate_from_activity(534.21, "none", "jump_rope", frames=n_p, fps=24.0, confirm_adult_character=True)
+    d10_m = {k: (0.0, 0.010, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim_p.displacements_L = [dict(d10_m) for _ in range(n_p)]
+    sim_p.displacements_R = [dict(d10_m) for _ in range(n_p)]
+
+    r_p = warp.warp_video_self_refine(
+        frames_p,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_p,
+        motion_override=sim_p,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_p.applied is True
+    exp_dy_50 = -10.0 * float(sh_p.px_per_mm)
+    idx_50 = 1  # exact +50.0 deg
+    assert bool(r_p.telemetry["apex_valid_mask"][idx_50]) is True
+    gain_50 = float(r_p.telemetry["rendered_n3_dy_series_px"][idx_50]) / exp_dy_50
+    assert 0.88 <= gain_50 <= 1.12, f"Production N3 gain at +50 deg out of [0.88, 1.12]: {gain_50:.4f}"
+
+    ap_x = np.asarray(r_p.telemetry["apex_x_series_px"], dtype=np.float64)
+    ap_y = np.asarray(r_p.telemetry["apex_y_series_px"], dtype=np.float64)
+    step_503_504 = math.hypot(float(ap_x[5] - ap_x[4]), float(ap_y[5] - ap_y[4]))
+    assert step_503_504 < 2.0, f"50.3->50.4 deg apex jump {step_503_504:.2f} px (>= 2.0 px)"
+
+    # 4) Stepped-hold REF drift vs cli._prepare_guide_context 0 mL < 0.5 px
+    n_h = 12
+    yaw_hold = np.linspace(38.0, 62.0, n_h)
+    frames_h, masks_h, poses_h = _make_textured_person_clip(
+        n=n_h, h=384, w=384, hop_amp=0.0, yaw_deg_series=yaw_hold, seed=143
+    )
+    tr_h = tracker.analyze_video_track(
+        frames_h, fps=24.0, pose_keypoints=poses_h, person_mask=masks_h, bg_lock_mode="external_only"
+    )
+    assert tr_h.has_eligible_subject is True
+    _mark_internal_mattes(tr_h)
+    sh_h = tr_h.shots[0]
+    sh_h.yaw_rad = np.deg2rad(yaw_hold).astype(np.float32)
+    sh_h.cadence_mode = "stepped_2s"
+    sh_h.fg_hold_mask = np.array([(i % 2) == 1 for i in range(n_h)], dtype=bool)
+    sh_h.w_yaw = np.ones(n_h, dtype=np.float32)
+    sh_h.w_track = np.ones(n_h, dtype=np.float32)
+    sh_h.w_pose = np.ones(n_h, dtype=np.float32)
+    sh_h.w_visible = np.ones(n_h, dtype=np.float32)
+    sh_h.is_quasi_static = np.zeros(n_h, dtype=bool)
+    sh_h.tracker_noise_px = 0.05
+
+    sim_h = simulate_from_activity(534.21, "none", "jump_rope", frames=n_h, fps=24.0, confirm_adult_character=True)
+    sim_h.displacements_L = [dict(d10_m) for _ in range(n_h)]
+    sim_h.displacements_R = [dict(d10_m) for _ in range(n_h)]
+
+    r_act = warp.warp_video_self_refine(
+        frames_h,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_h,
+        motion_override=sim_h,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    r_z0 = warp.warp_video_self_refine(
+        frames_h,
+        fps=24.0,
+        volume_ml=0.0,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_h,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_act.applied is True and r_z0.applied is False
+    ctx_act = cli._prepare_guide_context(frames_h, r_act, tr_h, volume_ml=534.21, condition="none", fps=24.0)
+    ctx_z0 = cli._prepare_guide_context(frames_h, r_z0, tr_h, volume_ml=0.0, condition="none", fps=24.0)
+    valid_both = ctx_act["apex_valid"] & ctx_z0["apex_valid"]
+    assert int(valid_both.sum()) == n_h
+    ref_drift = np.hypot(ctx_act["anchor_x"] - ctx_z0["anchor_x"], ctx_act["anchor_y"] - ctx_z0["anchor_y"])
+    assert float(ref_drift.max()) < 0.5, f"Stepped-hold REF drift vs 0 mL = {ref_drift.max():.3f} px (>= 0.5 px)"
+
+
+def test_v040_r2_uniform_fractional_alpha_no_false_disocclusion():
+    """Astra P2: Uniform fractional alpha=0.5 translated by 1 px reports unobserved_disocc_frac == 0.0."""
+    h, w = 128, 128
+    rng = np.random.default_rng(77)
+    img_u8 = rng.integers(30, 225, size=(h, w, 3), dtype=np.uint8)
+    alpha_half = np.full((h, w), 0.5, dtype=np.float32)
+    x0, y0, x1, y1 = 32, 32, 96, 96
+    rh, rw = y1 - y0, x1 - x0
+    ones_roi = np.ones((rh, rw), dtype=np.float32)
+
+    for dx_val, dy_val in ((1.0, 0.0), (0.0, -1.0)):
+        out_u8 = img_u8.copy()
+        unobs: list[float] = []
+        _finalize_and_remap_roi(
+            img_u8,
+            out_u8,
+            x0,
+            y0,
+            x1,
+            y1,
+            np.full((rh, rw), dx_val, dtype=np.float32),
+            np.full((rh, rw), dy_val, dtype=np.float32),
+            ones_roi.copy(),
+            ones_roi.copy(),
+            None,
+            has_external_matte=False,
+            compositor_alpha_full=alpha_half,
+            shot_clean_plate=None,
+            unobserved_disocc_out=unobs,
+        )
+        assert unobs == [0.0], f"Uniform alpha=0.5 shift ({dx_val},{dy_val}) falsely flagged disocclusion: {unobs}"
+
+    # Contrast: genuinely vacated opaque edge with shot_clean_plate=None still reports unobserved_disocc_frac == 1.0
+    alpha_edge = np.zeros((h, w), dtype=np.float32)
+    alpha_edge[:, :64] = 1.0
+    out_edge = img_u8.copy()
+    unobs_edge: list[float] = []
+    _finalize_and_remap_roi(
+        img_u8,
+        out_edge,
+        x0,
+        y0,
+        x1,
+        y1,
+        np.full((rh, rw), -6.0, dtype=np.float32),
+        np.zeros((rh, rw), dtype=np.float32),
+        ones_roi.copy(),
+        ones_roi.copy(),
+        None,
+        has_external_matte=False,
+        compositor_alpha_full=alpha_edge,
+        shot_clean_plate=None,
+        unobserved_disocc_out=unobs_edge,
+    )
+    assert unobs_edge == [1.0], f"Real vacated silhouette edge should report 1.0 unobserved disocclusion, got {unobs_edge}"
+
+
+def test_v040_r2_tier1_clean_plate_cam_known_pan_fade_bystander_and_collapsed_frames(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Opus P1-2 + Astra P1-5 + Astra P2: cam_motion_known gate, panning union canvas,
+    60% linear fade + flicker rejection, and collapsed-matte/bystander exclusion in pipeline.py."""
+    from natupy_comfy.warp import pipeline as warp_pipeline
+
+    # --- 1) ShotTrack.cam_motion_known == False when camera_stabilize=False -> skips Tier-1 in pipeline.py ---
+    frames_c, masks_c, poses_c = _make_textured_person_clip(n=10, h=384, w=384, hop_amp=14.0, seed=501)
+    tr_nostab = tracker.analyze_video_track(
+        frames_c,
+        fps=24.0,
+        pose_keypoints=poses_c,
+        person_mask=masks_c,
+        bg_lock_mode="external_only",
+        camera_stabilize=False,
+    )
+    assert tr_nostab.has_eligible_subject is True
+    assert tr_nostab.shots[0].cam_motion_known is False
+    assert tr_nostab.to_summary_dict()["shots"][0]["cam_motion_known"] is False
+    _mark_internal_mattes(tr_nostab)
+    tr_nostab.shots[0].tracker_noise_px = 0.05
+
+    t1_calls: list[int] = []
+    real_build_t1 = warp_pipeline.build_shot_clean_plate
+
+    def _spy_build_t1(*args, **kwargs):
+        t1_calls.append(1)
+        return real_build_t1(*args, **kwargs)
+
+    monkeypatch.setattr(warp_pipeline, "build_shot_clean_plate", _spy_build_t1)
+    r_nostab = warp.warp_video_self_refine(
+        frames_c,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_nostab,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_nostab.applied is True
+    assert len(t1_calls) == 0, "Tier-1 build_shot_clean_plate must be skipped when cam_motion_known is False"
+
+    # --- 2) Panning [0, 24, 48] union canvas recovers frame 2 exterior pixel x=32 (max_err < 2/255) ---
+    hp, wp = 120, 160
+    cam_dx = np.array([0.0, 24.0, 48.0], dtype=np.float32)
+    cam_dy = np.zeros(3, dtype=np.float32)
+    # World coordinates cover x_ref in [-64 .. wp+32] via offset ox_w = 64
+    ox_w = 64
+    wy, wx = np.mgrid[0:hp, 0 : (wp + 96)].astype(np.float32)
+    world_p = np.stack(
+        [
+            np.clip(np.rint(55.0 + 160.0 * (0.5 + 0.5 * np.sin(wx * 0.13 + wy * 0.05))), 0, 255).astype(np.uint8),
+            np.clip(np.rint(65.0 + 150.0 * (0.5 + 0.5 * np.cos(wx * 0.09 - wy * 0.07))), 0, 255).astype(np.uint8),
+            np.clip(np.rint(85.0 + 140.0 * (0.5 + 0.5 * np.sin((wx + wy) * 0.08))), 0, 255).astype(np.uint8),
+        ],
+        axis=-1,
+    )
+    frames_pan = np.empty((3, hp, wp, 3), dtype=np.uint8)
+    gt_pan = np.empty((3, hp, wp, 3), dtype=np.float32)
+    mattes_pan: list[np.ndarray] = []
+    for lt in range(3):
+        shift_i = int(cam_dx[lt])
+        # x_ref = x_lt - shift_i => world idx = x_ref + ox_w = x_lt + (ox_w - shift_i)
+        bg_lt = world_p[:, ox_w - shift_i : ox_w - shift_i + wp].copy()
+        gt_pan[lt] = bg_lt.astype(np.float32) / 255.0
+        m_lt = np.zeros((hp, wp), dtype=np.float32)
+        if lt < 2:
+            m_lt[35:85, 95:130] = 1.0  # Far away from x=8 (which corresponds to x_ref=-16 -> frame 2 x=32)
+        else:
+            m_lt[35:85, 18:52] = 1.0  # Covers x=32 in frame 2!
+        fr_lt = bg_lt.copy()
+        fr_lt[m_lt > 0.5] = (255, 0, 0)
+        frames_pan[lt] = fr_lt
+        mattes_pan.append(m_lt)
+
+    plate_pan = build_shot_clean_plate(
+        frames_pan, mattes_pan, cam_cum_dx=cam_dx, cam_cum_dy=cam_dy, sample_stride=1, dilate_px=3
+    )
+    assert plate_pan is not None
+    assert plate_pan.ref_x0 < 0, f"Expected union canvas extending to negative x_ref, got ref_x0={plate_pan.ref_x0}"
+    bg_p2, val_p2 = plate_pan.sample_for_frame(2, 24, 45, 44, 75)
+    # x=32 is local column 32 - 24 = 8
+    assert bool(val_p2[:, 8].all()), "Frame 2 exterior pixel x=32 was not marked valid in panning union canvas"
+    err_x32 = float(np.max(np.abs(bg_p2[:, 8] - gt_pan[2, 45:75, 32])))
+    assert err_x32 < (2.0 / 255.0), f"Frame 2 x=32 recovery max error {err_x32 * 255.0:.2f}/255 (>= 2/255)"
+
+    # --- 3) 60% linear lighting fade MAE < 10/255 + high-variance flickering pixel valid_frac == 0 ---
+    nf, hf, wf = 10, 128, 128
+    yf, xf = np.mgrid[0:hf, 0:wf].astype(np.float32)
+    base_bg = np.stack(
+        [
+            0.35 + 0.20 * np.sin(xf * 0.10) * np.cos(yf * 0.08),
+            0.55 + 0.18 * np.cos(xf * 0.07 + yf * 0.09),
+            0.70 + 0.15 * np.sin((xf - yf) * 0.08),
+        ],
+        axis=-1,
+    ).astype(np.float32)
+    frames_fade = np.empty((nf, hf, wf, 3), dtype=np.uint8)
+    gt_fade = np.empty((nf, hf, wf, 3), dtype=np.float32)
+    mattes_fade: list[np.ndarray] = []
+    for lt in range(nf):
+        gain_lt = 1.0 - 0.60 * (float(lt) / float(nf - 1))  # 1.0 -> 0.40 (60% linear fade)
+        bg_lt_f = np.clip(base_bg * np.float32(gain_lt), 0.0, 1.0)
+        gt_fade[lt] = bg_lt_f
+        fr_lt = np.clip(np.rint(bg_lt_f * 255.0), 0, 255).astype(np.uint8)
+        m_lt = np.zeros((hf, wf), dtype=np.float32)
+        cx_m = int(round(28 + lt * 7.5))
+        cv2.ellipse(m_lt, (cx_m, 64), (16, 26), 0, 0, 360, 1.0, -1)
+        fr_lt[m_lt > 0.5] = (255, 0, 0)
+        frames_fade[lt] = fr_lt
+        mattes_fade.append(m_lt)
+
+    plate_fade = build_shot_clean_plate(frames_fade, mattes_fade, sample_stride=1, dilate_px=5)
+    assert plate_fade is not None
+    vac_last = mattes_fade[-1] > 0.5
+    src_last_f32 = frames_fade[-1].astype(np.float32) / 255.0
+    bg_fade_rec, unobs_fade = resolve_clean_plate_roi(
+        src_last_f32,
+        mattes_fade[-1],
+        shot_plate=plate_fade,
+        lt=nf - 1,
+        x0=0,
+        y0=0,
+        x1=wf,
+        y1=hf,
+        vacated_mask=vac_last,
+    )
+    assert unobs_fade == 0.0, f"Expected full Tier-1 coverage on 60% fade, got unobs={unobs_fade}"
+    fade_mae = float(np.mean(np.abs(bg_fade_rec[vac_last] - gt_fade[-1][vac_last])))
+    assert fade_mae < (10.0 / 255.0), f"60% fade Tier-1 MAE {fade_mae * 255.0:.2f}/255 (>= 10/255)"
+
+    # High-variance flickering patch in stable scene -> invalidated cleanly (valid_frac == 0.0)
+    frames_flk = np.empty((nf, hf, wf, 3), dtype=np.uint8)
+    mattes_flk: list[np.ndarray] = []
+    for lt in range(nf):
+        fr_f = np.clip(np.rint(base_bg * 255.0), 0, 255).astype(np.uint8)
+        fr_f[20:40, 20:40] = (240, 240, 240) if (lt % 2 == 0) else (15, 15, 15)
+        m_f = np.zeros((hf, wf), dtype=np.float32)
+        m_f[85:115, 85:115] = 1.0
+        frames_flk[lt] = fr_f
+        mattes_flk.append(m_f)
+    plate_flk = build_shot_clean_plate(
+        frames_flk, mattes_flk, roi_xyxy=(0, 0, wf, hf), sample_stride=1, dilate_px=3
+    )
+    assert plate_flk is not None
+    _, valid_flk = plate_flk.sample_for_frame(0, 22, 22, 38, 38)
+    assert float(valid_flk.mean()) == 0.0, f"Flickering patch was not invalidated: valid_frac={valid_flk.mean():.3f}"
+
+    # --- 4) Collapsed-matte bright-red FG & multi-person bystanders excluded cleanly from Tier-1 in pipeline.py ---
+    frames_m, masks_m, poses_m = _make_textured_person_clip(n=10, h=384, w=384, hop_amp=14.0, seed=509)
+    # Use a cool blue-green background so any red/magenta bleed (> 0.70 R) stands out unmistakably
+    bg_cool = np.full((384, 384, 3), (36, 118, 152), dtype=np.uint8)
+    for fi in range(10):
+        frames_m[fi][masks_m[fi] < 0.5] = bg_cool[masks_m[fi] < 0.5]
+
+    # Case 4a: Collapsed matte on frame 3 painted bright red (255, 0, 0)
+    frames_col = frames_m.copy()
+    frames_col[3][masks_m[3] > 0.5] = (255, 0, 0)
+    tr_col = tracker.analyze_video_track(
+        frames_col,
+        fps=24.0,
+        pose_keypoints=poses_m,
+        person_mask=masks_m,
+        bg_lock_mode="external_only",
+        camera_stabilize=True,
+    )
+    assert tr_col.has_eligible_subject is True
+    _mark_internal_mattes(tr_col)
+    sh_col = tr_col.shots[0]
+    sh_col.cam_motion_known = True
+    sh_col.cam_cum_dx = np.zeros(10, dtype=np.float32)
+    sh_col.cam_cum_dy = np.zeros(10, dtype=np.float32)
+    sh_col.tracker_noise_px = 0.05
+    sh_col.matte_collapse_flags[3] = True
+    # Also replace frame 3 matte with an empty collapsed ROI so both flag & health checks trigger
+    sh_col.person_mattes[3] = AlphaROI(x0=180, y0=180, x1=196, y1=196, mask_f32=np.zeros((16, 16), dtype=np.float32), is_external=False)
+
+    captured_plates: list[tuple[ShotCleanPlate | None, list[bool] | None]] = []
+
+    def _record_t1(*args, **kwargs):
+        pl = real_build_t1(*args, **kwargs)
+        captured_plates.append((pl, kwargs.get("valid_frames")))
+        return pl
+
+    monkeypatch.setattr(warp_pipeline, "build_shot_clean_plate", _record_t1)
+    r_col = warp.warp_video_self_refine(
+        frames_col,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_col,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_col.applied is True
+    assert len(captured_plates) == 1
+    pl_col, vf_col = captured_plates[0]
+    assert pl_col is not None and vf_col is not None
+    assert vf_col[3] is False, "Collapsed-matte frame 3 must be marked invalid for Tier-1 clean plate"
+    assert float(pl_col.bg_rgb_f32[pl_col.valid_mask, 0].max()) < 0.35, (
+        f"Bright-red collapsed-matte foreground leaked into Tier-1 plate: max R={pl_col.bg_rgb_f32[pl_col.valid_mask, 0].max():.3f}"
+    )
+
+    # Case 4b: Multi-person bystander sub_track painted bright magenta (255, 0, 255) passing through primary ROI
+    frames_by = frames_m.copy()
+    tr_by = tracker.analyze_video_track(
+        frames_by,
+        fps=24.0,
+        pose_keypoints=poses_m,
+        person_mask=masks_m,
+        bg_lock_mode="external_only",
+        camera_stabilize=True,
+    )
+    assert tr_by.has_eligible_subject is True
+    _mark_internal_mattes(tr_by)
+    sh_by = tr_by.shots[0]
+    sh_by.cam_motion_known = True
+    sh_by.cam_cum_dx = np.zeros(10, dtype=np.float32)
+    sh_by.cam_cum_dy = np.zeros(10, dtype=np.float32)
+    sh_by.tracker_noise_px = 0.05
+    sh_by.selected_track = 0
+
+    # Build primary sub_track (tid=0) and bystander sub_track (tid=1) walking across x=255..305 inside primary ROI
+    primary_sub = dc_replace(sh_by, selected_track=0, sub_tracks=[])
+    by_mattes: list[AlphaROI] = []
+    by_poses: list[dict] = []
+    for lt in range(10):
+        bx_c = 276 if (lt % 2 == 0) else 340
+        by_c = 192
+        m_b = np.zeros((384, 384), dtype=np.float32)
+        cv2.ellipse(m_b, (bx_c, by_c), (22, 65), 0, 0, 360, 1.0, -1)
+        frames_by[lt][m_b > 0.5] = (255, 0, 255)
+        x0_b, y0_b = max(0, bx_c - 30), max(0, by_c - 75)
+        x1_b, y1_b = min(384, bx_c + 30), min(384, by_c + 75)
+        by_mattes.append(AlphaROI(x0=x0_b, y0=y0_b, x1=x1_b, y1=y1_b, mask_f32=m_b[y0_b:y1_b, x0_b:x1_b].copy(), is_external=False))
+        by_poses.append(
+            {
+                "l_sh": (float(bx_c + 12), float(by_c - 35), 0.9),
+                "r_sh": (float(bx_c - 12), float(by_c - 35), 0.9),
+                "l_hip": (float(bx_c + 10), float(by_c + 30), 0.9),
+                "r_hip": (float(bx_c - 10), float(by_c + 30), 0.9),
+            }
+        )
+    bystander_sub = dc_replace(
+        sh_by,
+        selected_track=1,
+        sub_tracks=[],
+        person_mattes=by_mattes,
+        pose_per_frame=by_poses,
+        matte_collapse_flags=np.zeros(10, dtype=bool),
+        w_track=np.ones(10, dtype=np.float32),
+    )
+    sh_by.sub_tracks = [primary_sub, bystander_sub]
+    sh_by.person_count = 2
+
+    captured_plates.clear()
+    r_by = warp.warp_video_self_refine(
+        frames_by,
+        fps=24.0,
+        volume_ml=534.21,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_by,
+        target_track=0,
+        bg_lock_mode="auto",
+        warp_mode="additive",
+        compact_output=True,
+    )
+    assert r_by.applied is True
+    assert len(captured_plates) == 1
+    pl_by, _ = captured_plates[0]
+    assert pl_by is not None
+    # Sample where bystander stood (x=256..296, y=140..240): must recover cool blue-green BG with ZERO magenta bleed!
+    bg_by_rec, val_by_rec = pl_by.sample_for_frame(0, 256, 140, 296, 240)
+    assert bool(val_by_rec.any()), "Expected valid Tier-1 background at bystander corridor"
+    assert float(bg_by_rec[val_by_rec, 0].max()) < 0.35, (
+        f"Bystander magenta leaked into Tier-1 plate: max R={bg_by_rec[val_by_rec, 0].max():.3f}"
+    )
+
+
+def test_v040_r2_video_latent_mask_external_hole_exclusion_all_modes_and_strides():
+    """Astra P1-1: 1-px hole person_mask[:, 192, 214]=0 stays exact 0 in latent_mask across all bg_lock modes,
+    compact_output=True/False, cached external AlphaROI, and all 4 VAE strides; bg_lock_mode='off' ignores mask."""
+    n, h, w = 10, 384, 384
+    frames, masks, poses = _make_textured_person_clip(n=n, h=h, w=w, hop_amp=16.0, seed=611)
+    hole_y, hole_x = 192, 214
+    assert bool((masks[:, hole_y, hole_x] > 0.5).all()), "Hole coordinate must lie inside foreground chest"
+
+    masks_hole = masks.copy()
+    masks_hole[:, hole_y, hole_x] = 0.0
+    # Also punch a single-frame hole to verify post-temporal-grouping exclusion across VAE strides!
+    masks_hole[3, 192, 210] = 0.0
+
+    # Baseline: bg_lock_mode="off" MUST ignore person_mask (proving (192, 214) is inside active latent_mask!)
+    tr_off = tracker.analyze_video_track(
+        frames, fps=24.0, pose_keypoints=poses, person_mask=masks_hole, bg_lock_mode="external_only"
+    )
+    assert tr_off.has_eligible_subject is True
+    tr_off.shots[0].tracker_noise_px = 0.05
+
+    sim = simulate_from_activity(743.54, "none", "jump_rope", frames=n, fps=24.0, confirm_adult_character=True)
+    d25_m = {k: (0.0, 0.025, 0.0) for k in MOVING_CONTROL_POINTS}
+    sim.displacements_L = [dict(d25_m) for _ in range(n)]
+    sim.displacements_R = [dict(d25_m) for _ in range(n)]
+
+    r_off = warp.warp_video_self_refine(
+        frames,
+        fps=24.0,
+        volume_ml=743.54,
+        condition="none",
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_off,
+        motion_override=sim,
+        person_mask=masks_hole,
+        bg_lock_mode="off",
+        warp_mode="additive",
+        compact_output=False,
+    )
+    assert r_off.applied is True
+    assert float(r_off.latent_mask[:, hole_y, hole_x].max()) > 0.0, (
+        "bg_lock_mode='off' must ignore person_mask and produce active latent_mask at (192, 214)"
+    )
+
+    strides = ("pixel_1x", "wan_4x", "ltx_8x", "h3_17_5")
+    modes = ("auto", "external_only", "strict_interior")
+
+    # 1) Direct person_mask across all modes, all 4 VAE strides, and compact_output=True/False
+    for mode in modes:
+        for stride in strides:
+            for compact in (True, False):
+                r = warp.warp_video_self_refine(
+                    frames,
+                    fps=24.0,
+                    volume_ml=743.54,
+                    condition="none",
+                    confirm_adult_character=True,
+                    confirm_generated_or_cg=True,
+                    track=tr_off,
+                    motion_override=sim,
+                    person_mask=masks_hole,
+                    bg_lock_mode=mode,
+                    video_vae_stride=stride,
+                    warp_mode="additive",
+                    compact_output=compact,
+                )
+                assert r.applied is True, f"Direct mask failed: mode={mode}, stride={stride}, compact={compact}"
+                assert float(r.latent_mask.max()) > 0.0
+                assert float(r.latent_mask[:, hole_y, hole_x].max()) == 0.0, (
+                    f"1-px hole leaked into latent_mask (direct): mode={mode}, stride={stride}, compact={compact}"
+                )
+                assert float(r.latent_mask[3, 192, 210]) == 0.0, (
+                    f"Single-frame hole leaked across temporal grouping (direct): mode={mode}, stride={stride}"
+                )
+                assert float(r.bust_mask[:, hole_y, hole_x].max()) == 0.0
+
+    # 2) Cached external AlphaROI (person_mask=None, track holds external AlphaROIs with is_external=True)
+    assert all(m is not None and m.is_external for m in tr_off.shots[0].person_mattes)
+    for mode in modes:
+        for stride in strides:
+            for compact in (True, False):
+                r_c = warp.warp_video_self_refine(
+                    frames,
+                    fps=24.0,
+                    volume_ml=743.54,
+                    condition="none",
+                    confirm_adult_character=True,
+                    confirm_generated_or_cg=True,
+                    track=tr_off,
+                    motion_override=sim,
+                    person_mask=None,
+                    bg_lock_mode=mode,
+                    video_vae_stride=stride,
+                    warp_mode="additive",
+                    compact_output=compact,
+                )
+                assert r_c.applied is True, f"Cached ext failed: mode={mode}, stride={stride}, compact={compact}"
+                assert float(r_c.latent_mask.max()) > 0.0
+                assert float(r_c.latent_mask[:, hole_y, hole_x].max()) == 0.0, (
+                    f"1-px hole leaked into latent_mask (cached AlphaROI): mode={mode}, stride={stride}, compact={compact}"
+                )
+                assert float(r_c.latent_mask[3, 192, 210]) == 0.0, (
+                    f"Single-frame hole leaked across temporal grouping (cached AlphaROI): mode={mode}, stride={stride}"
+                )
+
+
+def test_v040_r2_still_strict_interior_zero_shift_continuity_and_zero_motion_stage2():
+    """Astra P1-2 + Opus P2 + Astra P2: still.py strict_interior BG lock across VAE strides,
+    thorax_scale=0.0 vs 1e-6 continuity (< 0.05/255), and zero-motion applied=False/needs_stage2=False."""
+    frames, masks, poses = _make_textured_person_clip(n=1, h=384, w=384, hop_amp=0.0, seed=712)
+    ref_f32 = frames.astype(np.float32) / 255.0
+    sim = simulate_from_activity(743.54, "none", "jump_rope", frames=12, fps=24.0, confirm_adult_character=True)
+
+    tr_int = tracker.analyze_video_track(
+        frames, fps=24.0, pose_keypoints=poses, person_mask=masks, bg_lock_mode="external_only"
+    )
+    assert tr_int.has_eligible_subject is True
+    _mark_internal_mattes(tr_int)
+    matte0 = tr_int.shots[0].person_mattes[0]
+    assert matte0 is not None
+    fg_bin = (alpha_roi_to_full_mask(matte0, 384, 384) >= 0.5).astype(np.float32)
+    orig_bg = fg_bin <= 0.01
+    assert int(orig_bg.sum()) > 10000
+
+    # 1) bg_lock_mode="strict_interior" with thorax_scale=0.72 across all 4 VAE strides
+    for stride in ("pixel_1x", "wan_4x", "ltx_8x", "h3_17_5"):
+        r_si = warp_still_image_canvas(
+            ref_f32,
+            sim,
+            confirm_adult_character=True,
+            confirm_generated_or_cg=True,
+            track=tr_int,
+            bg_lock_mode="strict_interior",
+            thorax_scale=0.72,
+            video_vae_stride=stride,
+        )
+        assert r_si.applied is True
+        assert r_si.telemetry["bg_lock_strategy"] == "strict_interior"
+        assert float(r_si.bust_mask.max()) > 0.5
+        for f in range(r_si.images_rgb.shape[0]):
+            assert float(np.max(np.abs(r_si.images_rgb[f] - ref_f32[0])[orig_bg])) == 0.0, (
+                f"strict_interior modified original BG at stride={stride}, f={f}"
+            )
+            assert float(r_si.bust_mask[f][orig_bg].max()) == 0.0
+            assert float(r_si.latent_mask[f][orig_bg].max()) == 0.0
+
+    # 2) thorax_scale=0.0 vs 1e-6 continuity (< 0.05/255, zero 45/255 edge pop!)
+    r_ts0 = warp_still_image_canvas(
+        ref_f32,
+        sim,
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_int,
+        bg_lock_mode="auto",
+        thorax_scale=0.0,
+    )
+    r_ts_eps = warp_still_image_canvas(
+        ref_f32,
+        sim,
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_int,
+        bg_lock_mode="auto",
+        thorax_scale=1e-6,
+    )
+    assert r_ts0.applied is True and r_ts_eps.applied is True
+    max_pop = float(np.max(np.abs(r_ts0.images_rgb - r_ts_eps.images_rgb)))
+    assert max_pop < (0.05 / 255.0), f"Zero-shift discontinuity pop: {max_pop * 255.0:.3f}/255 (>= 0.05/255)"
+
+    # 3) warp_strength=0.0, thorax_scale=0.0 -> applied=False, needs_stage2=False, exact 0 diff, empty masks
+    r_zero = warp_still_image_canvas(
+        ref_f32,
+        sim,
+        confirm_adult_character=True,
+        confirm_generated_or_cg=True,
+        track=tr_int,
+        bg_lock_mode="auto",
+        warp_strength=0.0,
+        thorax_scale=0.0,
+    )
+    assert r_zero.applied is False
+    assert r_zero.needs_stage2 is False
+    assert r_zero.telemetry["applied"] is False
+    assert r_zero.telemetry["needs_stage2"] is False
+    assert "SKIPPED_ZERO_MOTION" in r_zero.reason
+    assert float(np.max(np.abs(r_zero.images_rgb - ref_f32[0][None, ...]))) == 0.0
+    assert float(r_zero.bust_mask.max()) == 0.0
+    assert float(r_zero.latent_mask.max()) == 0.0

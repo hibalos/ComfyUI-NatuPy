@@ -28,10 +28,10 @@
 3. **Layer 3 — 物理 (`natupy_comfy/physics.py`)**：
    - 両側 (`L`/`R`) ベクトル化 NatuPy FEM ステッパー（`0.0–984.55 mL`、`none`/`bikini`/`bra`/`sports`、`softness`/`damping`、開始スパイクを抑えた C2 プリロール）。
 4. **Layer 4 — 統一 3D 投影微分同相 SVF ワープ＆2 層クリーンプレート合成 (`natupy_comfy/warp/` + `composite.py`)**：
-   - **角度閾値によるモード切替を完全撤廃**：yaw と chest_tilt は 3D 回転行列 `R(yaw, tilt)` と 3D 外向き法線可視性 (`surface3d.py`) のみを通じて連続反映され、旧 `45°`/`70°` の切替段差と横向きの角張り・ビーク現象を解消しました（`±100°` 全域で `max Δfield <= 0.32 mm / 0.1°`）。
-   - **解剖学的 3D 胸壁ヒンジ回転ドーム＋微分同相 SVF (`surface3d.py`, `svf.py`)**：NatuPy 19 点肋骨付着境界に厳密拘束された 3D 楕円体（画面座標ピンなしで襟・袖変位 `0.00 mm`）、`C^∞` soft-Z 左右ブレンド、6 段 scaling-and-squaring SVF 積分（`φ⁻¹ = exp(-v)`、Pure CPU **`0.45 ms/frame`** キャッシュ時 / `1.23 ms/frame` コールド時）＋ `C^2` 厳密単調な発散・せん断ソフトニー（`10×` 極限入力でも `min_det_j >= 0.32`）。
-   - **2 層クリーンプレート復元＆統一プリマルチプライ合成 (`clean_plate.py`, `render.py`)**：Tier-1（カメラ補償済みショット時間方向モザイク、厳格背景画素 `α == 0` のみ使用）＋ Tier-2（侵食背景ガウシアン pull-push ピラミッド、`cv2.INPAINT_TELEA` による前景にじみを完全排除）。動画 (`pipeline.py`) と静止画 I2V (`still.py`) で同一の SVF エンジンを共有し、未接触背景 `0/255`・ゴーストなし・遮蔽物最前面復元を実現します。
-   - **不変安全ネット＆ひずみテレメトリ (`jacobian.py`, `composite.py`)**：最終 IEEE-754/float64 4 隅 `det J >= 0.20` ガード、方向性ひずみ指標（`peak_strain_ratio`, `min_singular_value`, `max_singular_value`, `unobserved_disocc_frac`, `warp_engine="svf_3d_v040"`）、ひずみ＋露出領域 `latent_mask`、遅延 `1×` Stage-2 合成。
+   - **角度閾値によるモード切替を完全撤廃**：yaw と chest_tilt は 3D 回転行列 `R(yaw, tilt)` と 3D 半球外向き法線可視性 (`surface3d.py`, `tps.py`) のみを通じて連続反映され、旧 `45°`/`56.7°`/`70°` の切替段差と横向きの角張り・ビーク現象を解消しました（`20 mm` 標準連続性スイープ `±100°` 全域で `max Δfield <= 0.25 mm / 0.1°`）。
+   - **解剖学的 3D 胸壁ヒンジ回転ドーム＋微分同相 SVF (`surface3d.py`, `svf.py`)**：NatuPy 19 点肋骨付着境界に厳密拘束された 3D 楕円体（画面座標ピンなしで標準基準検証上の鎖骨・正面袖変位 `0.00 mm`）、`C^∞` soft-Z 左右ブレンド、6 段 scaling-and-squaring SVF 積分（`φ⁻¹ = exp(-v)`、Pure CPU **`0.43 ms/frame`** キャッシュ時 / `1.14 ms/frame` コールド時）＋ `C^2` 厳密単調な発散・せん断ソフトニー（`10×` 合成極限入力でも粗格子 SVF `min_det_j >= 0.32`）。
+   - **2 層クリーンプレート復元＆統一プリマルチプライ合成 (`clean_plate.py`, `render.py`)**：Tier-1（パン拡張キャンバス・Welford 分散棄却・局所露出追従・全人物マスク統合・崩壊フレーム除外・`cam_motion_known=True` 時のみ有効のカメラ補償済みショットモザイク）＋ Tier-2（侵食背景ガウシアン pull-push ピラミッド、`cv2.INPAINT_TELEA` による前景にじみを完全排除）。自動推定遮蔽物は距離変換で滑らかに減衰させて二重輪郭継ぎ目を防ぎ、外部遮蔽マットは最前面に合成します。動画 (`pipeline.py`) と静止画 I2V (`still.py`) で同一の SVF エンジンを共有します。
+   - **境界クリップ対応 Jacobian 安全ネット＆ひずみテレメトリ (`jacobian.py`, `render.py`, `composite.py`)**：フレーム端減衰＋実際のクリップ後リマップ座標に対する IEEE-754/float64 4 隅 `det J >= 0.20` 検証、全 VAE ストライドでの `latent_mask` 外部マスク厳格除外、方向性ひずみ指標（`peak_strain_ratio`, `min_singular_value`, `max_singular_value`, `unobserved_disocc_frac`, `warp_engine="svf_3d_v040"`）、遅延 `1×` Stage-2 合成。
 
 ![v0.3.0 Pure-CPU ONNX 知覚ショーケース（実写・アニメ・180°背面・複数人・暗所ネオンアニメ）](docs/v030_onnx_perception_showcase.png)
 
@@ -71,13 +71,13 @@
 
 ### 1. 単体 CLI 処理時間＆ピークメモリ実測（新規サブプロセス・PyTorch ゼロ・GPU ゼロ）
 
-`natupy-warp`（`743.54 mL` / `none` / `additive` / `bg_lock_mode=auto` / `libx264`＋音声コピー、OpenCV 5.1、`onnxruntime 1.32`、`OPENBLAS_NUM_THREADS=1`）による通し計測。Layer 4 `build_3d_svf_field`（`56×56`, `n_steps=6`）は Pure CPU で **`0.451 ms/frame`**（キャッシュ時、`1.226 ms/frame` コールド時）です：
+`natupy-warp`（`743.54 mL` / `none` / `additive` / `bg_lock_mode=auto` / `libx264`＋音声コピー、OpenCV 5.1、`onnxruntime 1.32`、`OPENBLAS_NUM_THREADS=1`）による通し計測。Layer 4 `build_3d_svf_field`（`56×56`, `n_steps=6`）は Pure CPU で **`0.430 ms/frame`**（キャッシュ時、`1.142 ms/frame` コールド時）です：
 
 | テスト動画 | 解像度 / フレーム数 | v0.3.0（2D TPS + Telea） | **v0.4.0（3D SVF + クリーンプレート）** | 備考 |
 |---|---|---:|---:|---|
-| **横向き縄跳び（`O1_side`）** | `960×544`, 124f（5.2秒） | `12.64秒` / `459.2 MiB` | **`8.59秒` / `458.2 MiB`** | **処理時間 `-32%`**、丸い凸輪郭・`detJ=0.339`・壁 `0/255` |
-| **縦長 720p 実写（`final.mp4`）** | `720×1280`, 192f（8.0秒） | `27.86秒` / `872.7 MiB` | **`21.38秒` / `898.8 MiB`** | **処理時間 `-23%`**、`detJ=0.341`（旧 `0.21`）、襟・袖歪みなし |
-| **縦長 720p アニメ（`anime1`）** | `720×1280`, 192f（8.0秒） | `31.69秒` / `831.1 MiB` | **`23.42秒` / `864.8 MiB`** | **処理時間 `-26%`**、完全自動 ONNX＋`detJ=0.359`（旧 `0.21`） |
+| **横向き縄跳び（`O1_side`）** | `960×544`, 124f（5.2秒） | `12.64秒` / `459.2 MiB` | **`13.63秒` / `451.1 MiB`** | 省メモリ化、丸い凸輪郭・二重輪郭ゼロ・クリップ後 `detJ>=0.205`・壁 `0/255` |
+| **縦長 720p 実写（`final.mp4`）** | `720×1280`, 192f（8.0秒） | `27.86秒` / `872.7 MiB` | **`26.41秒` / `896.1 MiB`** | 高速化、統一 3D SVF・襟/袖歪みなし・クリップ後 `detJ>=0.205` |
+| **縦長 720p アニメ（`anime1`）** | `720×1280`, 192f（8.0秒） | `31.69秒` / `831.1 MiB` | **`27.48秒` / `878.9 MiB`** | **処理時間 `-13%`**、完全自動 ONNX＋統一 3D SVF・クリップ後 `detJ>=0.203` |
 
 ### 2. ボリューム連続掃引検証（`0.0 → 984.55 mL`・横向き縄跳び・同一フレーム `f=10`）
 
@@ -86,11 +86,11 @@
 | ボリューム（`none` / `additive`） | `f=10` 実変位 `N3 dY` | `f=10` 実効 `eff` | 動画最大 `eff` | 最小 `det J`（float64） | マスク外差分 |
 |---|---:|---:|---:|---:|---:|
 | `0 mL`（元動画パススルー） | `0.0 px` | `0.0 px` | `0.0 px` | `1.000` | `0.0000` |
-| `200 mL` | `-2.9 px` | `3.1 px` | `9.9 px` | `0.776` | `0.0000` |
-| `300 mL` | `-9.1 px` | `9.5 px` | `15.4 px` | `0.676` | `0.0000` |
-| `534.21 mL` | `-27.0 px` | `28.5 px` | `37.4 px` | `0.386` | `0.0000` |
-| `743.54 mL` | `-38.6 px` | `41.7 px` | `41.7 px` | `0.339` | `0.0000` |
-| `984.55 mL` | **`-40.4 px`** | **`43.4 px`** | **`43.4 px`** | **`0.326`** | **`0.0000`** |
+| `200 mL` | `-2.9 px` | `3.1 px` | `10.7 px` | `0.403` | `0.0000` |
+| `300 mL` | `-9.1 px` | `9.5 px` | `16.6 px` | `0.237` | `0.0000` |
+| `534.21 mL` | `-27.0 px` | `28.5 px` | `37.4 px` | `0.205` | `0.0000` |
+| `743.54 mL` | `-38.6 px` | `41.7 px` | `42.1 px` | `0.205` | `0.0000` |
+| `984.55 mL` | **`-40.4 px`** | **`43.4 px`** | **`43.4 px`** | **`0.205`** | **`0.0000`** |
 
 ![0〜984.55 mL 横向き 3D-SVF 単調スイープ検証](docs/verification_0_to_985ml_sweep.png)
 
@@ -98,12 +98,12 @@
 
 | 条件設定（`O1_side`, `f=10`） | `f=10` 実変位 `N3 dY` | `f=10` 実効 `eff` | 動画最大 `eff` | 最小 `det J` |
 |---|---:|---:|---:|---:|
-| `743.54 mL` — **`sports`** | `-14.0 px` | `14.6 px` | `15.8 px` | `0.672` |
-| `743.54 mL` — **`bra`** | `-19.9 px` | `20.8 px` | `25.2 px` | `0.518` |
-| `743.54 mL` — **`bikini`** | `-31.6 px` | `33.4 px` | `37.5 px` | `0.384` |
-| `743.54 mL` — **`none`** | `-38.6 px` | `41.7 px` | `41.7 px` | `0.339` |
-| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.7 px` | `8.1 px` | `11.5 px` | `0.746` |
-| `534.21 mL` — `bra`, **`softness=1.8`** | `-20.7 px` | `21.8 px` | `21.8 px` | `0.573` |
+| `743.54 mL` — **`sports`** | `-14.0 px` | `14.6 px` | `16.0 px` | `0.313` |
+| `743.54 mL` — **`bra`** | `-19.9 px` | `20.8 px` | `25.8 px` | `0.226` |
+| `743.54 mL` — **`bikini`** | `-31.6 px` | `33.4 px` | `39.0 px` | `0.203` |
+| `743.54 mL` — **`none`** | `-38.6 px` | `41.7 px` | `42.1 px` | `0.205` |
+| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.7 px` | `8.1 px` | `12.4 px` | `0.268` |
+| `534.21 mL` — `bra`, **`softness=1.8`** | `-20.7 px` | `21.8 px` | `21.8 px` | `0.226` |
 
 ![衣装条件（sports/bra/bikini/none）および softness 比較検証](docs/verification_conditions_and_softness.png)
 
@@ -111,14 +111,14 @@
 
 | パターン | 知覚（`OnnxCpuBackend`） | 検証結果 | マスク外差分 |
 |---|---|---|---:|
-| **P1: 正面ジョグ（実写）** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF（`600 mL bra`, `dY=-9.4px`, `eff=10.9px`, `detJ=0.64`）、RANSAC カメラ補償 | `0.0000` |
+| **P1: 正面ジョグ（実写）** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF（`600 mL bra`, `dY=-10.1px`, `eff=10.9px`, `detJ=0.29`）、RANSAC カメラ補償 | `0.0000` |
 | **P2: 静止立位（実写）** | `onnx_yolox_rtmpose` (`front`) | `SKIPPED_STATIC_DEADBAND` — ビット完全一致パススルー（`0/255`） | `0.0000` |
-| **P3: 手・腕の交差遮蔽（実写）** | `onnx_yolox_rtmpose` + 遮蔽 | 前腕をクリーン保護して腕歪みゼロ（`600 mL bra`, `dY=-7.7px`, `eff=8.1px`, `detJ=0.70`） | `0.0000` |
-| **P4: 180° ターン背面（実写）** | `onnx_yolox_rtmpose` (`back`) | 角度切替なし連続ターン＋肩反転背面抑制：**`56/124f` 完全 `w_yaw=0.0`**（`0/255`, `detJ=0.45`） | `0.0000` |
+| **P3: 手・腕の交差遮蔽（実写）** | `onnx_yolox_rtmpose` + 遮蔽 | 前腕をクリーン保護して腕歪みゼロ（`600 mL bra`, `dY=-7.7px`, `eff=8.5px`, `detJ=0.55`） | `0.0000` |
+| **P4: 180° ターン背面（実写）** | `onnx_yolox_rtmpose` (`back`) | 角度切替なし連続ターン＋肩反転背面抑制：**`56/124f` 完全 `w_yaw=0.0`**（`0/255`, `detJ=0.22`） | `0.0000` |
 | **P5: 成人 2 名並び（実写）** | `onnx_yolox_rtmpose` (`ppl=2`) | 既定フェイルクローズド `SKIPPED_MULTI_PERSON_NO_TARGET`（`0/255`） | `0.0000` |
-| **P6: 横向き縄跳び（実写）** | `onnx_yolox_rtmpose` (`side_right`) | 丸い凸輪郭 3D ヒンジ回転 SVF＋2 層クリーンプレート（`743.54 mL none`, `dY=-38.6px`, `eff=41.7px`, `detJ=0.34`, 壁 `0/255`） | `0.0000` |
-| **P7: 縦長 720p 実写** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF バウンス（`743.54 mL none`, `dY=-60.4px`, `eff=63.9px`, `detJ=0.34`）、襟・袖歪みなし | `0.0000` |
-| **P8: 縦長 720p アニメ** | `onnx_yolox_rtmpose`（完全自動） | 自動骨格＆人物マスク検出＋統一 3D SVF（`743.54 mL none`, `dY=-53.2px`, `eff=56.5px`, `detJ=0.36`） | `0.0000` |
+| **P6: 横向き縄跳び（実写）** | `onnx_yolox_rtmpose` (`side_right`) | 丸い凸輪郭 3D ヒンジ回転 SVF＋2 層クリーンプレート（`743.54 mL none`, `dY=-39.0px`, `eff=42.1px`, `detJ=0.20`, 壁 `0/255`） | `0.0000` |
+| **P7: 縦長 720p 実写** | `onnx_yolox_rtmpose` (`front`) | 統一 3D SVF バウンス（`743.54 mL none`, `dY=-60.7px`, `eff=64.2px`, `detJ=0.20`）、襟・袖歪みなし | `0.0000` |
+| **P8: 縦長 720p アニメ** | `onnx_yolox_rtmpose`（完全自動） | 自動骨格＆人物マスク検出＋統一 3D SVF（`743.54 mL none`, `dY=-53.4px`, `eff=56.8px`, `detJ=0.20`） | `0.0000` |
 | **P9: 成人アニメ 2 名（`A3`）** | `onnx_yolox_rtmpose` (`ppl=2`) | 2D アニメでもフェイルクローズド `SKIPPED_MULTI_PERSON_NO_TARGET`（`0/255`） | `0.0000` |
 
 ![実写＆アニメ 9 パターン検証マトリクス（v0.4.0）](docs/verification_patterns_matrix.png)

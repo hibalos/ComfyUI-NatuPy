@@ -30,10 +30,10 @@ All legacy classical OpenCV cascade/GrabCut paths (removed in `v0.3.0`) and 2D T
 3. **Layer 3 — Physics (`natupy_comfy/physics.py`)**:
    - Dual-side (`L` + `R`) vectorized NatuPy FEM-fitted stepper (`0.0–984.55 mL`, `none` / `bikini` / `bra` / `sports`, `softness`, `damping`, C2-smooth preroll with zero startup impulse).
 4. **Layer 4 — Unified 3D-Projected Diffeomorphic SVF Warp & 2-Tier Clean-Plate Compositor (`natupy_comfy/warp/` + `composite.py`)**:
-   - **Zero yaw-threshold mode switches**: Yaw and chest tilt enter strictly through the 3D rotation matrix `R(yaw, tilt)` and 3D outward-normal visibility (`surface3d.py`) — completely eliminating the old `45°` / `70°` angle discontinuities and profile beak/shelf artifacts (`max Δfield <= 0.32 mm / 0.1°` across `±100°`).
-   - **Anatomical 3D Chest-Wall Hinge-Rotation Dome + Diffeomorphic SVF (`surface3d.py`, `svf.py`)**: Ribcage-tangent 3D breast ellipsoid anchored strictly inside NatuPy's 19-point ribcage attachment (`0.00 mm` clavicle/sleeve leakage without screen-space pins), smooth `C^∞` soft-Z L/R blending, and 6-step scaling-and-squaring SVF integration (`φ⁻¹ = exp(-v)`, `0.45 ms/frame` cached / `1.23 ms/frame` cold on pure CPU) with a `C^2` strictly-monotonic algebraic divergence/shear soft-knee (`min_det_j >= 0.32` even at `10×` extreme inputs).
-   - **2-Tier Clean-Plate Recovery & Unified Premultiplied Compositor (`clean_plate.py`, `render.py`)**: Tier-1 camera-stabilized temporal shot background mosaic accumulated strictly from eroded exterior background pixels (`α == 0`), falling back cleanly to Tier-2 eroded-exterior normalized Gaussian pull-push pyramid (zero `cv2.INPAINT_TELEA` foreground bleed!). Motion-gated premultiplied foreground-over-clean-plate compositing (`unified_3d_svf`) preserves untouched background pixels bit-identically (`0/255`), eliminates ghost halos, restores occluders cleanly on top, and shares the exact same SVF engine across video (`pipeline.py`) and still-image I2V canvas (`still.py`).
-   - **Inviolable Safety Net & Honest Stage-2 Telemetry (`jacobian.py`, `composite.py`)**: Final IEEE-754/float64 4-corner `det J >= 0.20` pixel guard, directional strain telemetry (`peak_strain_ratio`, `min_singular_value`, `max_singular_value`, `unobserved_disocc_frac`, `warp_engine="svf_3d_v040"`), strain+disocclusion `latent_mask`, and lazy `1×` Stage-2 color-matched compositor.
+   - **Zero yaw-threshold mode switches**: Yaw and chest tilt enter strictly through the 3D rotation matrix `R(yaw, tilt)` and 3D hemispherical outward-normal visibility (`surface3d.py`, `tps.py`) — completely eliminating the old `45°` / `56.7°` / `70°` angle discontinuities and profile beak/shelf artifacts (`max Δfield <= 0.25 mm / 0.1°` across `±100°` on the `20 mm` standard continuity sweep).
+   - **Anatomical 3D Chest-Wall Hinge-Rotation Dome + Diffeomorphic SVF (`surface3d.py`, `svf.py`)**: Ribcage-tangent 3D breast ellipsoid anchored strictly inside NatuPy's 19-point ribcage attachment (`0.00 mm` clavicle/frontal-sleeve leakage on canonical probes without screen-space pins), smooth `C^∞` soft-Z L/R blending, and 6-step scaling-and-squaring SVF integration (`φ⁻¹ = exp(-v)`, `0.43 ms/frame` cached / `1.14 ms/frame` cold on pure CPU) with a `C^2` strictly-monotonic algebraic divergence/shear soft-knee (coarse SVF `min_det_j >= 0.32` even at `10×` synthetic extreme inputs).
+   - **2-Tier Clean-Plate Recovery & Unified Premultiplied Compositor (`clean_plate.py`, `render.py`)**: Tier-1 camera-stabilized temporal shot background mosaic (pan-union canvas, Welford variance rejection, local exterior exposure matching, multi-person bystander & collapsed-matte frame exclusion, active only when `cam_motion_known=True`), falling back cleanly to Tier-2 eroded-exterior normalized Gaussian pull-push pyramid (zero `cv2.INPAINT_TELEA` foreground bleed!). Motion-gated premultiplied compositing (`unified_3d_svf`) preserves untouched background pixels bit-identically (`0/255`), smoothly damps auto-estimated occluders via distance transform (zero double-silhouette seams), composites explicit external occlusion mattes cleanly on top, and shares the exact same SVF engine across video (`pipeline.py`) and still-image I2V canvas (`still.py`).
+   - **Inviolable Border-Safe Jacobian Net & Honest Stage-2 Telemetry (`jacobian.py`, `render.py`, `composite.py`)**: Smooth frame-border guard + final IEEE-754/float64 4-corner `det J >= 0.20` verification on the actual clipped remap coordinates, native-resolution external exclusion preserved on `latent_mask` across all VAE strides, directional strain telemetry (`peak_strain_ratio`, `min_singular_value`, `max_singular_value`, `unobserved_disocc_frac`, `warp_engine="svf_3d_v040"`), and lazy `1×` Stage-2 color-matched compositor.
 
 ![v0.3.0 Pure-CPU ONNX Perception Showcase (Pose + Person-ROI Seg across Photo, Anime, 180° Back-View, Multi-Person, and Dark Neon Anime)](docs/v030_onnx_perception_showcase.png)
 
@@ -75,13 +75,13 @@ All legacy classical OpenCV cascade/GrabCut paths (removed in `v0.3.0`) and 2D T
 
 ### 1. End-to-End Pure-CPU CLI Performance & Peak RSS (Fresh Subprocess, Zero PyTorch, Zero GPU)
 
-Measured end-to-end with `natupy-warp` (`743.54 mL`, `none`, `additive`, `bg_lock_mode=auto`, H.264 `libx264` + audio copy, OpenCV 5.1, `onnxruntime 1.32`, `OPENBLAS_NUM_THREADS=1`). Layer 4 `build_3d_svf_field` (`56×56`, `n_steps=6`) runs in **`0.451 ms/frame` cached** (`1.226 ms/frame` cold) on pure CPU:
+Measured end-to-end with `natupy-warp` (`743.54 mL`, `none`, `additive`, `bg_lock_mode=auto`, H.264 `libx264` + audio copy, OpenCV 5.1, `onnxruntime 1.32`, `OPENBLAS_NUM_THREADS=1`). Layer 4 `build_3d_svf_field` (`56×56`, `n_steps=6`) runs in **`0.430 ms/frame` cached** (`1.142 ms/frame` cold) on pure CPU:
 
 | Clip | Resolution / Frames | v0.3.0 (2D TPS + Telea) | **v0.4.0 (3D SVF + Clean-Plate)** | Notes |
 |---|---|---:|---:|---|
-| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.64s` / `459.2 MiB` | **`8.59s` / `458.2 MiB`** | **`-32%` wall time**; round convex bust, `detJ=0.339`, `wall=0/255` |
-| **Portrait Photo (`final.mp4`)** | `720×1280`, 192f (8.0s) | `27.86s` / `872.7 MiB` | **`21.38s` / `898.8 MiB`** | **`-23%` wall time**; `detJ=0.341` (vs `0.21`), zero collar/sleeve drag |
-| **Portrait Anime (`anime1`)** | `720×1280`, 192f (8.0s) | `31.69s` / `831.1 MiB` | **`23.42s` / `864.8 MiB`** | **`-26%` wall time**; 100% automatic ONNX + `detJ=0.359` (vs `0.21`) |
+| **Side Jump Rope (`O1_side`)** | `960×544`, 124f (5.2s) | `12.64s` / `459.2 MiB` | **`13.63s` / `451.1 MiB`** | Lower RSS; round convex bust, zero shark-fin, clipped `detJ>=0.205`, `wall=0/255` |
+| **Portrait Photo (`final.mp4`)** | `720×1280`, 192f (8.0s) | `27.86s` / `872.7 MiB` | **`26.41s` / `896.1 MiB`** | Faster wall time; unified 3D SVF, zero collar/sleeve drag, clipped `detJ>=0.205` |
+| **Portrait Anime (`anime1`)** | `720×1280`, 192f (8.0s) | `31.69s` / `831.1 MiB` | **`27.48s` / `878.9 MiB`** | **`-13%` wall time**; 100% automatic ONNX + unified 3D SVF, clipped `detJ>=0.203` |
 
 ### 2. Monotonic Volume Sweep (`0.0 → 984.55 mL`, Side Jump Rope, Frame 10)
 
@@ -90,11 +90,11 @@ Every tile below shows the **exact same frame (`f=10`)** and **frame-local rende
 | Volume (`none`, `additive`) | `f=10` Rendered `N3 dY` | `f=10` Effective `eff` | Clip Max `eff` | Min `det J` (float64) | Outside Mask Diff |
 |---|---:|---:|---:|---:|---:|
 | `0 mL` (Passthrough) | `0.0 px` | `0.0 px` | `0.0 px` | `1.000` | `0.0000` |
-| `200 mL` | `-2.9 px` | `3.1 px` | `9.9 px` | `0.776` | `0.0000` |
-| `300 mL` | `-9.1 px` | `9.5 px` | `15.4 px` | `0.676` | `0.0000` |
-| `534.21 mL` | `-27.0 px` | `28.5 px` | `37.4 px` | `0.386` | `0.0000` |
-| `743.54 mL` | `-38.6 px` | `41.7 px` | `41.7 px` | `0.339` | `0.0000` |
-| `984.55 mL` | **`-40.4 px`** | **`43.4 px`** | **`43.4 px`** | **`0.326`** | **`0.0000`** |
+| `200 mL` | `-2.9 px` | `3.1 px` | `10.7 px` | `0.403` | `0.0000` |
+| `300 mL` | `-9.1 px` | `9.5 px` | `16.6 px` | `0.237` | `0.0000` |
+| `534.21 mL` | `-27.0 px` | `28.5 px` | `37.4 px` | `0.205` | `0.0000` |
+| `743.54 mL` | `-38.6 px` | `41.7 px` | `42.1 px` | `0.205` | `0.0000` |
+| `984.55 mL` | **`-40.4 px`** | **`43.4 px`** | **`43.4 px`** | **`0.205`** | **`0.0000`** |
 
 ![0 to 984.55 mL Side-View Monotonic 3D-SVF Sweep](docs/verification_0_to_985ml_sweep.png)
 
@@ -102,12 +102,12 @@ Every tile below shows the **exact same frame (`f=10`)** and **frame-local rende
 
 | Setting (`O1_side`, `f=10`) | `f=10` Rendered `N3 dY` | `f=10` Effective `eff` | Clip Max `eff` | Min `det J` |
 |---|---:|---:|---:|---:|
-| `743.54 mL` — **`sports`** | `-14.0 px` | `14.6 px` | `15.8 px` | `0.672` |
-| `743.54 mL` — **`bra`** | `-19.9 px` | `20.8 px` | `25.2 px` | `0.518` |
-| `743.54 mL` — **`bikini`** | `-31.6 px` | `33.4 px` | `37.5 px` | `0.384` |
-| `743.54 mL` — **`none`** | `-38.6 px` | `41.7 px` | `41.7 px` | `0.339` |
-| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.7 px` | `8.1 px` | `11.5 px` | `0.746` |
-| `534.21 mL` — `bra`, **`softness=1.8`** | `-20.7 px` | `21.8 px` | `21.8 px` | `0.573` |
+| `743.54 mL` — **`sports`** | `-14.0 px` | `14.6 px` | `16.0 px` | `0.313` |
+| `743.54 mL` — **`bra`** | `-19.9 px` | `20.8 px` | `25.8 px` | `0.226` |
+| `743.54 mL` — **`bikini`** | `-31.6 px` | `33.4 px` | `39.0 px` | `0.203` |
+| `743.54 mL` — **`none`** | `-38.6 px` | `41.7 px` | `42.1 px` | `0.205` |
+| `534.21 mL` — `bra`, **`softness=1.0`** | `-7.7 px` | `8.1 px` | `12.4 px` | `0.268` |
+| `534.21 mL` — `bra`, **`softness=1.8`** | `-20.7 px` | `21.8 px` | `21.8 px` | `0.226` |
 
 ![Garment Support Conditions (sports/bra/bikini/none) and Softness Comparison](docs/verification_conditions_and_softness.png)
 
@@ -115,14 +115,14 @@ Every tile below shows the **exact same frame (`f=10`)** and **frame-local rende
 
 | Pattern | Detection (`OnnxCpuBackend`) | Verified Behavior | Outside Mask Diff |
 |---|---|---|---:|
-| **P1: Front Jog (Photo)** | `onnx_yolox_rtmpose` (`front`) | Unified 3D SVF (`600 mL bra`, `dY=-9.4px`, `eff=10.9px`, `detJ=0.64`), RANSAC camera comp | `0.0000` |
+| **P1: Front Jog (Photo)** | `onnx_yolox_rtmpose` (`front`) | Unified 3D SVF (`600 mL bra`, `dY=-10.1px`, `eff=10.9px`, `detJ=0.29`), RANSAC camera comp | `0.0000` |
 | **P2: Static Stand (Photo)** | `onnx_yolox_rtmpose` (`front`) | `SKIPPED_STATIC_DEADBAND` — bit-identical passthrough (`0/255`) | `0.0000` |
-| **P3: Hand Occlusion (Photo)** | `onnx_yolox_rtmpose` + occ | Forearms protected cleanly (`600 mL bra`, `dY=-7.7px`, `eff=8.1px`, `detJ=0.70`, `0` arm distortion) | `0.0000` |
-| **P4: 180° Back-View Turn** | `onnx_yolox_rtmpose` (`back`) | Continuous zero-switch turning + true shoulder-swap back-view suppression: **`56/124f` exact `w_yaw=0.0`** (`0/255`, `detJ=0.45`) | `0.0000` |
+| **P3: Hand Occlusion (Photo)** | `onnx_yolox_rtmpose` + occ | Forearms protected cleanly (`600 mL bra`, `dY=-7.7px`, `eff=8.5px`, `detJ=0.55`, `0` arm distortion) | `0.0000` |
+| **P4: 180° Back-View Turn** | `onnx_yolox_rtmpose` (`back`) | Continuous zero-switch turning + true shoulder-swap back-view suppression: **`56/124f` exact `w_yaw=0.0`** (`0/255`, `detJ=0.22`) | `0.0000` |
 | **P5: 2 Adults Photo** | `onnx_yolox_rtmpose` (`ppl=2`) | Fail-closed `SKIPPED_MULTI_PERSON_NO_TARGET` by default (`0/255` diff) | `0.0000` |
-| **P6: Side Jump Rope (Photo)** | `onnx_yolox_rtmpose` (`side_right`) | Round convex 3D hinge-rotation SVF + 2-tier clean plate (`743.54 mL none`, `dY=-38.6px`, `eff=41.7px`, `detJ=0.34`, `wall=0/255`) | `0.0000` |
-| **P7: 720p Portrait Photo** | `onnx_yolox_rtmpose` (`front`) | Unified 3D SVF bounce (`743.54 mL none`, `dY=-60.4px`, `eff=63.9px`, `detJ=0.34`), zero collar/sleeve distortion | `0.0000` |
-| **P8: 720p Portrait Anime** | `onnx_yolox_rtmpose` (100% AUTO) | Fully automatic anime detection + unified 3D SVF (`743.54 mL none`, `dY=-53.2px`, `eff=56.5px`, `detJ=0.36`) | `0.0000` |
+| **P6: Side Jump Rope (Photo)** | `onnx_yolox_rtmpose` (`side_right`) | Round convex 3D hinge-rotation SVF + 2-tier clean plate (`743.54 mL none`, `dY=-39.0px`, `eff=42.1px`, `detJ=0.20`, `wall=0/255`) | `0.0000` |
+| **P7: 720p Portrait Photo** | `onnx_yolox_rtmpose` (`front`) | Unified 3D SVF bounce (`743.54 mL none`, `dY=-60.7px`, `eff=64.2px`, `detJ=0.20`), zero collar/sleeve distortion | `0.0000` |
+| **P8: 720p Portrait Anime** | `onnx_yolox_rtmpose` (100% AUTO) | Fully automatic anime detection + unified 3D SVF (`743.54 mL none`, `dY=-53.4px`, `eff=56.8px`, `detJ=0.20`) | `0.0000` |
 | **P9: 2 Anime Adults (`A3`)** | `onnx_yolox_rtmpose` (`ppl=2`) | Fail-closed `SKIPPED_MULTI_PERSON_NO_TARGET` on 2D anime (`0/255` diff) | `0.0000` |
 
 ![Verified 9-Pattern Photo & Anime Matrix (v0.4.0)](docs/verification_patterns_matrix.png)
@@ -146,7 +146,7 @@ pip install -r requirements.txt
   4. `~/.cache/natupy/models`
 - **Offline & Proxy-Safe Auto-Download**:
   - Set `NATUPY_OFFLINE=1` (or pass `--offline`) to disable all network traffic and raise `ModelUnavailableError` with exact cache paths, URLs, and SHA-256 digests if models are missing.
-  - When `HTTPS_PROXY` is set (and the host is not in `NO_PROXY`), auto-download routes cleanly over HTTPS `CONNECT` tunneling with full TLS certificate verification, HTTPS-only URL/redirect SSRF validation, byte/zip-bomb caps, and mandatory SHA-256 verification.
+  - When `HTTPS_PROXY` is set (`http://` proxy URL or bare `host:port`, and the host/port is not in `NO_PROXY`), auto-download routes cleanly over HTTPS `CONNECT` tunneling with full TLS certificate verification (honoring `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` / `CURL_CA_BUNDLE`), strict HTTPS-only URL/redirect SSRF validation (blocking non-canonical/numeric IPv4 literals), byte/zip-bomb caps, and mandatory SHA-256 verification.
   - Direct connections enforce strict public-IP DNS SSRF pinning by default; in transparent TUN / Fake-IP DNS environments without `HTTPS_PROXY`, set `NATUPY_ALLOW_PROXY_DNS=1` (keeps HTTPS-only URL/redirect validation, strict TLS verification, and mandatory SHA-256).
 
 ### Standalone 1-Command Pure-CPU CLI (No ComfyUI or PyTorch Required)
