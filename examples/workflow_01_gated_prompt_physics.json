@@ -166,6 +166,16 @@
             "name": "allow_male_subjects"
           },
           "link": null
+        },
+        {
+          "localized_name": "refresh_token",
+          "name": "refresh_token",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "refresh_token"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -217,7 +227,8 @@
         "rule",
         "",
         "",
-        false
+        false,
+        ""
       ],
       "widgets_values_named": {
         "prompt": "Adult woman in her twenties jumping rope in a sunlit park.",
@@ -234,7 +245,8 @@
         "gate_mode": "rule",
         "llm_base_url": "",
         "llm_model": "",
-        "allow_male_subjects": false
+        "allow_male_subjects": false,
+        "refresh_token": ""
       },
       "color": "#524069",
       "bgcolor": "#352e43"

@@ -300,7 +300,7 @@ def test_v040_end_to_end_turning_clip_unified_3d_svf_zero_pop():
     sh.w_track = np.ones(n, dtype=np.float32)
     sh.w_pose = np.ones(n, dtype=np.float32)
     sh.w_visible = np.ones(n, dtype=np.float32)
-    sh.is_quasi_static = np.zeros(n, dtype=bool)
+    sh.is_quasi_static_occ = np.zeros(n, dtype=bool)
     sh.tracker_noise_px = 0.05
 
     # Steady 18 mm vertical displacement so any 45/70-deg strategy or field seam manifests immediately as a pop
@@ -1605,7 +1605,7 @@ def test_v040_r2_x_scale_continuity_and_primary_n3_stepped_hold_parity():
     sh_p.w_track = np.ones(n_p, dtype=np.float32)
     sh_p.w_pose = np.ones(n_p, dtype=np.float32)
     sh_p.w_visible = np.ones(n_p, dtype=np.float32)
-    sh_p.is_quasi_static = np.zeros(n_p, dtype=bool)
+    sh_p.is_quasi_static_occ = np.zeros(n_p, dtype=bool)
     sh_p.tracker_noise_px = 0.05
 
     sim_p = simulate_from_activity(534.21, "none", "jump_rope", frames=n_p, fps=24.0, confirm_adult_character=True)
@@ -1651,13 +1651,13 @@ def test_v040_r2_x_scale_continuity_and_primary_n3_stepped_hold_parity():
     _mark_internal_mattes(tr_h)
     sh_h = tr_h.shots[0]
     sh_h.yaw_rad = np.deg2rad(yaw_hold).astype(np.float32)
-    sh_h.cadence_mode = "stepped_2s"
+    sh_h.cadence_mode = "stepped_foreground"
     sh_h.fg_hold_mask = np.array([(i % 2) == 1 for i in range(n_h)], dtype=bool)
     sh_h.w_yaw = np.ones(n_h, dtype=np.float32)
     sh_h.w_track = np.ones(n_h, dtype=np.float32)
     sh_h.w_pose = np.ones(n_h, dtype=np.float32)
     sh_h.w_visible = np.ones(n_h, dtype=np.float32)
-    sh_h.is_quasi_static = np.zeros(n_h, dtype=bool)
+    sh_h.is_quasi_static_occ = np.zeros(n_h, dtype=bool)
     sh_h.tracker_noise_px = 0.05
 
     sim_h = simulate_from_activity(534.21, "none", "jump_rope", frames=n_h, fps=24.0, confirm_adult_character=True)

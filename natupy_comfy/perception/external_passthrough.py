@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import functools
+import inspect
 import json
 import math
 import threading
@@ -16,6 +18,43 @@ from .protocol import (
     person_matte_from_full_mask,
 )
 
+_KW_PARAM_KINDS = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+
+
+def _sig_accepts_kpts_kwargs(fn: Any) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = sig.parameters
+    if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return True
+    p_xy = params.get("kpts_xy")
+    p_cf = params.get("kpts_conf")
+    return (
+        p_xy is not None
+        and p_cf is not None
+        and p_xy.kind in _KW_PARAM_KINDS
+        and p_cf.kind in _KW_PARAM_KINDS
+    )
+
+
+@functools.lru_cache(maxsize=64)
+def _cached_func_accepts_kpts_kwargs(func: Any) -> bool:
+    return _sig_accepts_kpts_kwargs(func)
+
+
+def _accepts_kpts_kwargs(fn: Any) -> bool:
+    """Return True if callable `fn` accepts keyword arguments `kpts_xy` and `kpts_conf` (cached on `__func__`)."""
+    if fn is None or not callable(fn):
+        return False
+    func = getattr(fn, "__func__", None)
+    if func is not None and inspect.isfunction(func):
+        return _cached_func_accepts_kpts_kwargs(func)
+    if inspect.isfunction(fn):
+        return _cached_func_accepts_kpts_kwargs(fn)
+    return _sig_accepts_kpts_kwargs(fn)
+
 
 def _safe_finite_float(val: Any) -> float | None:
     if isinstance(val, bool) or val is None:
@@ -29,33 +68,40 @@ def _safe_finite_float(val: Any) -> float | None:
     return f if math.isfinite(f) else None
 
 
+def _detect_normalized_coords(kp: list[float], width: int, height: int, canvas_w: float) -> bool:
+    """Detect normalized [0, 1] keypoints once (tolerating [-0.25, 1.25] extrapolation when min(w,h) >= 32)."""
+    n_pts = len(kp) // 3
+    conf_xs = [kp[3 * i] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
+    conf_ys = [kp[3 * i + 1] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
+    if not conf_xs or canvas_w <= 2.0:
+        return False
+    min_x, max_x = min(conf_xs), max(conf_xs)
+    min_y, max_y = min(conf_ys), max(conf_ys)
+    if min(width, height) >= 32:
+        return min_x >= -0.25 and min_y >= -0.25 and max_x <= 1.25 and max_y <= 1.25
+    return min_x >= -0.05 and min_y >= -0.05 and max_x <= 1.05 and max_y <= 1.05
+
+
 def _map_external_keypoints_to_coco17(
     kp: list[float],
     width: int,
     height: int,
     canvas_w: float,
+    *,
+    is_norm: bool | None = None,
 ) -> tuple[np.ndarray, np.ndarray, bool, str]:
-    """Convert COCO-17, OpenPose-18, Body-25, or WholeBody-133 flat (x,y,c) list into canonical COCO-17.
+    """Convert COCO-17, OpenPose-18, Body-25, Halpe-26, or WholeBody-133 flat (x,y,c) list into canonical COCO-17.
 
     Returns (kpts_xy[17,2], kpts_conf[17], has_torso_anchor, layout_name).
     """
     n_pts = len(kp) // 3
-    conf_xs = [kp[3 * i] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
-    conf_ys = [kp[3 * i + 1] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
-    is_norm = (
-        bool(conf_xs)
-        and min(conf_xs) >= -0.05
-        and min(conf_ys) >= -0.05
-        and max(conf_xs) <= 1.05
-        and max(conf_ys) <= 1.05
-        and canvas_w > 2.0
-    )
+    use_norm = _detect_normalized_coords(kp, width, height, canvas_w) if is_norm is None else bool(is_norm)
 
     def _pt(idx: int) -> tuple[float, float, float]:
         if 3 * idx + 2 >= len(kp):
             return (0.0, 0.0, 0.0)
         x, y, c = kp[3 * idx], kp[3 * idx + 1], kp[3 * idx + 2]
-        if is_norm:
+        if use_norm:
             return (x * width, y * height, c)
         return (x, y, c)
 
@@ -70,6 +116,12 @@ def _map_external_keypoints_to_coco17(
     if n_pts == 17:
         # Native COCO-17 layout
         layout = "coco17"
+        for i in range(17):
+            _set(i, _pt(i))
+        has_torso = max(float(cf[5]), float(cf[6])) >= 0.15
+    elif n_pts == 26:
+        # Halpe-26: first 17 keypoints are exact COCO-17 body keypoints
+        layout = "halpe26"
         for i in range(17):
             _set(i, _pt(i))
         has_torso = max(float(cf[5]), float(cf[6])) >= 0.15
@@ -105,14 +157,12 @@ def _map_external_keypoints_to_coco17(
             _set(dst, _pt(src))
         neck = _pt(1)
         mid_hip = _pt(8)
-        # If shoulders missing but neck present, seed shoulders symmetrically only as anchor fallback
+        # Seed only a single shoulder/hip slot when both are absent so we never fabricate coincident l_sh == r_sh == neck.
         has_torso = (neck[2] >= 0.15) or (max(float(cf[5]), float(cf[6])) >= 0.15)
         if neck[2] >= 0.15 and float(cf[5]) < 0.15 and float(cf[6]) < 0.15:
             _set(5, neck)
-            _set(6, neck)
         if mid_hip[2] >= 0.15 and float(cf[11]) < 0.15 and float(cf[12]) < 0.15:
             _set(11, mid_hip)
-            _set(12, mid_hip)
     else:
         # OpenPose COCO-18 -> COCO-17 (index 1 is neck)
         layout = "openpose18"
@@ -141,7 +191,6 @@ def _map_external_keypoints_to_coco17(
         has_torso = (neck[2] >= 0.15) or (max(float(cf[5]), float(cf[6])) >= 0.15)
         if neck[2] >= 0.15 and float(cf[5]) < 0.15 and float(cf[6]) < 0.15:
             _set(5, neck)
-            _set(6, neck)
 
     return (xy, cf, has_torso, layout)
 
@@ -151,7 +200,7 @@ def parse_single_pose_frame_coco17(
     width: int,
     height: int,
 ) -> tuple[list[PersonPerception], str | None]:
-    """Parse one OpenPose/DWPose/COCO-17/Body-25/WholeBody-133 frame dict into PersonPerception list."""
+    """Parse one OpenPose/DWPose/COCO-17/Body-25/Halpe-26/WholeBody-133 frame dict into PersonPerception list."""
     if "people" in frame_obj and not isinstance(frame_obj["people"], list):
         return ([], "SKIPPED_MALFORMED_POSE_JSON: 'people' must be a list.")
     people = frame_obj.get("people", [])
@@ -194,18 +243,9 @@ def parse_single_pose_frame_coco17(
                 return ([], "SKIPPED_MALFORMED_POSE_JSON: keypoint contains non-numeric, null, or non-finite value.")
             kp.append(fv)
 
-        # Normalize pixel scaling for non-normalized coords
+        # Evaluate normalized-coordinate detection once so pixel coordinates are never double-scaled
         n_pts = len(kp) // 3
-        conf_xs = [kp[3 * i] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
-        conf_ys = [kp[3 * i + 1] for i in range(n_pts) if kp[3 * i + 2] > 0.05]
-        is_norm = (
-            bool(conf_xs)
-            and min(conf_xs) >= -0.05
-            and min(conf_ys) >= -0.05
-            and max(conf_xs) <= 1.05
-            and max(conf_ys) <= 1.05
-            and canvas_w > 2.0
-        )
+        is_norm = _detect_normalized_coords(kp, width, height, canvas_w)
         if not is_norm and (abs(sx - 1.0) > 1e-6 or abs(sy - 1.0) > 1e-6):
             kp_scaled = list(kp)
             for i in range(n_pts):
@@ -214,7 +254,9 @@ def parse_single_pose_frame_coco17(
         else:
             kp_scaled = kp
 
-        xy, cf, has_torso, _ = _map_external_keypoints_to_coco17(kp_scaled, width, height, canvas_w)
+        xy, cf, has_torso, _ = _map_external_keypoints_to_coco17(
+            kp_scaled, width, height, canvas_w, is_norm=is_norm
+        )
 
         if not has_torso:
             face_idxs = [0, 1, 2, 3, 4]
@@ -251,19 +293,38 @@ def parse_single_pose_frame_coco17(
         xs = xy[valid_mask, 0]
         ys = xy[valid_mask, 1]
         ppm_est = float(np.clip(height / 620.0, 0.25, 3.0))
-        if cf[5] >= 0.15 and cf[6] >= 0.15 and (cf[11] >= 0.15 or cf[12] >= 0.15):
+        has_l_sh = float(cf[5]) >= 0.15
+        has_r_sh = float(cf[6]) >= 0.15
+        has_hips = float(cf[11]) >= 0.15 or float(cf[12]) >= 0.15
+        y1_floor = 0.0
+        if has_l_sh and has_r_sh and has_hips:
             sh_y = 0.5 * (float(xy[5, 1]) + float(xy[6, 1]))
             hip_ys = [float(xy[k, 1]) for k in (11, 12) if cf[k] >= 0.15]
             spine = float(np.mean(hip_ys)) - sh_y
             if spine > 25.0:
                 ppm_est = float(np.clip(spine / 440.0, 0.20, 4.0))
+        elif (has_l_sh or has_r_sh) and not has_hips:
+            sh_y = (
+                0.5 * (float(xy[5, 1]) + float(xy[6, 1]))
+                if (has_l_sh and has_r_sh)
+                else float(xy[5, 1] if has_l_sh else xy[6, 1])
+            )
+            if has_l_sh and has_r_sh:
+                sh_span = float(math.hypot(float(xy[5, 0] - xy[6, 0]), float(xy[5, 1] - xy[6, 1])))
+                if sh_span > 20.0:
+                    ppm_est = float(np.clip(sh_span / 280.0, 0.20, 4.0))
+                elif float(cf[0]) >= 0.15 and sh_y - float(xy[0, 1]) > 10.0:
+                    ppm_est = float(np.clip((sh_y - float(xy[0, 1])) / 190.0, 0.20, 4.0))
+            elif float(cf[0]) >= 0.15 and sh_y - float(xy[0, 1]) > 10.0:
+                ppm_est = float(np.clip((sh_y - float(xy[0, 1])) / 190.0, 0.20, 4.0))
+            y1_floor = sh_y + 320.0 * ppm_est
         pad_x = 95.0 * ppm_est
         pad_y = 65.0 * ppm_est
         bbox = (
             float(max(0.0, float(xs.min()) - pad_x)),
             float(max(0.0, float(ys.min()) - pad_y)),
             float(min(float(width), float(xs.max()) + pad_x)),
-            float(min(float(height), float(ys.max()) + pad_y)),
+            float(min(float(height), max(float(ys.max()) + pad_y, y1_floor))),
         )
         sh_confs = [float(cf[k]) for k in (5, 6) if cf[k] >= 0.15]
         det_score = float(np.mean(sh_confs)) if sh_confs else 0.5
@@ -345,7 +406,7 @@ class ExternalPassthroughBackend:
     - NEVER imports `onnxruntime` and NEVER downloads YOLOX or RTMPose.
     - When `external_person_mask` is supplied (or `run_segmentation=False` / `bg_lock_mode in ("off", "external_only")`),
       performs ZERO ONNX imports and ZERO model downloads end-to-end.
-    - Only when `run_segmentation=True` AND `external_person_mask is None` AND `bg_lock_mode == "auto"`
+    - Only when `run_segmentation=True` AND `external_person_mask is None` AND `bg_lock_mode in ("auto", "strict_interior")`
       does it lazily load ONLY PP-HumanSegV2-Lite (6.16 MB) via `seg_factory`.
     """
 
@@ -361,12 +422,15 @@ class ExternalPassthroughBackend:
         self._seg_factory = seg_factory
         self._seg_fn: Any = None
         self._seg_lock = threading.Lock()
+        self._closed = False
 
     def _get_seg(self) -> Any:
         seg = self._seg_fn
         if seg is not None:
             return seg
         with self._seg_lock:
+            if self._closed:
+                raise RuntimeError("ExternalPassthroughBackend has been closed.")
             if self._seg_fn is None:
                 if self._seg_factory is not None:
                     self._seg_fn = self._seg_factory()
@@ -383,12 +447,15 @@ class ExternalPassthroughBackend:
         run_segmentation: bool = True,
         external_person_mask: np.ndarray | None = None,
     ) -> list[FramePerception]:
+        if self._closed:
+            raise RuntimeError("ExternalPassthroughBackend has been closed.")
         n = int(frames_u8_rgb.shape[0])
         need_onnx_seg = (
             bool(run_segmentation)
             and external_person_mask is None
-            and self._bg_lock_mode == "auto"
+            and self._bg_lock_mode in ("auto", "strict_interior")
         )
+        seg_accepts_kpts: bool | None = None
         out: list[FramePerception] = []
         for t in range(n):
             raw_people = self._shot_people[t] if t < len(self._shot_people) else []
@@ -404,7 +471,17 @@ class ExternalPassthroughBackend:
                     )
                 elif matte is None and need_onnx_seg and p.has_torso_anchor:
                     seg = self._get_seg()
-                    matte = seg.segment_person_roi(frames_u8_rgb[t], p.bbox_xyxy)
+                    if seg_accepts_kpts is None:
+                        seg_accepts_kpts = _accepts_kpts_kwargs(seg.segment_person_roi)
+                    if seg_accepts_kpts:
+                        matte = seg.segment_person_roi(
+                            frames_u8_rgb[t],
+                            p.bbox_xyxy,
+                            kpts_xy=p.kpts_xy,
+                            kpts_conf=p.kpts_conf,
+                        )
+                    else:
+                        matte = seg.segment_person_roi(frames_u8_rgb[t], p.bbox_xyxy)
                 people_out.append(
                     PersonPerception(
                         bbox_xyxy=p.bbox_xyxy,
@@ -420,9 +497,16 @@ class ExternalPassthroughBackend:
         return out
 
     def close(self) -> None:
+        had_seg = False
         with self._seg_lock:
+            self._closed = True
             if self._seg_fn is not None:
                 close_fn = getattr(self._seg_fn, "close", None)
                 if callable(close_fn):
                     close_fn()
                 self._seg_fn = None
+                had_seg = True
+        if had_seg:
+            from .onnx_cpu import trim_process_heap
+
+            trim_process_heap()

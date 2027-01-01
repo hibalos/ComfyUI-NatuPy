@@ -2,12 +2,32 @@
 
 [日本語 README](README.ja.md)
 
-ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.0`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
+ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.1`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
 
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
 > - **Shared Fail-Closed Minor Guard**: Both `NatuPyPromptGateAndInject` (including re-checking `rule_plus_llm` rewritten outputs) and `NatuPyPhysicsWarpV2V` run a non-overridable guard (`check_minor_guard`) that blocks underage numeric/spelled ages (`< 18`), hyphenated school terms, and mixed-group minor cues even alongside adult terms.
 > - **FEM surrogate, not human measurement**: NatuPy (`dfc65a6`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
+
+---
+
+## What's New in `v0.4.1` (Optimization, FEM Accuracy & Safety Hardening)
+
+- **3D-SVF FEM 12-Point Accuracy & Side-View Fidelity (`surface3d.py`)**: Refined 3D breast ellipsoid core, radii, 3-zone FEM weights, and `Q0_lo` lower-pole covariance while keeping frontal covariance exact, strict SPD, monotonic volume scaling, continuous yaw, and `0/255` far-wall isolation — cutting frontal 12-point MeanEPE by **-47.3%** (`6.298 → 3.318 mm`) and side-view MeanEPE by **-29.3%** (`6.555 → 4.633 mm`, side `U3` **11.6×** closer to FEM ground truth, `B3/U3 = 2.035` vs GT `2.128`).
+- **2.25× Faster Layer 4 & Bounded Memory (`clean_plate.py`, `render.py`, `jacobian.py`, `pipeline.py`, `surface3d.py`)**: Separable SIMD bilinear plate sampling, upfront `dec_eff` gating + exact `7×7` 4×4-cubic `active_src_mask` + cropped `pad=13` float32 Gaussian decontamination + cropped cubic remap, single-pass fused localized Jacobian damping with IEEE-754 float32 rounding bound, deferred mask allocation on static shots, and tiled 128K-pixel full-resolution exposure validation (`36–38 MiB` peak tracemalloc overhead even at 4K).
+- **Perception, Temporal & Safety Hardening**: Exact subpixel SimCC refinement with finite-axis guards, slow-pan camera preservation (`0.02 px/f` deadband), NCC-verified manual-tracking occlusion reacquisition, fractional source-margin occluder exclusion, non-finite direct-plate fallback, permutation-invariant exposure gain estimation with expected-change static-control protection, true wall-clock HTTPS download deadline watchdog, and tightened EN/JA minor-guard coverage.
+- **Reproducible CPU Benchmark Suite ([`benchmarks/natupy_bench.py`](benchmarks/natupy_bench.py))**: 48f @ `512×512` `full` suite results comparing `v0.4.0` vs `v0.4.1`:
+
+| Metric (`benchmarks/natupy_bench.py --suite full`, 48f @ 512×512) | `v0.4.0` | **`v0.4.1`** | Delta |
+|---|---:|---:|---:|
+| Frontal 0° 12-pt FEM MeanEPE (mm) | 6.298 | **3.318** | **-47.3%** |
+| Side 90° 12-pt FEM MeanEPE (mm) | 6.555 | **4.633** | **-29.3%** |
+| Side 90° `U3` (mm, GT `7.695`) / `B3/U3` (GT `2.128`) | 0.506 / 21.96 | **5.854 / 2.035** | **11.6×** / 4.4% err |
+| Anime Lineart `LapSharpRatio` (`outside_mask = 0`) | 0.5880 | **0.8436** | **+43.5%** |
+| Temporal Jitter `dy_mae` (px, `corr = 1.0000`) | 0.0128 | **0.0088** | **-31.3%** |
+| **Layer 4 Total Latency (ms/frame)** | 20.661 | **9.178** | **2.25× faster** |
+| Still Canvas Latency (ms/frame) | 57.358 | **17.039** | **3.37× faster** |
+| Full Suite Wall Time / Peak RSS | 12.28s / 1415 MiB | **5.90s / 1055 MiB** | **2.08× / -25.5%** |
 
 ---
 
@@ -213,6 +233,7 @@ Server-side environment variables (never stored in workflow JSON): `NATUPY_ADVIS
 ```bash
 pip install -e ".[dev]"
 pytest -v
+python benchmarks/natupy_bench.py --suite full
 ```
 
 ## License & Attribution

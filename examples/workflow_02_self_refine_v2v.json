@@ -166,6 +166,16 @@
             "name": "allow_male_subjects"
           },
           "link": null
+        },
+        {
+          "localized_name": "refresh_token",
+          "name": "refresh_token",
+          "shape": 7,
+          "type": "STRING",
+          "widget": {
+            "name": "refresh_token"
+          },
+          "link": null
         }
       ],
       "outputs": [
@@ -219,7 +229,8 @@
         "rule",
         "",
         "",
-        false
+        false,
+        ""
       ],
       "widgets_values_named": {
         "prompt": "Adult woman in her twenties jumping rope in a sunlit park.",
@@ -236,7 +247,8 @@
         "gate_mode": "rule",
         "llm_base_url": "",
         "llm_model": "",
-        "allow_male_subjects": false
+        "allow_male_subjects": false,
+        "refresh_token": ""
       },
       "color": "#524069",
       "bgcolor": "#352e43"
@@ -460,7 +472,7 @@
         0.56,
         0.74,
         0,
-        -12,
+        0.0,
         false,
         false,
         "auto"
@@ -475,7 +487,7 @@
         "manual_chest_x": 0.56,
         "manual_chest_y": 0.74,
         "manual_px_per_mm": 0,
-        "chest_tilt_deg": -12,
+        "chest_tilt_deg": 0.0,
         "render_debug": false,
         "track_all_people": false,
         "bg_lock_mode": "auto"
@@ -905,7 +917,7 @@
         0.56,
         0.74,
         0,
-        -12,
+        0.0,
         false,
         "skip_if_multiple",
         "",
@@ -935,7 +947,7 @@
         "manual_chest_x": 0.56,
         "manual_chest_y": 0.74,
         "manual_px_per_mm": 0,
-        "chest_tilt_deg": -12,
+        "chest_tilt_deg": 0.0,
         "render_debug": false,
         "multi_person_mode": "skip_if_multiple",
         "per_track_volumes_json": "",
@@ -1172,10 +1184,10 @@
       "outputs": [],
       "title": "Before running",
       "widgets_values": [
-        "Enable both confirm_* toggles after verifying adult AI/CG footage."
+        "1. Enable confirm_adult_character on NatuPyPromptGateAndInject (Node 1).\n2. Enable BOTH confirm_adult_character and confirm_generated_or_cg on NatuPyPhysicsWarpV2V (Node 3) after verifying adult AI/CG footage."
       ],
       "widgets_values_named": {
-        "text": "Enable both confirm_* toggles after verifying adult AI/CG footage."
+        "text": "1. Enable confirm_adult_character on NatuPyPromptGateAndInject (Node 1).\n2. Enable BOTH confirm_adult_character and confirm_generated_or_cg on NatuPyPhysicsWarpV2V (Node 3) after verifying adult AI/CG footage."
       },
       "color": "#644e31",
       "bgcolor": "#403829"

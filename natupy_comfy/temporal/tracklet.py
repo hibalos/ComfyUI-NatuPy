@@ -14,7 +14,7 @@ from .kinematics import yaw_to_view_label
 
 _EXTERNAL_POSE_SOURCES = frozenset({"openpose_keypoints", "openpose_partial", "external_pose"})
 _HEAD_SH_HIP_COCO17 = (0, 1, 2, 3, 4, 5, 6, 11, 12)
-_UNMATCHED_COST = 10.0
+_UNMATCHED_COST = 3.6
 _INVALID_PAIR_COST = 1e6
 
 
@@ -103,25 +103,41 @@ def match_tracklets(
     *,
     max_stale_frames: int = 30,
 ) -> list[list[PersonObs]]:
-    """Optimal 1-to-1 Hungarian tracklet linking with constant-velocity prediction and scale consistency.
+    """Optimal 1-to-1 Hungarian tracklet linking with constant-velocity prediction, scale gate, staleness & yaw cost.
 
     - Uses `scipy.optimize.linear_sum_assignment` on an `(n_tracks, n_obs + n_tracks)` cost matrix
       with constant-velocity motion prediction (`pred_c = last_c + v * dt`, `v=0` on first step),
-      predicted-box IoU, and scale consistency so crossing tracks maintain identity.
+      predicted-box IoU, scale-ratio gate, staleness penalty, and circular yaw consistency.
+    - Partitions active vs retired tracks to avoid scanning expired tracklets on every frame.
     - Immediately reserves newly created track IDs so two same-frame observations NEVER merge.
     - Enforces `max_stale_frames` expiration.
     """
-    tracks: list[list[PersonObs]] = []
+    active_tracks: list[list[PersonObs]] = []
+    retired_tracks: list[list[PersonObs]] = []
     max_dist = max(0.25 * max(width, height), 1.0)
+    max_seen_frame = -1
 
     for frame_obs in obs_by_frame:
         if not frame_obs:
             continue
         ordered = sorted(frame_obs, key=lambda o: (round(o.torso_xy[0], 3), round(o.torso_xy[1], 3)))
         cur_frame = ordered[0].frame_idx
+
+        # Partition expired tracks into retired_tracks when frame indices advance monotonically
+        if cur_frame >= max_seen_frame and active_tracks:
+            still_active: list[list[PersonObs]] = []
+            for tr in active_tracks:
+                if (cur_frame - tr[-1].frame_idx) > max_stale_frames:
+                    retired_tracks.append(tr)
+                else:
+                    still_active.append(tr)
+            active_tracks = still_active
+        if cur_frame > max_seen_frame:
+            max_seen_frame = cur_frame
+
         eligible_tids = [
             tid
-            for tid, tr in enumerate(tracks)
+            for tid, tr in enumerate(active_tracks)
             if 0 < (cur_frame - tr[-1].frame_idx) <= max_stale_frames
         ]
 
@@ -133,9 +149,11 @@ def match_tracklets(
             for ti_idx in range(n_t):
                 cost[ti_idx, n_o + ti_idx] = _UNMATCHED_COST
 
-            preds = [_predict_track_state(tracks[tid], cur_frame) for tid in eligible_tids]
+            preds = [_predict_track_state(active_tracks[tid], cur_frame) for tid in eligible_tids]
             for ti_idx, tid in enumerate(eligible_tids):
-                last = tracks[tid][-1]
+                last = active_tracks[tid][-1]
+                dt = cur_frame - last.frame_idx
+                stale_pen = min(1.2, 0.05 * float(max(0, dt - 1)))
                 pred_cx, pred_cy, pred_bbox, med_ppm, med_bw = preds[ti_idx]
                 for oi, obs in enumerate(ordered):
                     pred_iou = box_iou(pred_bbox, obs.bbox)
@@ -147,10 +165,15 @@ def match_tracklets(
                         o_bw = max(1.0, obs.bbox[2] - obs.bbox[0])
                         ppm_ratio = max(o_ppm, med_ppm) / min(o_ppm, med_ppm)
                         bw_ratio = max(o_bw, med_bw) / min(o_bw, med_bw)
+                        # Hard scale-ratio gate prevents swapping foreground/background crossing subjects
+                        if ppm_ratio > 1.85 or bw_ratio > 2.40:
+                            continue
                         scale_pen = min(2.0, (0.5 * (ppm_ratio + bw_ratio) - 1.0) * 1.5)
                         dist_cost = (pred_dist / max_dist) * 2.5
                         iou_cost = (1.0 - pred_iou) * 2.0
-                        cost[ti_idx, oi] = dist_cost + iou_cost + scale_pen
+                        dyaw = abs(math.atan2(math.sin(obs.yaw_rad - last.yaw_rad), math.cos(obs.yaw_rad - last.yaw_rad)))
+                        yaw_pen = 0.45 * (dyaw / math.pi)
+                        cost[ti_idx, oi] = dist_cost + iou_cost + scale_pen + stale_pen + yaw_pen
 
             row_ind, col_ind = linear_sum_assignment(cost)
             for ti_idx, oi in zip(row_ind.tolist(), col_ind.tolist()):
@@ -159,11 +182,11 @@ def match_tracklets(
 
         for oi, obs in enumerate(ordered):
             if oi in assigned_obs:
-                tracks[assigned_obs[oi]].append(obs)
+                active_tracks[assigned_obs[oi]].append(obs)
             else:
-                tracks.append([obs])
+                active_tracks.append([obs])
 
-    return canonical_track_order(tracks)
+    return canonical_track_order(retired_tracks + active_tracks)
 
 
 def _is_credible_onnx_secondary_obs(obs: PersonObs, same_frame_obs: list[PersonObs]) -> bool:
