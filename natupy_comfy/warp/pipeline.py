@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+import inspect
 import json
 import math
 from dataclasses import dataclass, field, replace
@@ -47,6 +49,7 @@ from .render import (
     _compute_occlusion_weights_with_hysteresis,
     _extract_occ_roi,
     _finalize_and_remap_roi,
+    _sample_alpha_roi_crop,
     _sample_svf_field_to_roi,
     _smooth_shot_weights_preserving_hard_zeros,
     group_latent_mask_temporal,
@@ -75,6 +78,37 @@ def _tilt_rad_for_yaw(chest_tilt_deg: float, yaw_rad: float = 0.0) -> float:
     return math.radians(float(chest_tilt_deg))
 
 
+@lru_cache(maxsize=64)
+def _fn_accepts_kwarg_cached(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if name in params:
+        return params[name].kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _fn_accepts_kwarg(fn: Any, name: str) -> bool:
+    """Return whether callable `fn` accepts keyword argument `name` via cached inspect.signature."""
+    try:
+        return _fn_accepts_kwarg_cached(fn, name)
+    except TypeError:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        if name in params:
+            return params[name].kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 class _TrackingSVFCache(Surface3DGeometryCache):
     """Surface3DGeometryCache subclass that tracks exact unique projected-geometry rebuild count."""
 
@@ -82,13 +116,84 @@ class _TrackingSVFCache(Surface3DGeometryCache):
         super().__init__(max_entries=max_entries, tol=tol)
         self.rebuilds: int = 0
 
-    def get_or_build(self, yaw_rad: float, tilt_rad: float, x_scale: float, grid_n: int):
+    def get_or_build(
+        self,
+        yaw_rad: float,
+        tilt_rad: float,
+        x_scale: float,
+        grid_n: int,
+        volume_ml: float | None = None,
+    ):
         prev_entries = list(self._entries)
         prev_ids = {id(e) for e in prev_entries}
-        geom = super().get_or_build(yaw_rad, tilt_rad, x_scale, grid_n)
+        if _fn_accepts_kwarg(Surface3DGeometryCache.get_or_build, "volume_ml"):
+            geom = super().get_or_build(yaw_rad, tilt_rad, x_scale, grid_n, volume_ml=volume_ml)
+        else:
+            geom = super().get_or_build(yaw_rad, tilt_rad, x_scale, grid_n)
         if id(geom) not in prev_ids:
             self.rebuilds += 1
         return geom
+
+
+def _call_build_3d_svf_field(
+    disp_L_mm: dict[str, tuple[float, float, float]] | None,
+    disp_R_mm: dict[str, tuple[float, float, float]] | None,
+    yaw_rad: float,
+    tilt_rad: float,
+    *,
+    x_scale: float = 1.0,
+    cache: Surface3DGeometryCache | None = None,
+    compute_latent: bool = True,
+    volume_ml: float | None = None,
+):
+    if _fn_accepts_kwarg(build_3d_svf_field, "volume_ml"):
+        return build_3d_svf_field(
+            disp_L_mm,
+            disp_R_mm,
+            yaw_rad,
+            tilt_rad,
+            x_scale=x_scale,
+            cache=cache,
+            compute_latent=compute_latent,
+            volume_ml=volume_ml,
+        )
+    return build_3d_svf_field(
+        disp_L_mm,
+        disp_R_mm,
+        yaw_rad,
+        tilt_rad,
+        x_scale=x_scale,
+        cache=cache,
+        compute_latent=compute_latent,
+    )
+
+
+def _call_compute_bg_lock(
+    matte: AlphaROI,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    yaw_rad: float,
+    *,
+    dx_roi: np.ndarray | None = None,
+    dy_roi: np.ndarray | None = None,
+    native_mask_roi: np.ndarray | None = None,
+    px_per_mm: float | None = None,
+    max_disp_px: float | None = None,
+) -> np.ndarray:
+    kw: dict[str, Any] = {
+        "dx_roi": dx_roi,
+        "dy_roi": dy_roi,
+        "native_mask_roi": native_mask_roi,
+    }
+    if _fn_accepts_kwarg(compute_bg_lock_from_alpha_roi, "px_per_mm"):
+        kw["px_per_mm"] = px_per_mm
+    elif _fn_accepts_kwarg(compute_bg_lock_from_alpha_roi, "ppm"):
+        kw["ppm"] = px_per_mm
+    if max_disp_px is not None and _fn_accepts_kwarg(compute_bg_lock_from_alpha_roi, "max_disp_px"):
+        kw["max_disp_px"] = max_disp_px
+    return compute_bg_lock_from_alpha_roi(matte, x0, y0, x1, y1, yaw_rad, **kw)
 
 
 def _build_side_disp_3d_mm(
@@ -437,6 +542,7 @@ def _merge_explicit_occlusion_into_track(
                 shot.anchor_type,
                 shot.yaw_rad,
                 shot.px_per_mm,
+                fps=float(track.fps),
             )
             per_shot_occ.append((cov, qs, True))
         else:
@@ -530,15 +636,14 @@ def _native_person_matte_from_full_mask(
     if x1 - x0 < 4 or y1 - y0 < 4:
         return None
     crop = np.asarray(mask_hw[y0:y1, x0:x1], dtype=np.float32).copy()
-    try:
+    if _fn_accepts_kwarg(AlphaROI, "is_external"):
         return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop, is_external=True)
-    except TypeError:
-        roi = AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop)
-        try:
-            setattr(roi, "is_external", True)
-        except Exception:
-            pass
-        return roi
+    roi = AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop)
+    try:
+        setattr(roi, "is_external", True)
+    except Exception:
+        pass
+    return roi
 
 
 def _canonical_track_id(p_shot: ShotTrack) -> int:
@@ -1389,17 +1494,10 @@ def warp_video_self_refine(
     occ_is_u8 = (eff_occ_full.dtype == np.uint8) or (eff_occ_patches is not None)
     can_in_place = bool(use_u8_compact and in_place_compact and arr.flags.writeable and arr.flags.c_contiguous)
     out_buf: np.ndarray | None = None
-    comp_masks = (
-        np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
-        if return_bust_mask
-        else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
-    )
-    latent_masks = (
-        np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
-        if compute_latent_mask
-        else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
-    )
-    dbg_u8: np.ndarray | None = None
+    comp_masks: np.ndarray | None = None
+    latent_masks: np.ndarray | None = None
+    dbg_out: np.ndarray | None = None
+    dbg_frame_u8: np.ndarray | None = None
 
     signed_dy_series = np.zeros(b, dtype=np.float32)
     rendered_n3_dy_series = np.zeros(b, dtype=np.float32)
@@ -1412,6 +1510,7 @@ def warp_video_self_refine(
     any_shot_applied = False
     any_det_j_clamped = False
     any_svf_strain_clamped = False
+    any_coupled_unobs_stage2 = False
     max_hole_frac = 0.0
     min_det_j_global = 1.0
     peak_strain_global = 1.0
@@ -1533,6 +1632,11 @@ def warp_video_self_refine(
                 and motion_override.frames >= n
             ):
                 sim = _enforce_advisor_on_sim(motion_override, p_cond, shot=p_shot, fps=fps)
+                sim_vol_raw = getattr(sim, "volume_ml", None)
+                if sim_vol_raw is not None:
+                    sim_vol_f = float(sim_vol_raw)
+                    if math.isfinite(sim_vol_f) and sim_vol_f > 0.0:
+                        p_vol = sim_vol_f
             else:
                 sim = simulate_dual_from_thorax_drives(
                     thorax_x_m=p_shot.drive_x_m,
@@ -1562,6 +1666,7 @@ def warp_video_self_refine(
                         p_shot.anchor_type,
                         p_shot.yaw_rad,
                         p_shot.px_per_mm,
+                        fps=float(track.fps),
                     )
                     p_has_ext = True
                 else:
@@ -1615,79 +1720,105 @@ def warp_video_self_refine(
                     and (p_shot.matte_active or (len(mattes_list) == n and any(m is not None for m in mattes_list)))
                 )
 
-            shot_deltas_3d: list[tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]] = []
             is_stepped_plan = bool(p_shot.cadence_mode == "stepped_foreground" and len(p_shot.fg_hold_mask) == n)
-            shot_deltas_unit: list[
-                tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]
-            ] | None = [] if is_stepped_plan else None
             shot_side_weights: list[dict[str, float]] = []
             shot_tilt_rads: list[float] = []
-            shot_max_px = 0.0
-            plan_state_kind: str | None = None
-            plan_unit_d: tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]] | None = None
-            plan_sw_map: dict[str, float] | None = None
+            shot_m_uv: list[np.ndarray] = []
+
+            def _build_plan_deltas(
+                apply_obs_sub: bool,
+            ) -> tuple[
+                list[tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]],
+                list[tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]] | None,
+                float,
+            ]:
+                deltas_3d: list[
+                    tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]
+                ] = []
+                deltas_unit: list[
+                    tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]]
+                ] | None = [] if is_stepped_plan else None
+                max_px = 0.0
+                plan_state_kind: str | None = None
+                plan_unit_d: (
+                    tuple[dict[str, tuple[float, float, float]], dict[str, tuple[float, float, float]]] | None
+                ) = None
+                plan_sw_map: dict[str, float] | None = None
+
+                for lt in range(n):
+                    sw_map = shot_side_weights[lt]
+                    M_uv = shot_m_uv[lt]
+                    wf = float(w_smooth[lt]) * sh_strength
+
+                    obs_sub_mm = 0.0
+                    if apply_obs_sub:
+                        obs_scale = min(0.7, 0.7 * float(p_shot.observed_conf[lt]))
+                        obs_sub_mm = (obs_scale * float(p_shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
+
+                    unit_L = _build_side_disp_3d_mm(
+                        sim.displacements_L[lt], use_residual=apply_obs_sub, obs_sub_mm=obs_sub_mm
+                    )
+                    unit_R = _build_side_disp_3d_mm(
+                        sim.displacements_R[lt], use_residual=apply_obs_sub, obs_sub_mm=obs_sub_mm
+                    )
+                    disp_L = _scale_disp_3d_mm(unit_L, wf)
+                    disp_R = _scale_disp_3d_mm(unit_R, wf)
+
+                    frame_raw_peak_px = max(
+                        _projected_peak_px(disp_L, M_uv, ppm),
+                        _projected_peak_px(disp_R, M_uv, ppm),
+                    )
+
+                    if is_stepped_plan:
+                        is_hold_p = bool(p_shot.fg_hold_mask[lt])
+                        hz_or_tiny = bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3
+                        if not is_hold_p:
+                            if hz_or_tiny or frame_raw_peak_px < 0.05:
+                                plan_state_kind = "zero"
+                                plan_unit_d = None
+                                plan_sw_map = None
+                                resolved_peak_px = 0.0
+                            else:
+                                plan_state_kind = "active"
+                                plan_unit_d = (unit_L, unit_R)
+                                plan_sw_map = sw_map
+                                resolved_peak_px = frame_raw_peak_px
+                        elif plan_state_kind == "zero":
+                            resolved_peak_px = 0.0
+                        elif plan_state_kind == "active" and plan_unit_d is not None and plan_sw_map is not None:
+                            if hz_or_tiny:
+                                resolved_peak_px = 0.0
+                            else:
+                                hold_peak_px = max(
+                                    _projected_peak_px(plan_unit_d[0], M_uv, ppm, wf),
+                                    _projected_peak_px(plan_unit_d[1], M_uv, ppm, wf),
+                                )
+                                resolved_peak_px = 0.0 if hold_peak_px < 0.05 else hold_peak_px
+                        else:
+                            resolved_peak_px = 0.0 if (hz_or_tiny or frame_raw_peak_px < 0.05) else frame_raw_peak_px
+                        if resolved_peak_px > max_px:
+                            max_px = resolved_peak_px
+                    elif frame_raw_peak_px > max_px:
+                        max_px = frame_raw_peak_px
+                    deltas_3d.append((disp_L, disp_R))
+                    if deltas_unit is not None:
+                        deltas_unit.append((unit_L, unit_R))
+                return (deltas_3d, deltas_unit, max_px)
 
             for lt in range(n):
                 yaw_t = float(p_shot.yaw_rad[lt])
                 tilt_t = _tilt_rad_for_yaw(p_shot.chest_tilt_deg, yaw_t)
                 shot_tilt_rads.append(tilt_t)
-                sw_map = _side_visibility_weights_for_yaw(yaw_t)
-                shot_side_weights.append(sw_map)
-                wf = float(w_smooth[lt]) * sh_strength
-
-                obs_sub_mm = 0.0
-                if use_residual:
-                    obs_scale = min(0.7, 0.7 * float(p_shot.observed_conf[lt]))
-                    obs_sub_mm = (obs_scale * float(p_shot.observed_rel_y_px[lt])) / max(ppm, 1e-6)
-
-                unit_L = _build_side_disp_3d_mm(sim.displacements_L[lt], use_residual=use_residual, obs_sub_mm=obs_sub_mm)
-                unit_R = _build_side_disp_3d_mm(sim.displacements_R[lt], use_residual=use_residual, obs_sub_mm=obs_sub_mm)
-                disp_L = _scale_disp_3d_mm(unit_L, wf)
-                disp_R = _scale_disp_3d_mm(unit_R, wf)
-
-                M_uv = rotation_matrix_3d(yaw_t, tilt_t)[:2, :]
-                frame_raw_peak_px = max(
-                    _projected_peak_px(disp_L, M_uv, ppm),
-                    _projected_peak_px(disp_R, M_uv, ppm),
+                shot_side_weights.append(
+                    _side_visibility_weights_for_yaw(yaw_t, x_scale=x_scale, tilt_rad=tilt_t)
                 )
+                shot_m_uv.append(rotation_matrix_3d(yaw_t, tilt_t)[:2, :])
 
-                if is_stepped_plan:
-                    is_hold_p = bool(p_shot.fg_hold_mask[lt])
-                    hz_or_tiny = bool(hard_zero[lt]) or float(w_smooth[lt]) < 1e-3
-                    if not is_hold_p:
-                        if hz_or_tiny or frame_raw_peak_px < 0.05:
-                            plan_state_kind = "zero"
-                            plan_unit_d = None
-                            plan_sw_map = None
-                            resolved_peak_px = 0.0
-                        else:
-                            plan_state_kind = "active"
-                            plan_unit_d = (unit_L, unit_R)
-                            plan_sw_map = sw_map
-                            resolved_peak_px = frame_raw_peak_px
-                    elif plan_state_kind == "zero":
-                        resolved_peak_px = 0.0
-                    elif plan_state_kind == "active" and plan_unit_d is not None and plan_sw_map is not None:
-                        if hz_or_tiny:
-                            resolved_peak_px = 0.0
-                        else:
-                            hold_peak_px = max(
-                                _projected_peak_px(plan_unit_d[0], M_uv, ppm, wf),
-                                _projected_peak_px(plan_unit_d[1], M_uv, ppm, wf),
-                            )
-                            resolved_peak_px = 0.0 if hold_peak_px < 0.05 else hold_peak_px
-                    else:
-                        resolved_peak_px = 0.0 if (hz_or_tiny or frame_raw_peak_px < 0.05) else frame_raw_peak_px
-                    if resolved_peak_px > shot_max_px:
-                        shot_max_px = resolved_peak_px
-                elif frame_raw_peak_px > shot_max_px:
-                    shot_max_px = frame_raw_peak_px
-                shot_deltas_3d.append((disp_L, disp_R))
-                if shot_deltas_unit is not None:
-                    shot_deltas_unit.append((unit_L, unit_R))
-
+            # Gate static deadband strictly on pure physics displacement BEFORE applying obs_sub_mm residual
+            # subtraction so stationary clips with optical-flow jitter never bypass SKIPPED_STATIC_DEADBAND!
             deadband_px = max(1.25 * float(h) / 768.0, 3.0 * float(p_shot.tracker_noise_px))
-            if shot_max_px < deadband_px:
+            shot_deltas_3d, shot_deltas_unit, phys_shot_max_px = _build_plan_deltas(False)
+            if phys_shot_max_px < deadband_px:
                 shot_persons_tel.append(
                     {
                         "track_id": p_tid,
@@ -1695,13 +1826,33 @@ def warp_video_self_refine(
                         "condition": p_cond,
                         "applied": False,
                         "reason": "SKIPPED_STATIC_DEADBAND",
-                        "max_disp_px": round(shot_max_px, 3),
+                        "max_disp_px": round(phys_shot_max_px, 3),
                         "deadband_px": round(deadband_px, 3),
                         "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
                         "bg_lock_applied": False,
                     }
                 )
                 continue
+
+            if use_residual:
+                shot_deltas_3d, shot_deltas_unit, shot_max_px = _build_plan_deltas(True)
+                if shot_max_px < deadband_px:
+                    shot_persons_tel.append(
+                        {
+                            "track_id": p_tid,
+                            "volume_ml": round(float(p_vol), 2),
+                            "condition": p_cond,
+                            "applied": False,
+                            "reason": "SKIPPED_STATIC_DEADBAND",
+                            "max_disp_px": round(shot_max_px, 3),
+                            "deadband_px": round(deadband_px, 3),
+                            "tracker_noise_px": round(float(p_shot.tracker_noise_px), 3),
+                            "bg_lock_applied": False,
+                        }
+                    )
+                    continue
+            else:
+                shot_max_px = phys_shot_max_px
 
             active_plans.append(
                 {
@@ -1744,18 +1895,46 @@ def warp_video_self_refine(
                 }
             )
 
-        # Stage B: per-shot clean plate + unified all-yaw SVF rendering with disjoint-component ROI composition
+        # Stage B: per-shot clean plate + unified all-yaw SVF rendering with back-to-front ROI composition
         if active_plans:
             primary_tid_for_shot = min((int(pl["p_tid"]) for pl in active_plans), default=-1)
-            if render_debug and dbg_u8 is None:
-                if use_u8_compact:
-                    dbg_u8 = arr.copy()
-                else:
-                    dbg_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
-                    for fi_d in range(b):
-                        dbg_u8[fi_d] = np.clip(np.rint(arr[fi_d] * 255.0), 0.0, 255.0).astype(np.uint8)
+            if render_debug and dbg_out is None:
+                # Allocate final debug buffer directly and reuse a single-frame uint8 scratch (saves ~506 MiB on 1080p!)
+                dbg_out = arr.copy()
+                if not use_u8_compact:
+                    dbg_frame_u8 = np.empty((h, w, 3), dtype=np.uint8)
             if out_buf is None:
                 out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
+            if comp_masks is None:
+                comp_masks = (
+                    np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
+                    if return_bust_mask
+                    else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
+                )
+            if latent_masks is None:
+                latent_masks = (
+                    np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
+                    if compute_latent_mask
+                    else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
+                )
+
+            # Per-shot cache for evaluate_matte_health so clean-plate & render loops never evaluate the same frame twice
+            matte_health_cache: dict[tuple[int, int, int], bool] = {}
+
+            def _matte_healthy_cached(p_sh_obj: ShotTrack, matte_obj: Any, lt_idx: int) -> bool:
+                if matte_obj is None:
+                    return False
+                key = (id(p_sh_obj), id(matte_obj), int(lt_idx))
+                res_c = matte_health_cache.get(key)
+                if res_c is not None:
+                    return res_c
+                k_xy_c, k_cf_c = _pose_dict_to_coco17(
+                    p_sh_obj.pose_per_frame[lt_idx] if lt_idx < len(p_sh_obj.pose_per_frame) else None
+                )
+                ok_c, _, _ = evaluate_matte_health(matte_obj, k_xy_c, k_cf_c, frame_hw=(h, w))
+                ok_b = bool(ok_c)
+                matte_health_cache[key] = ok_b
+                return ok_b
 
             # Record per-frame cached external mattes for post-temporal-grouping native latent_mask exclusion
             if cached_ext_mattes_by_frame is not None:
@@ -1809,7 +1988,12 @@ def warp_video_self_refine(
                     for pl in active_plans:
                         p_sh = pl["p_shot"]
                         p_ppm = float(pl["ppm"])
+                        p_hz = pl["hard_zero"]
+                        p_ws = pl["w_smooth"]
                         for lt_b in range(n):
+                            # Restrict clean-plate roi_xyxy union strictly to active non-hard-zero frames
+                            if bool(p_hz[lt_b]) or float(p_ws[lt_b]) < 1e-3:
+                                continue
                             yaw_b = float(p_sh.yaw_rad[lt_b])
                             tilt_b = float(pl["tilt_rads"][lt_b])
                             sw_b = pl["side_weights"][lt_b]
@@ -1823,6 +2007,7 @@ def warp_video_self_refine(
                                 yaw_b,
                                 tilt_b,
                                 p_ppm,
+                                x_scale=pl["x_scale"],
                             )
                             ux0 = min(ux0, int(math.floor(ox_b - 245.0 * p_ppm)) - 48)
                             uy0 = min(uy0, int(math.floor(oy_b - 165.0 * p_ppm)) - 48)
@@ -1940,11 +2125,7 @@ def warp_video_self_refine(
                                     if m_pl is None:
                                         frame_ok = False
                                     else:
-                                        k_xy_m, k_cf_m = _pose_dict_to_coco17(
-                                            p_sh.pose_per_frame[lt_m] if lt_m < len(p_sh.pose_per_frame) else None
-                                        )
-                                        ok_m, _, _ = evaluate_matte_health(m_pl, k_xy_m, k_cf_m)
-                                        if not ok_m:
+                                        if not _matte_healthy_cached(p_sh, m_pl, lt_m):
                                             frame_ok = False
                                         elif not pl_collapsed:
                                             pl_tid = int(pl["p_tid"])
@@ -1959,11 +2140,7 @@ def warp_video_self_refine(
                                 if check_parent_shot:
                                     m_sh = shot.person_mattes[lt_m] if lt_m < len(shot.person_mattes) else None
                                     if m_sh is not None:
-                                        k_xy_sh, k_cf_sh = _pose_dict_to_coco17(
-                                            shot.pose_per_frame[lt_m] if lt_m < len(shot.pose_per_frame) else None
-                                        )
-                                        ok_sh, _, _ = evaluate_matte_health(m_sh, k_xy_sh, k_cf_sh)
-                                        if not ok_sh:
+                                        if not _matte_healthy_cached(shot, m_sh, lt_m):
                                             frame_ok = False
                                         elif not sh_collapsed:
                                             sh_tid = _canonical_track_id(shot)
@@ -1990,11 +2167,7 @@ def warp_video_self_refine(
                                     sub_w = float(sub.w_track[sub_lt]) if sub_lt < len(sub.w_track) else 0.0
                                     m_sub = sub.person_mattes[sub_lt] if sub_lt < len(sub.person_mattes) else None
                                     if m_sub is not None:
-                                        k_xy_s, k_cf_s = _pose_dict_to_coco17(
-                                            sub.pose_per_frame[sub_lt] if sub_lt < len(sub.pose_per_frame) else None
-                                        )
-                                        ok_s, _, _ = evaluate_matte_health(m_sub, k_xy_s, k_cf_s)
-                                        if not ok_s:
+                                        if not _matte_healthy_cached(sub, m_sub, sub_lt):
                                             frame_ok = False
                                         elif not sub_collapsed:
                                             sub_tid = _canonical_track_id(sub)
@@ -2120,6 +2293,7 @@ def warp_video_self_refine(
                         yaw_t,
                         tilt_t,
                         ppm,
+                        x_scale=pl["x_scale"],
                     )
                     frame_primary_side: str | None = None
                     if is_primary_track:
@@ -2129,6 +2303,7 @@ def warp_video_self_refine(
                             cur_sw_map,
                             yaw_t,
                             x_scale=pl["x_scale"],
+                            tilt_rad=tilt_t,
                             preferred_side=shot_primary_side,
                         )
                         frame_primary_side = shot_primary_side
@@ -2163,13 +2338,25 @@ def warp_video_self_refine(
                     wf_cur = float(pl["w_smooth"][lt]) * float(pl["sh_strength"])
                     st_prev_act = pl["last_active_state"]
                     use_cached_hold = bool(is_hold_f and st_prev_act is not None and st_prev_act["kind"] == "active")
+                    yaw_warp = yaw_t
+                    tilt_warp = tilt_t
+                    sw_warp = cur_sw_map
+                    wf_eff = wf_cur
                     if use_cached_hold:
                         assert st_prev_act is not None
                         unit_L_prev, unit_R_prev = st_prev_act["unit_d"]
-                        disp_L_lt = _scale_disp_3d_mm(unit_L_prev, wf_cur)
-                        disp_R_lt = _scale_disp_3d_mm(unit_R_prev, wf_cur)
+                        prev_wf = float(st_prev_act["wf"])
+                        # Hold (wf_cur, yaw_t, tilt_t) from the preceding active frame on normal 2s/3s holds
+                        # to eliminate anime shimmer while still honoring intentional fade-outs (> 5% drop).
+                        if abs(wf_cur - prev_wf) <= 0.05 * max(prev_wf, 1e-4):
+                            wf_eff = prev_wf
+                        yaw_warp = float(st_prev_act["yaw_t"])
+                        tilt_warp = float(st_prev_act["tilt_t"])
+                        sw_warp = st_prev_act["sw_map"]
+                        disp_L_lt = _scale_disp_3d_mm(unit_L_prev, wf_eff)
+                        disp_R_lt = _scale_disp_3d_mm(unit_R_prev, wf_eff)
 
-                    M_uv_lt = rotation_matrix_3d(yaw_t, tilt_t)[:2, :]
+                    M_uv_lt = rotation_matrix_3d(yaw_warp, tilt_warp)[:2, :]
                     peak_frame_px = max(
                         _projected_peak_px(disp_L_lt, M_uv_lt, ppm),
                         _projected_peak_px(disp_R_lt, M_uv_lt, ppm),
@@ -2188,15 +2375,35 @@ def warp_video_self_refine(
                                 if is_stepped_shot and not is_hold_f:
                                     pl["last_active_state"] = {"kind": "zero"}
                                 continue
-                        k_xy_lt, k_cf_lt = _pose_dict_to_coco17(
-                            p_shot.pose_per_frame[lt] if lt < len(p_shot.pose_per_frame) else None
-                        )
-                        ok_m, _, _ = evaluate_matte_health(matte_lt, k_xy_lt, k_cf_lt)
-                        if not ok_m or matte_lt is None:
+                        if not _matte_healthy_cached(p_shot, matte_lt, lt) or matte_lt is None:
                             pl["bg_lock_skipped_matte"] += 1
                             if is_stepped_shot and not is_hold_f:
                                 pl["last_active_state"] = {"kind": "zero"}
                             continue
+                        # On held frames with internal mattes, lock matte to preceding active frame + shift
+                        # (eliminates 2s/3s anime matte edge shimmer while never overriding external user masks!).
+                        if (
+                            use_cached_hold
+                            and st_prev_act is not None
+                            and ext_person_full is None
+                            and bg_lock_mode != "external_only"
+                            and not bool(getattr(matte_lt, "is_external", False))
+                        ):
+                            prev_m = st_prev_act.get("matte")
+                            if prev_m is not None and not bool(getattr(prev_m, "is_external", False)):
+                                sh_mx = int(round(ox - float(st_prev_act["ox"])))
+                                sh_my = int(round(oy - float(st_prev_act["oy"])))
+                                if sh_mx == 0 and sh_my == 0:
+                                    matte_lt = prev_m
+                                else:
+                                    matte_lt = AlphaROI(
+                                        x0=int(prev_m.x0) + sh_mx,
+                                        y0=int(prev_m.y0) + sh_my,
+                                        x1=int(prev_m.x1) + sh_mx,
+                                        y1=int(prev_m.y1) + sh_my,
+                                        mask_f32=prev_m.mask_f32,
+                                        is_external=False,
+                                    )
 
                     sampled: tuple[int, int, int, int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
                     if use_cached_hold:
@@ -2204,7 +2411,7 @@ def warp_video_self_refine(
                         rc = st_prev_act["roi_cache"]
                         used_fast_rc = False
                         sampled = None
-                        if rc is not None and abs(wf_cur - float(rc[10])) <= 1e-4:
+                        if rc is not None and abs(wf_eff - float(rc[10])) <= 1e-4:
                             ax0, ay0, ax1, ay1, adx_r, ady_r, asup_r, alm_r, prev_ox, prev_oy, _ = rc
                             sh_x = int(round(ox - prev_ox))
                             sh_y = int(round(oy - prev_oy))
@@ -2230,14 +2437,15 @@ def warp_video_self_refine(
                                     )
                                     used_fast_rc = True
                         if not used_fast_rc:
-                            svf_res = build_3d_svf_field(
+                            svf_res = _call_build_3d_svf_field(
                                 disp_L_lt,
                                 disp_R_lt,
-                                yaw_t,
-                                tilt_t,
+                                yaw_warp,
+                                tilt_warp,
                                 x_scale=pl["x_scale"],
                                 cache=pl["svf_cache"],
                                 compute_latent=compute_latent_mask,
+                                volume_ml=pl["p_vol"],
                             )
                             svm = svf_res.svf_metrics
                             if svm.peak_strain_ratio > pl["peak_strain_ratio"]:
@@ -2262,14 +2470,15 @@ def warp_video_self_refine(
                         if sampled is not None:
                             pl["reused_hold_frames"] += 1
                     else:
-                        svf_res = build_3d_svf_field(
+                        svf_res = _call_build_3d_svf_field(
                             disp_L_lt,
                             disp_R_lt,
-                            yaw_t,
-                            tilt_t,
+                            yaw_warp,
+                            tilt_warp,
                             x_scale=pl["x_scale"],
                             cache=pl["svf_cache"],
                             compute_latent=compute_latent_mask,
+                            volume_ml=pl["p_vol"],
                         )
                         svm = svf_res.svf_metrics
                         if svm.peak_strain_ratio > pl["peak_strain_ratio"]:
@@ -2293,30 +2502,32 @@ def warp_video_self_refine(
                         )
                         if is_stepped_shot and pl["deltas_unit"] is not None and sampled is not None:
                             bx0_c, by0_c, bx1_c, by1_c, bdx_c, bdy_c, bsup_c, blm_c = sampled
-                            act_has_occ = _extract_occ_roi(
-                                occ_src, occ_patch_f, bx0_c, by0_c, bx1_c, by1_c, occ_is_u8=occ_is_u8
-                            )[0]
+                            # `sampled` is purely the unoccluded SVF field (occlusion is applied later inside
+                            # _finalize_and_remap_roi), so caching it unconditionally preserves exact parity
+                            # when an active-frame occluder departs on the subsequent held frame!
                             roi_cache = (
-                                None
-                                if act_has_occ
-                                else (
-                                    bx0_c,
-                                    by0_c,
-                                    bx1_c,
-                                    by1_c,
-                                    bdx_c.copy(),
-                                    bdy_c.copy(),
-                                    bsup_c.copy(),
-                                    blm_c.copy() if blm_c.size > 0 else blm_c,
-                                    ox,
-                                    oy,
-                                    wf_cur,
-                                )
+                                bx0_c,
+                                by0_c,
+                                bx1_c,
+                                by1_c,
+                                bdx_c.copy(),
+                                bdy_c.copy(),
+                                bsup_c.copy(),
+                                blm_c.copy() if blm_c.size > 0 else blm_c,
+                                ox,
+                                oy,
+                                wf_eff,
                             )
                             pl["last_active_state"] = {
                                 "kind": "active",
                                 "unit_d": pl["deltas_unit"][lt],
-                                "sw_map": cur_sw_map,
+                                "sw_map": sw_warp,
+                                "yaw_t": yaw_warp,
+                                "tilt_t": tilt_warp,
+                                "wf": wf_eff,
+                                "ox": ox,
+                                "oy": oy,
+                                "matte": matte_lt,
                                 "roi_cache": roi_cache,
                             }
 
@@ -2342,23 +2553,24 @@ def warp_video_self_refine(
                                     native_roi = _extract_external_alpha_roi(matte_lt, bx0, by0, bx1, by1)
                                     if native_roi is not None:
                                         ext_matte_for_part = matte_lt
-                                keep_fg = compute_bg_lock_from_alpha_roi(
+                                keep_fg = _call_compute_bg_lock(
                                     matte_lt,
                                     bx0,
                                     by0,
                                     bx1,
                                     by1,
-                                    yaw_t,
+                                    yaw_warp,
                                     dx_roi=bdx,
                                     dy_roi=bdy,
                                     native_mask_roi=native_roi,
                                     px_per_mm=ppm,
+                                    max_disp_px=peak_frame_px,
                                 )
                                 bdx = bdx * keep_fg
                                 bdy = bdy * keep_fg
                                 pl["bg_lock_frames"] += 1
                                 sampled = (bx0, by0, bx1, by1, bdx, bdy, bsup, blm)
-                        pl["last_render_dbg"] = (disp_L_lt, disp_R_lt, cur_sw_map)
+                        pl["last_render_dbg"] = (disp_L_lt, disp_R_lt, sw_warp)
                         pl["warped_frames"] += 1
                         frame_parts.append(
                             (
@@ -2406,8 +2618,10 @@ def warp_video_self_refine(
                         comp_idx.sort()
                         components.append([frame_parts[idx] for idx in comp_idx])
 
-                # Snapshot source once if multiple disjoint components write into an in-place buffer whose read margins may touch.
-                frame_src_comp = arr[f].copy() if (can_in_place and len(components) > 1) else frame_src
+                # Snapshot source once if multiple parts write into an in-place buffer whose read margins may touch.
+                has_multi_parts = (len(components) > 1) or any(len(c) > 1 for c in components)
+                frame_src_comp = arr[f].copy() if (can_in_place and has_multi_parts) else frame_src
+                base_in_place_src = bool(frame_src_comp is out_buf[f])
                 frame_eff_d_max = 0.0
                 frame_min_j_min = 1.0
                 frame_sdy_fallback: float | None = None
@@ -2415,220 +2629,381 @@ def warp_video_self_refine(
                 comp_fields: list[tuple[int, int, int, int, tuple[np.ndarray, np.ndarray]]] = []
 
                 for comp_parts in components:
-                    comp_has_ext = any(fp[0]["p_has_ext"] for fp in comp_parts)
-                    all_unified = bool(bg_lock_mode == "auto" and ext_person_full is None and all(fp[9] for fp in comp_parts))
-                    if bg_lock_mode == "off":
-                        seen_strategies.add("off")
-                    elif all_unified:
-                        seen_strategies.add("unified_3d_svf")
-                    elif ext_person_full is not None or bg_lock_mode == "external_only" or any(fp[7] is not None for fp in comp_parts):
-                        seen_strategies.add("strict_external")
-                    else:
-                        seen_strategies.add("strict_interior")
+                    # Back-to-front multi-person compositing: sort ascending by px_per_mm (farther/smaller first,
+                    # nearer/larger last) and pass overlapping nearer persons' mattes as explicit occluders.
+                    # When overlapping nearer persons lack a matte (e.g. bg_lock_mode='off'), fall back cleanly
+                    # to accumulating/summing overlapping displacement fields into one diffeomorphic remap!
+                    ordered_parts = (
+                        sorted(comp_parts, key=lambda fp: (float(fp[0]["ppm"]), int(fp[0]["p_tid"])))
+                        if len(comp_parts) > 1
+                        else comp_parts
+                    )
+                    n_ord = len(ordered_parts)
 
-                    # If mixed unified + external in an overlapping multi-person component, damp unified parts via keep_fg safely.
-                    if (not all_unified) and any(fp[9] for fp in comp_parts):
-                        fixed_parts = []
-                        for fp in comp_parts:
-                            pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, comp_m_f, is_uni_f, pref_side_f = fp
-                            if is_uni_f and comp_m_f is not None:
-                                bx0, by0, bx1, by1, bdx, bdy, bsup, blm = samp_f
-                                keep_fg = compute_bg_lock_from_alpha_roi(
-                                    comp_m_f, bx0, by0, bx1, by1, yaw_f, dx_roi=bdx, dy_roi=bdy, px_per_mm=pl_f["ppm"]
-                                )
-                                bdx = bdx * keep_fg
-                                bdy = bdy * keep_fg
-                                samp_f = (bx0, by0, bx1, by1, bdx, bdy, bsup, blm)
-                                fixed_parts.append(
-                                    (pl_f, ox_f, oy_f, yaw_f, tilt_f, sw_f, samp_f, ext_m_f, None, False, pref_side_f)
-                                )
-                            else:
-                                fixed_parts.append(fp)
-                        comp_parts = fixed_parts
+                    def _resolve_part_matte(fp_item: Any) -> AlphaROI | None:
+                        m_item = fp_item[8] if fp_item[8] is not None else fp_item[7]
+                        if m_item is None and bool(fp_item[0]["use_bg_lock"]):
+                            ml_item = fp_item[0]["mattes"]
+                            if lt < len(ml_item):
+                                m_item = ml_item[lt]
+                        return m_item
 
-                    comp_matte_arg: AlphaROI | None = None
-                    comp_alpha_full_arg: np.ndarray | None = None
-                    if all_unified:
-                        if len(comp_parts) == 1:
-                            comp_matte_arg = comp_parts[0][8]
-                        else:
-                            comp_union: np.ndarray | None = None
-                            for fp in comp_parts:
-                                cm_p = fp[8]
-                                if cm_p is None:
-                                    comp_union = None
-                                    break
-                                fm_p = alpha_roi_to_full_mask(cm_p, h, w)
-                                comp_union = fm_p if comp_union is None else np.maximum(comp_union, fm_p)
-                            comp_alpha_full_arg = comp_union
+                    use_summed_unmatted = False
+                    if n_ord > 1:
+                        for i_o in range(n_ord - 1):
+                            ix0_o, iy0_o, ix1_o, iy1_o = ordered_parts[i_o][6][:4]
+                            for j_o in range(i_o + 1, n_ord):
+                                jx0_o, jy0_o, jx1_o, jy1_o = ordered_parts[j_o][6][:4]
+                                if max(ix0_o, jx0_o) < min(ix1_o, jx1_o) and max(iy0_o, jy0_o) < min(iy1_o, jy1_o):
+                                    if _resolve_part_matte(ordered_parts[j_o]) is None:
+                                        use_summed_unmatted = True
+                                        break
+                            if use_summed_unmatted:
+                                break
 
-                    pre_dx_u: np.ndarray | None = None
-                    pre_dy_u: np.ndarray | None = None
-                    if len(comp_parts) == 1:
-                        x0, y0, x1, y1, dx_u, dy_u, cm_u, lm_u = comp_parts[0][6]
-                    else:
-                        x0 = min(fp[6][0] for fp in comp_parts)
-                        y0 = min(fp[6][1] for fp in comp_parts)
-                        x1 = max(fp[6][2] for fp in comp_parts)
-                        y1 = max(fp[6][3] for fp in comp_parts)
-                        dx_u = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-                        dy_u = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-                        cm_u = np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
-                        lm_u = (
-                            np.zeros((y1 - y0, x1 - x0), dtype=np.float32)
+                    if use_summed_unmatted:
+                        ux0 = min(fp_o[6][0] for fp_o in ordered_parts)
+                        uy0 = min(fp_o[6][1] for fp_o in ordered_parts)
+                        ux1 = max(fp_o[6][2] for fp_o in ordered_parts)
+                        uy1 = max(fp_o[6][3] for fp_o in ordered_parts)
+                        uh, uw = uy1 - uy0, ux1 - ux0
+                        dx_sum = np.zeros((uh, uw), dtype=np.float32)
+                        dy_sum = np.zeros((uh, uw), dtype=np.float32)
+                        cm_union = np.zeros((uh, uw), dtype=np.float32)
+                        lm_union = (
+                            np.zeros((uh, uw), dtype=np.float32)
                             if compute_latent_mask
                             else np.zeros((0, 0), dtype=np.float32)
                         )
-                        for _, _, _, _, _, _, (px0, py0, px1, py1, pdx, pdy, pcm, plm), _, _, _, _ in comp_parts:
-                            ry0, ry1 = py0 - y0, py1 - y0
-                            rx0, rx1 = px0 - x0, px1 - x0
-                            dx_u[ry0:ry1, rx0:rx1] += pdx
-                            dy_u[ry0:ry1, rx0:rx1] += pdy
-                            cm_u[ry0:ry1, rx0:rx1] = np.maximum(cm_u[ry0:ry1, rx0:rx1], pcm)
-                            if compute_latent_mask:
-                                lm_u[ry0:ry1, rx0:rx1] = np.maximum(lm_u[ry0:ry1, rx0:rx1], plm)
-                        pre_dx_u = dx_u.copy()
-                        pre_dy_u = dy_u.copy()
-
-                    sdy_box: list[float] = []
-                    zero_fb_box: list[bool] = []
-                    unobs_box: list[float] = []
-                    ext_p_union_roi: np.ndarray | None = None
-                    if bg_lock_mode != "off":
-                        if ext_person_full is not None:
-                            ext_p_union_roi = ext_person_full[f, y0:y1, x0:x1]
-                        elif all(fp[7] is not None for fp in comp_parts):
-                            union_ext: np.ndarray | None = None
-                            for fp in comp_parts:
-                                part_roi = _extract_external_alpha_roi(fp[7], x0, y0, x1, y1)
-                                if part_roi is None:
-                                    union_ext = None
-                                    break
-                                union_ext = part_roi if union_ext is None else np.maximum(union_ext, part_roi)
-                            ext_p_union_roi = union_ext
-
-                    _, _, clamped_f, hfrac_f, _, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
-                        frame_src_comp,
-                        out_buf[f],
-                        x0,
-                        y0,
-                        x1,
-                        y1,
-                        dx_u,
-                        dy_u,
-                        cm_u,
-                        lm_u,
-                        occ_src,
-                        has_external_matte=comp_has_ext,
-                        det_j_clamped=False,
-                        profile_tear=False,
-                        capture_field=True,
-                        compute_latent_mask=compute_latent_mask,
-                        signed_dy_out=sdy_box,
-                        occ_is_u8=occ_is_u8,
-                        occ_patch=occ_patch_f,
-                        in_place_src=can_in_place,
-                        comp_mask_dst=(comp_masks[f] if return_bust_mask else None),
-                        latent_mask_dst=(latent_masks[f] if compute_latent_mask else None),
-                        return_full_masks=False,
-                        ext_person_roi=ext_p_union_roi,
-                        compositor_alpha_full=comp_alpha_full_arg,
-                        compositor_matte=comp_matte_arg,
-                        shot_clean_plate=(shot_clean_plate if all_unified else None),
-                        shot_local_t=lt,
-                        zero_fallback_out=zero_fb_box,
-                        unobserved_disocc_out=unobs_box,
-                    )
-                    if zero_fb_box:
-                        zero_field_fallback_frames += 1
-                    unobs_f = float(unobs_box[0]) if unobs_box else 0.0
-
-                    if eff_d_f > frame_eff_d_max:
-                        frame_eff_d_max = eff_d_f
-                    if min_j_f < frame_min_j_min:
-                        frame_min_j_min = min_j_f
-                    if fld is not None:
-                        comp_fields.append((x0, y0, x1, y1, fld))
-
-                    if sdy_box and (frame_sdy_fallback is None or abs(float(sdy_box[0])) > abs(frame_sdy_fallback)):
-                        frame_sdy_fallback = float(sdy_box[0])
-
-                    if fld is not None:
-                        post_dx, post_dy = fld
-                        primary_fp = next((fp for fp in comp_parts if int(fp[0]["p_tid"]) == primary_tid_for_shot), None)
-                        if primary_fp is not None:
-                            p_pl, p_ox, p_oy, p_yaw, p_tilt, p_sw = primary_fp[:6]
-                            p_pref_side = primary_fp[10]
-                            apx_n3, apy_n3, _, dy_n3, ok_n3 = evaluate_rendered_n3_lobes(
-                                p_ox,
-                                p_oy,
-                                canon_rest_L,
-                                canon_rest_R,
-                                p_sw,
-                                p_yaw,
-                                p_tilt,
-                                p_pl["ppm"],
-                                x0,
-                                y0,
-                                x1,
-                                y1,
-                                post_dx,
-                                post_dy,
-                                x_scale=p_pl["x_scale"],
-                                preferred_side=p_pref_side,
-                            )
-                            apex_x_series[f] = float(apx_n3)
-                            apex_y_series[f] = float(apy_n3)
-                            apex_populated[f] = True
-                            if ok_n3:
-                                rendered_n3_dy_series[f] = float(dy_n3)
-                                apex_valid_mask[f] = True
-                                signed_dy_series[f] = float(dy_n3)
-                                frame_n3_resolved = True
-
-                        # Per-person attribution strictly over each person's own post-clamp component slice.
-                        for fp in comp_parts:
-                            pl_p = fp[0]
-                            px0, py0, px1, py1 = fp[6][:4]
-                            if len(comp_parts) == 1:
-                                p_eff_d = eff_d_f
-                                p_min_j = min_j_f
-                                p_clamped = clamped_f
+                        ext_union_roi: np.ndarray | None = None
+                        has_ext_occ_u = False
+                        ppm_u = 0.0
+                        for fp_o in ordered_parts:
+                            pl_o = fp_o[0]
+                            ext_m_o = fp_o[7]
+                            is_uni_o = fp_o[9]
+                            ox0_p, oy0_p, ox1_p, oy1_p, dx_o, dy_o, cm_o, lm_o = fp_o[6]
+                            if bg_lock_mode == "off":
+                                seen_strategies.add("off")
+                            elif is_uni_o and bg_lock_mode == "auto" and ext_person_full is None:
+                                seen_strategies.add("unified_3d_svf")
+                            elif ext_person_full is not None or bg_lock_mode == "external_only" or ext_m_o is not None:
+                                seen_strategies.add("strict_external")
                             else:
-                                ry0, ry1 = py0 - y0, py1 - y0
-                                rx0, rx1 = px0 - x0, px1 - x0
-                                pdx_post = post_dx[ry0:ry1, rx0:rx1]
-                                pdy_post = post_dy[ry0:ry1, rx0:rx1]
-                                p_eff_d = math.sqrt(float((pdx_post * pdx_post + pdy_post * pdy_post).max())) if pdx_post.size else 0.0
-                                p_min_j = compute_pixel_det_j_min(pdx_post.astype(np.float64), pdy_post.astype(np.float64))
-                                slice_changed = (
-                                    (
-                                        float(np.max(np.abs(pdx_post - pre_dx_u[ry0:ry1, rx0:rx1]))) > 1e-4
-                                        or float(np.max(np.abs(pdy_post - pre_dy_u[ry0:ry1, rx0:rx1]))) > 1e-4
-                                    )
-                                    if (pdx_post.size and pre_dx_u is not None and pre_dy_u is not None)
-                                    else False
+                                seen_strategies.add("strict_interior")
+                            if bool(pl_o["p_has_ext"]):
+                                has_ext_occ_u = True
+                            if float(pl_o["ppm"]) > ppm_u:
+                                ppm_u = float(pl_o["ppm"])
+                            dx_sum[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0] += dx_o
+                            dy_sum[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0] += dy_o
+                            np.maximum(
+                                cm_union[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0],
+                                cm_o,
+                                out=cm_union[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0],
+                            )
+                            if compute_latent_mask and lm_o.size > 0 and lm_o.shape == (oy1_p - oy0_p, ox1_p - ox0_p):
+                                np.maximum(
+                                    lm_union[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0],
+                                    lm_o,
+                                    out=lm_union[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0],
                                 )
-                                p_clamped = bool(slice_changed)
-                            if p_eff_d > pl_p["eff_disp_px"]:
-                                pl_p["eff_disp_px"] = p_eff_d
-                            if p_clamped:
+                            if bg_lock_mode != "off" and ext_person_full is None and ext_m_o is not None:
+                                ext_part_u = _extract_external_alpha_roi(ext_m_o, ux0, uy0, ux1, uy1)
+                                if ext_part_u is not None:
+                                    if ext_union_roi is None:
+                                        ext_union_roi = ext_part_u
+                                    else:
+                                        np.maximum(ext_union_roi, ext_part_u, out=ext_union_roi)
+                        if bg_lock_mode != "off" and ext_person_full is not None:
+                            ext_union_roi = ext_person_full[f, uy0:uy1, ux0:ux1]
+
+                        sdy_box: list[float] = []
+                        zero_fb_box: list[bool] = []
+                        unobs_box: list[float] = []
+                        _, _, clamped_f, hfrac_f, _, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
+                            frame_src_comp,
+                            out_buf[f],
+                            ux0,
+                            uy0,
+                            ux1,
+                            uy1,
+                            dx_sum,
+                            dy_sum,
+                            cm_union,
+                            lm_union,
+                            occ_src,
+                            has_external_matte=has_ext_occ_u,
+                            det_j_clamped=False,
+                            profile_tear=False,
+                            capture_field=True,
+                            compute_latent_mask=compute_latent_mask,
+                            signed_dy_out=sdy_box,
+                            occ_is_u8=occ_is_u8,
+                            occ_patch=occ_patch_f,
+                            in_place_src=base_in_place_src,
+                            comp_mask_dst=(comp_masks[f] if return_bust_mask else None),
+                            latent_mask_dst=(latent_masks[f] if compute_latent_mask else None),
+                            return_full_masks=False,
+                            ext_person_roi=ext_union_roi,
+                            compositor_alpha_full=None,
+                            compositor_matte=None,
+                            shot_clean_plate=None,
+                            shot_local_t=lt,
+                            zero_fallback_out=zero_fb_box,
+                            unobserved_disocc_out=unobs_box,
+                            px_per_mm=ppm_u if ppm_u > 0.0 else None,
+                        )
+                        if zero_fb_box:
+                            zero_field_fallback_frames += 1
+                        unobs_f = float(unobs_box[0]) if unobs_box else 0.0
+                        if unobs_f > 0.35 and eff_d_f > 18.0:
+                            any_coupled_unobs_stage2 = True
+                        if eff_d_f > frame_eff_d_max:
+                            frame_eff_d_max = eff_d_f
+                        if min_j_f < frame_min_j_min:
+                            frame_min_j_min = min_j_f
+                        if fld is not None:
+                            comp_fields.append((ux0, uy0, ux1, uy1, fld))
+                        if sdy_box and (frame_sdy_fallback is None or abs(float(sdy_box[0])) > abs(frame_sdy_fallback)):
+                            frame_sdy_fallback = float(sdy_box[0])
+                        if fld is not None:
+                            post_dx_u, post_dy_u = fld
+                            for fp_o in ordered_parts:
+                                pl_p, ox_p, oy_p, yaw_p, tilt_p, sw_p, samp_p, _, _, _, pref_side_p = fp_o
+                                px0_o, py0_o, px1_o, py1_o = samp_p[:4]
+                                sub_dx = post_dx_u[py0_o - uy0 : py1_o - uy0, px0_o - ux0 : px1_o - ux0]
+                                sub_dy = post_dy_u[py0_o - uy0 : py1_o - uy0, px0_o - ux0 : px1_o - ux0]
+                                if int(pl_p["p_tid"]) == primary_tid_for_shot:
+                                    apx_n3, apy_n3, _, dy_n3, ok_n3 = evaluate_rendered_n3_lobes(
+                                        ox_p,
+                                        oy_p,
+                                        canon_rest_L,
+                                        canon_rest_R,
+                                        sw_p,
+                                        yaw_p,
+                                        tilt_p,
+                                        pl_p["ppm"],
+                                        px0_o,
+                                        py0_o,
+                                        px1_o,
+                                        py1_o,
+                                        sub_dx,
+                                        sub_dy,
+                                        x_scale=pl_p["x_scale"],
+                                        preferred_side=pref_side_p,
+                                    )
+                                    apex_x_series[f] = float(apx_n3)
+                                    apex_y_series[f] = float(apy_n3)
+                                    apex_populated[f] = True
+                                    if ok_n3:
+                                        rendered_n3_dy_series[f] = float(dy_n3)
+                                        apex_valid_mask[f] = True
+                                        signed_dy_series[f] = float(dy_n3)
+                                        frame_n3_resolved = True
+                                sub_eff = (
+                                    math.sqrt(float(np.max(sub_dx * sub_dx + sub_dy * sub_dy)))
+                                    if sub_dx.size
+                                    else 0.0
+                                )
+                                if sub_eff > pl_p["eff_disp_px"]:
+                                    pl_p["eff_disp_px"] = sub_eff
+                                if clamped_f:
+                                    pl_p["det_j_clamped"] = True
+                                if math.isfinite(min_j_f) and min_j_f < pl_p["min_det_j"]:
+                                    pl_p["min_det_j"] = min_j_f
+                                if hfrac_f > pl_p["max_hole"]:
+                                    pl_p["max_hole"] = hfrac_f
+                                if unobs_f > pl_p["max_unobserved_disocc"]:
+                                    pl_p["max_unobserved_disocc"] = unobs_f
+                        if clamped_f:
+                            any_det_j_clamped = True
+                        if min_j_f < min_det_j_global:
+                            min_det_j_global = min_j_f
+                        if hfrac_f > max_hole_frac:
+                            max_hole_frac = hfrac_f
+                        if unobs_f > max_unobs_disocc:
+                            max_unobs_disocc = unobs_f
+                        continue
+
+                    protected_by_nearer_matte = [False] * n_ord
+
+                    for ord_idx, fp in enumerate(ordered_parts):
+                        pl_p, ox_p, oy_p, yaw_p, tilt_p, sw_p, samp_p, ext_m_p, comp_m_p, is_uni_p, pref_side_p = fp
+                        x0, y0, x1, y1, dx_u, dy_u, cm_u, lm_u = samp_p
+
+                        if bg_lock_mode == "off":
+                            seen_strategies.add("off")
+                        elif is_uni_p and bg_lock_mode == "auto" and ext_person_full is None:
+                            seen_strategies.add("unified_3d_svf")
+                        elif ext_person_full is not None or bg_lock_mode == "external_only" or ext_m_p is not None:
+                            seen_strategies.add("strict_external")
+                        else:
+                            seen_strategies.add("strict_interior")
+
+                        # Build explicit occluder patch from any overlapping nearer person (j > ord_idx)
+                        part_occ_frame = occ_src
+                        part_occ_patch = occ_patch_f
+                        part_occ_is_u8 = occ_is_u8
+                        part_has_ext_occ = bool(pl_p["p_has_ext"])
+
+                        if n_ord > 1 and ord_idx < (n_ord - 1):
+                            nearer_mattes: list[AlphaROI] = []
+                            for j_idx in range(ord_idx + 1, n_ord):
+                                fp_j = ordered_parts[j_idx]
+                                jx0, jy0, jx1, jy1 = fp_j[6][:4]
+                                if max(x0, jx0) >= min(x1, jx1) or max(y0, jy0) >= min(y1, jy1):
+                                    continue
+                                m_j = _resolve_part_matte(fp_j)
+                                if m_j is not None:
+                                    nearer_mattes.append(m_j)
+                                    protected_by_nearer_matte[j_idx] = True
+                            if nearer_mattes:
+                                max_d_est = (
+                                    int(math.ceil(max(float(np.max(np.abs(dx_u))), float(np.max(np.abs(dy_u))), 4.0)))
+                                    + 12
+                                    if dx_u.size
+                                    else 16
+                                )
+                                ox0_p = max(0, x0 - max_d_est)
+                                oy0_p = max(0, y0 - max_d_est)
+                                ox1_p = min(w, x1 + max_d_est)
+                                oy1_p = min(h, y1 + max_d_est)
+                                _, base_occ_crop = _extract_occ_roi(
+                                    occ_src, occ_patch_f, ox0_p, oy0_p, ox1_p, oy1_p, occ_is_u8=occ_is_u8
+                                )
+                                comb_occ = (
+                                    base_occ_crop.astype(np.float32, copy=True)
+                                    if base_occ_crop is not None
+                                    else np.zeros((oy1_p - oy0_p, ox1_p - ox0_p), dtype=np.float32)
+                                )
+                                for m_j in nearer_mattes:
+                                    a_j = _sample_alpha_roi_crop(m_j, ox0_p, oy0_p, ox1_p, oy1_p)
+                                    if a_j is not None:
+                                        np.maximum(comb_occ, a_j, out=comb_occ)
+                                part_occ_frame = None
+                                part_occ_patch = (ox0_p, oy0_p, ox1_p, oy1_p, comb_occ)
+                                part_occ_is_u8 = False
+                                part_has_ext_occ = True
+
+                        # If an overlapping nearer person's pixels were protected by its matte during earlier passes,
+                        # read from out_buf[f] so its semi-transparent boundary composites over already-warped farther
+                        # persons; otherwise read from clean frame_src_comp!
+                        if ord_idx > 0 and protected_by_nearer_matte[ord_idx]:
+                            part_src_img = out_buf[f]
+                            part_in_place_src = True
+                        else:
+                            part_src_img = frame_src_comp
+                            part_in_place_src = base_in_place_src
+
+                        sdy_box: list[float] = []
+                        zero_fb_box: list[bool] = []
+                        unobs_box: list[float] = []
+                        ext_p_roi: np.ndarray | None = None
+                        if bg_lock_mode != "off":
+                            if ext_person_full is not None:
+                                ext_p_roi = ext_person_full[f, y0:y1, x0:x1]
+                            elif ext_m_p is not None:
+                                ext_p_roi = _extract_external_alpha_roi(ext_m_p, x0, y0, x1, y1)
+
+                        _, _, clamped_f, hfrac_f, _, min_j_f, eff_d_f, fld = _finalize_and_remap_roi(
+                            part_src_img,
+                            out_buf[f],
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            dx_u,
+                            dy_u,
+                            cm_u,
+                            lm_u,
+                            part_occ_frame,
+                            has_external_matte=part_has_ext_occ,
+                            det_j_clamped=False,
+                            profile_tear=False,
+                            capture_field=True,
+                            compute_latent_mask=compute_latent_mask,
+                            signed_dy_out=sdy_box,
+                            occ_is_u8=part_occ_is_u8,
+                            occ_patch=part_occ_patch,
+                            in_place_src=part_in_place_src,
+                            comp_mask_dst=(comp_masks[f] if return_bust_mask else None),
+                            latent_mask_dst=(latent_masks[f] if compute_latent_mask else None),
+                            return_full_masks=False,
+                            ext_person_roi=ext_p_roi,
+                            compositor_alpha_full=None,
+                            compositor_matte=(comp_m_p if is_uni_p else None),
+                            shot_clean_plate=(shot_clean_plate if is_uni_p else None),
+                            shot_local_t=lt,
+                            zero_fallback_out=zero_fb_box,
+                            unobserved_disocc_out=unobs_box,
+                            px_per_mm=float(pl_p["ppm"]),
+                        )
+                        if zero_fb_box:
+                            zero_field_fallback_frames += 1
+                        unobs_f = float(unobs_box[0]) if unobs_box else 0.0
+                        if unobs_f > 0.35 and eff_d_f > 18.0:
+                            any_coupled_unobs_stage2 = True
+
+                        if eff_d_f > frame_eff_d_max:
+                            frame_eff_d_max = eff_d_f
+                        if min_j_f < frame_min_j_min:
+                            frame_min_j_min = min_j_f
+                        if fld is not None:
+                            comp_fields.append((x0, y0, x1, y1, fld))
+
+                        if sdy_box and (frame_sdy_fallback is None or abs(float(sdy_box[0])) > abs(frame_sdy_fallback)):
+                            frame_sdy_fallback = float(sdy_box[0])
+
+                        if fld is not None:
+                            post_dx, post_dy = fld
+                            if int(pl_p["p_tid"]) == primary_tid_for_shot:
+                                apx_n3, apy_n3, _, dy_n3, ok_n3 = evaluate_rendered_n3_lobes(
+                                    ox_p,
+                                    oy_p,
+                                    canon_rest_L,
+                                    canon_rest_R,
+                                    sw_p,
+                                    yaw_p,
+                                    tilt_p,
+                                    pl_p["ppm"],
+                                    x0,
+                                    y0,
+                                    x1,
+                                    y1,
+                                    post_dx,
+                                    post_dy,
+                                    x_scale=pl_p["x_scale"],
+                                    preferred_side=pref_side_p,
+                                )
+                                apex_x_series[f] = float(apx_n3)
+                                apex_y_series[f] = float(apy_n3)
+                                apex_populated[f] = True
+                                if ok_n3:
+                                    rendered_n3_dy_series[f] = float(dy_n3)
+                                    apex_valid_mask[f] = True
+                                    signed_dy_series[f] = float(dy_n3)
+                                    frame_n3_resolved = True
+
+                            if eff_d_f > pl_p["eff_disp_px"]:
+                                pl_p["eff_disp_px"] = eff_d_f
+                            if clamped_f:
                                 pl_p["det_j_clamped"] = True
-                            if math.isfinite(p_min_j) and p_min_j < pl_p["min_det_j"]:
-                                pl_p["min_det_j"] = p_min_j
+                            if math.isfinite(min_j_f) and min_j_f < pl_p["min_det_j"]:
+                                pl_p["min_det_j"] = min_j_f
                             if hfrac_f > pl_p["max_hole"]:
                                 pl_p["max_hole"] = hfrac_f
                             if unobs_f > pl_p["max_unobserved_disocc"]:
                                 pl_p["max_unobserved_disocc"] = unobs_f
 
-                    if clamped_f:
-                        any_det_j_clamped = True
-                    if min_j_f < min_det_j_global:
-                        min_det_j_global = min_j_f
-                    if hfrac_f > max_hole_frac:
-                        max_hole_frac = hfrac_f
-                    if unobs_f > max_unobs_disocc:
-                        max_unobs_disocc = unobs_f
+                        if clamped_f:
+                            any_det_j_clamped = True
+                        if min_j_f < min_det_j_global:
+                            min_det_j_global = min_j_f
+                        if hfrac_f > max_hole_frac:
+                            max_hole_frac = hfrac_f
+                        if unobs_f > max_unobs_disocc:
+                            max_unobs_disocc = unobs_f
 
                 frame_effective_disp_px[f] = float(frame_eff_d_max)
                 if frame_eff_d_max > eff_disp_global_px:
@@ -2652,12 +3027,16 @@ def warp_video_self_refine(
                     pixel_field_frame_indices.append(f)
                 min_j_f = frame_min_j_min
 
-                if render_debug and dbg_u8 is not None:
-                    vis = (
-                        out_buf[f].copy()
-                        if use_u8_compact
-                        else np.clip(np.round(out_buf[f] * 255.0), 0, 255).astype(np.uint8)
-                    )
+                if render_debug and dbg_out is not None:
+                    if use_u8_compact:
+                        dbg_out[f] = out_buf[f]
+                        vis = dbg_out[f]
+                    else:
+                        assert dbg_frame_u8 is not None
+                        dbg_frame_u8[:] = np.clip(
+                            np.rint(out_buf[f] * np.float32(255.0)), np.float32(0.0), np.float32(255.0)
+                        ).astype(np.uint8)
+                        vis = dbg_frame_u8
                     for fp in frame_parts:
                         pl, ox, oy, yaw_d, tilt_d = fp[0], fp[1], fp[2], fp[3], fp[4]
                         p_shot = pl["p_shot"]
@@ -2710,8 +3089,10 @@ def warp_video_self_refine(
                         2,
                         cv2.LINE_AA,
                     )
-                    dbg_u8[f] = vis
+                    if not use_u8_compact:
+                        np.multiply(vis, np.float32(1.0 / 255.0), out=dbg_out[f])
 
+            shot_clean_plate = None
             for pl in active_plans:
                 p_shot = pl["p_shot"]
                 if int(pl["warped_frames"]) <= 0:
@@ -2880,7 +3261,9 @@ def warp_video_self_refine(
 
     shot_bounds = [(s.start, s.end) for s in track.shots]
     if compute_latent_mask:
-        latent_masks = group_latent_mask_temporal(latent_masks, video_vae_stride, shot_bounds=shot_bounds)
+        latent_masks = group_latent_mask_temporal(
+            latent_masks, video_vae_stride, shot_bounds=shot_bounds, in_place=True
+        )
         if bg_lock_mode != "off":
             if ext_person_full is not None:
                 for fi_ext in range(b):
@@ -2906,22 +3289,13 @@ def warp_video_self_refine(
         any_det_j_clamped
         or any_svf_strain_clamped
         or (max_hole_frac > 0.04)
-        or (max_unobs_disocc > 0.35 and eff_disp_global_px > 18.0)
+        or any_coupled_unobs_stage2
         or (peak_strain_global > 2.8)
     )
     first_applied = next((st_d for st_d in shot_telemetry if st_d.get("applied")), shot_telemetry[0])
     first_elig_shot = next(s for s in track.shots if s.eligible)
 
-    if render_debug and dbg_u8 is not None:
-        if use_u8_compact:
-            dbg_out = dbg_u8
-        else:
-            dbg_out = np.empty((b, h, w, 3), dtype=np.float32)
-            for fi_d in range(b):
-                dbg_out[fi_d] = dbg_u8[fi_d].astype(np.float32) * (1.0 / 255.0)
-            del dbg_u8
-    else:
-        dbg_out = out_buf[:1]
+    dbg_final = dbg_out if (render_debug and dbg_out is not None) else out_buf[:1]
 
     if bg_lock_mode == "off":
         bg_lock_strategy = "off"
@@ -2985,15 +3359,25 @@ def warp_video_self_refine(
         "physics": primary_sim.metrics if primary_sim is not None else {},
     }
 
+    eff_vol_reason = (
+        float(primary_sim.volume_ml)
+        if (
+            primary_sim is not None
+            and getattr(primary_sim, "volume_ml", None) is not None
+            and math.isfinite(float(primary_sim.volume_ml))
+            and float(primary_sim.volume_ml) > 0.0
+        )
+        else float(volume_ml)
+    )
     return WarpResult(
         images_rgb=out_buf,
         bust_mask=comp_masks,
-        debug_rgb=dbg_out,
+        debug_rgb=dbg_final,
         applied=True,
         reason=(
             f"APPLIED (video_self_refine, {warp_mode}, {first_elig_shot.detection_method}, "
             f"view={first_applied.get('view_angle', first_elig_shot.view_angle)}, "
-            f"{volume_ml:g}mL {telemetry['effective_condition']}, needs_stage2={needs_stage2})"
+            f"{eff_vol_reason:g}mL {telemetry['effective_condition']}, needs_stage2={needs_stage2})"
         ),
         telemetry=telemetry,
         sim=primary_sim,

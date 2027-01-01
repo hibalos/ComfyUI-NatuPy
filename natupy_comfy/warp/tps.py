@@ -14,11 +14,14 @@ from ..physics import MOVING_CONTROL_POINTS
 _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 _ELLIPSE_7X7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 _ELLIPSE_9X9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+_ELLIPSE_CACHE_LOCK = threading.Lock()
+_ELLIPSE_CACHE_MAX = 64
 _ELLIPSE_CACHE: dict[int, np.ndarray] = {5: _ELLIPSE_5X5, 7: _ELLIPSE_7X7, 9: _ELLIPSE_9X9}
 _CANONICAL_REST_LOCK = threading.Lock()
 _CANONICAL_REST_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
 _CANONICAL_REST_19_CACHE: dict[str, dict[str, tuple[float, float, float]]] = {}
-_CANONICAL_OUTWARD_NORMALS_CACHE: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+_CANONICAL_OUTWARD_NORMALS_CACHE_MAX = 64
+_CANONICAL_OUTWARD_NORMALS_CACHE: dict[float, tuple[tuple[float, float, float], tuple[float, float, float]]] = {}
 
 
 def _ensure_canonical_rest_19_locked() -> None:
@@ -128,12 +131,15 @@ def solve_rendered_n3_displacement(
     return (dx_n3, dy_n3, math.isfinite(dx_n3) and math.isfinite(dy_n3))
 
 
-def _get_canonical_outward_normals() -> tuple[tuple[float, float, float], tuple[float, float, float]]:
-    """Return cached unit 3D breast outward normals (e_out_L, e_out_R) from canonical ribcage chords."""
-    global _CANONICAL_OUTWARD_NORMALS_CACHE
+def _get_canonical_outward_normals(
+    x_scale: float = 1.0,
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return cached unit 3D breast outward normals (e_out_L, e_out_R) from x_scale-matched ribcage chords."""
+    xs_key = round(max(0.50, min(1.0, float(x_scale))), 4)
     with _CANONICAL_REST_LOCK:
-        if _CANONICAL_OUTWARD_NORMALS_CACHE is not None:
-            return _CANONICAL_OUTWARD_NORMALS_CACHE
+        cached = _CANONICAL_OUTWARD_NORMALS_CACHE.get(xs_key)
+        if cached is not None:
+            return cached
         _ensure_canonical_rest_19_locked()
         e_up = np.array([0.0, 1.0, 0.0], dtype=np.float64)
         normals: dict[str, tuple[float, float, float]] = {}
@@ -142,15 +148,18 @@ def _get_canonical_outward_normals() -> tuple[tuple[float, float, float], tuple[
             p_med = 0.5 * (np.asarray(r19["N1"], dtype=np.float64) + np.asarray(r19["M1"], dtype=np.float64))
             p_lat = 0.5 * (np.asarray(r19["N5"], dtype=np.float64) + np.asarray(r19["M5"], dtype=np.float64))
             chord = p_lat - p_med
-            v_lat = np.array([chord[0], 0.0, chord[2]], dtype=np.float64)
+            v_lat = np.array([chord[0] * xs_key, 0.0, chord[2]], dtype=np.float64)
             e_lat = v_lat / max(float(np.linalg.norm(v_lat)), 1e-6)
             e_out = np.cross(e_up, e_lat)
             if e_out[2] < 0.0:
                 e_out = -e_out
             e_out = e_out / max(float(np.linalg.norm(e_out)), 1e-6)
             normals[sd] = (float(e_out[0]), float(e_out[1]), float(e_out[2]))
-        _CANONICAL_OUTWARD_NORMALS_CACHE = (normals["L"], normals["R"])
-        return _CANONICAL_OUTWARD_NORMALS_CACHE
+        res = (normals["L"], normals["R"])
+        if len(_CANONICAL_OUTWARD_NORMALS_CACHE) >= _CANONICAL_OUTWARD_NORMALS_CACHE_MAX:
+            del _CANONICAL_OUTWARD_NORMALS_CACHE[next(iter(_CANONICAL_OUTWARD_NORMALS_CACHE))]
+        _CANONICAL_OUTWARD_NORMALS_CACHE[xs_key] = res
+        return res
 
 
 def compute_frontal_x_scale(shot: Any) -> float:
@@ -225,6 +234,7 @@ def select_primary_n3_side(
     yaw_rad: float,
     *,
     x_scale: float = 1.0,
+    tilt_rad: float = 0.0,
     depth_margin_m: float = 0.025,
     preferred_side: str | None = None,
 ) -> str:
@@ -238,10 +248,12 @@ def select_primary_n3_side(
     xs_c = max(0.50, min(1.0, float(x_scale)))
     sy = math.sin(float(yaw_rad))
     cy = math.cos(float(yaw_rad))
+    st = math.sin(float(tilt_rad))
+    ct = math.cos(float(tilt_rad))
     n3_L = rest_L["N3"]
     n3_R = rest_R["N3"]
-    z_L = -sy * (float(n3_L[0]) * xs_c) + cy * float(n3_L[2])
-    z_R = -sy * (float(n3_R[0]) * xs_c) + cy * float(n3_R[2])
+    z_L = -sy * (float(n3_L[0]) * xs_c) + cy * (st * float(n3_L[1]) + ct * float(n3_L[2]))
+    z_R = -sy * (float(n3_R[0]) * xs_c) + cy * (st * float(n3_R[1]) + ct * float(n3_R[2]))
     margin = max(0.0, float(depth_margin_m))
     if (z_R - z_L) > margin:
         return "R"
@@ -272,6 +284,7 @@ def project_primary_n3_lobe_xy(
         side_weights,
         yaw_rad,
         x_scale=x_scale,
+        tilt_rad=tilt_rad,
         preferred_side=preferred_side,
     )
     p_sw = {"L": 0.0, "R": 1.0} if primary == "R" else {"L": 1.0, "R": 0.0}
@@ -315,11 +328,25 @@ def evaluate_rendered_n3_lobes(
 
 
 def _get_ellipse_kernel(k_sz: int) -> np.ndarray:
-    k = _ELLIPSE_CACHE.get(k_sz)
-    if k is None:
-        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
-        _ELLIPSE_CACHE[k_sz] = k
-    return k
+    sz = max(1, int(k_sz))
+    with _ELLIPSE_CACHE_LOCK:
+        k = _ELLIPSE_CACHE.get(sz)
+        if k is not None:
+            return k
+    k_new = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (sz, sz))
+    with _ELLIPSE_CACHE_LOCK:
+        existing = _ELLIPSE_CACHE.get(sz)
+        if existing is not None:
+            return existing
+        if len(_ELLIPSE_CACHE) >= _ELLIPSE_CACHE_MAX:
+            for old_k in list(_ELLIPSE_CACHE.keys()):
+                if old_k not in (5, 7, 9):
+                    del _ELLIPSE_CACHE[old_k]
+                    break
+            else:
+                _ELLIPSE_CACHE.clear()
+        _ELLIPSE_CACHE[sz] = k_new
+        return k_new
 
 
 def _smoothstep(x: float | np.ndarray, edge0: float, edge1: float):
@@ -332,14 +359,22 @@ def _smootherstep(x: float | np.ndarray, edge0: float, edge1: float):
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
 
 
-def _side_visibility_weights_for_yaw(yaw_rad: float) -> dict[str, float]:
-    """Pure 3D outward-normal per-side visibility weights via R(yaw, 0) (matching surface3d.py)."""
+def _side_visibility_weights_for_yaw(
+    yaw_rad: float,
+    *,
+    x_scale: float = 1.0,
+    tilt_rad: float = 0.0,
+) -> dict[str, float]:
+    """Pure 3D outward-normal per-side visibility weights via R(yaw, tilt) (matching surface3d.py)."""
     y_f = float(yaw_rad)
+    t_f = float(tilt_rad)
     cy = math.cos(y_f)
     sy = math.sin(y_f)
-    e_out_L, e_out_R = _get_canonical_outward_normals()
-    n_out_w_L = -sy * e_out_L[0] + cy * e_out_L[2]
-    n_out_w_R = -sy * e_out_R[0] + cy * e_out_R[2]
+    ct = math.cos(t_f)
+    st = math.sin(t_f)
+    e_out_L, e_out_R = _get_canonical_outward_normals(x_scale=x_scale)
+    n_out_w_L = -sy * e_out_L[0] + cy * (st * e_out_L[1] + ct * e_out_L[2])
+    n_out_w_R = -sy * e_out_R[0] + cy * (st * e_out_R[1] + ct * e_out_R[2])
     w_L = float(_smootherstep(n_out_w_L, -0.34, 0.02))
     w_R = float(_smootherstep(n_out_w_R, -0.34, 0.02))
     return {"L": w_L, "R": w_R}
@@ -416,15 +451,18 @@ def _thorax_origin_from_anchor(
     yaw_rad: float,
     tilt_rad: float,
     px_per_mm: float,
+    *,
+    x_scale: float = 1.0,
 ) -> tuple[float, float]:
     """Dynamically resolve 2D thorax midline origin from model.rest using 3D normal visibility weights."""
     if anchor_type == "thorax_midline":
         return (anchor_x, anchor_y)
+    xs_c = max(0.50, min(1.0, float(x_scale)))
     w_L, w_R = side_weights["L"], side_weights["R"]
     w_sum = max(w_L + w_R, 1e-6)
     n3l, n3r = rest_L["N3"], rest_R["N3"]
     ref_pt = (
-        (w_L * n3l[0] + w_R * n3r[0]) / w_sum,
+        ((w_L * n3l[0] + w_R * n3r[0]) / w_sum) * xs_c,
         (w_L * n3l[1] + w_R * n3r[1]) / w_sum,
         (w_L * n3l[2] + w_R * n3r[2]) / w_sum,
     )

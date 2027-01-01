@@ -12,6 +12,7 @@ Enforces:
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import json
 import os
 import socket
@@ -25,6 +26,7 @@ from typing import Any
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_HTTP_BYTES: int = 1_048_576  # 1 MiB hard cap
 READ_CHUNK_BYTES: int = 8192
+_ORIG_GETADDRINFO = socket.getaddrinfo
 
 
 def is_loopback_host(host: str) -> bool:
@@ -51,7 +53,10 @@ def validate_and_normalize_base_url(
     strip_v1: bool = False,
 ) -> tuple[str | None, str, bool, str]:
     """Validate URL strictly and return (normalized_url_or_None, canonical_origin, is_loopback, err_tag)."""
-    raw = (base_url or "").strip()
+    raw_orig = base_url or ""
+    if any(ord(c) < 32 or ord(c) == 127 for c in raw_orig):
+        return (None, "", False, "invalid_url")
+    raw = raw_orig.strip()
     if not raw:
         return (None, "", False, "empty_url")
     try:
@@ -67,7 +72,7 @@ def validate_and_normalize_base_url(
         return (None, "", False, "invalid_host")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         return (None, "", False, "invalid_url_userinfo")
-    if parsed.query or parsed.fragment:
+    if parsed.params or parsed.query or parsed.fragment:
         return (None, "", False, "invalid_url")
 
     host_l = parsed.hostname.lower()
@@ -193,10 +198,21 @@ class _SocketWatchdog:
 
 
 def _resolve_host_with_deadline(host: str, port: int, watchdog: _SocketWatchdog) -> list[Any]:
-    """Run socket.getaddrinfo bounded by the absolute wall-clock deadline."""
+    """Run socket.getaddrinfo bounded by the absolute wall-clock deadline (zero-thread fast-path for IP literals)."""
     rem = watchdog.remaining()
     if rem <= 0.0 or watchdog.expired:
         raise TimeoutError("DNS resolution timed out")
+
+    # Fast-path IP literals without spawning a DNS worker thread (preserves monkeypatched socket.getaddrinfo).
+    if socket.getaddrinfo is _ORIG_GETADDRINFO:
+        try:
+            ip = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            ip = None
+        if ip is not None and not getattr(ip, "scope_id", None):
+            if isinstance(ip, ipaddress.IPv6Address):
+                return [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(ip), int(port), 0, 0))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(ip), int(port)))]
 
     result: list[Any] = []
     err_box: list[BaseException] = []
@@ -382,7 +398,7 @@ def _make_deadline_handlers(watchdog: _SocketWatchdog) -> tuple[urllib.request.H
 
     class _DeadlineHTTPSHandler(urllib.request.HTTPSHandler):
         def https_open(self, req):
-            return self.do_open(_DeadlineHTTPSConnection, req)
+            return self.do_open(_DeadlineHTTPSConnection, req, context=self._context)
 
     return (_DeadlineHTTPHandler(), _DeadlineHTTPSHandler())
 

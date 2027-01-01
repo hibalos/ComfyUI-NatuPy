@@ -108,44 +108,109 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
         bx0, by0, bx1, by1 = person.bbox_xyxy
         nx, ny, sh_conf = 0.5 * (bx0 + bx1), by0 + 0.22 * (by1 - by0), 0.0
 
-    # ---- Boundary-safe ppm(t) ----
-    # Trust spine_h = hip_y - neck_y when (hip_conf >= 0.45 and hip_y <= 0.92 * img_h)
-    # OR high-confidence visible hips near frame bottom (hip_conf >= 0.65 and hip_y <= 0.985 * img_h),
-    # so S1/final keep valid spine scale while low-conf clipped close-ups (O1_side) still reject!
-    hip_ys = [
-        q[1]
-        for q in (l_hip, r_hip)
-        if (q[2] >= 0.45 and q[1] <= 0.92 * float(img_h))
-        or (q[2] >= 0.65 and q[1] <= 0.985 * float(img_h))
-    ]
-    spine_h = (float(np.mean(hip_ys)) - ny) if hip_ys else 0.0
-    ear_ys = [q[1] for q in (l_ear, r_ear) if q[2] >= 0.25]
-    head_y = nose[1] if nose[2] >= 0.25 else (float(np.mean(ear_ys)) if ear_ys else ny)
-    head_neck = (ny - head_y) if (nose[2] >= 0.25 or ear_ys) and ny > head_y else 0.0
+    # ---- Roll-invariant torso basis (e_x, e_y) from (sh_mid - hip_mid) ----
+    # e_y points torso-DOWN (vertical upright = (0, 1); torso-UP = -e_y = (0, -1)),
+    # e_x = (e_y[1], -e_y[0]) points torso-RIGHT (vertical upright = (1, 0)).
+    ey_x, ey_y = 0.0, 1.0
+    has_l_hip = l_hip[2] >= 0.35
+    has_r_hip = r_hip[2] >= 0.35
+    img_hf = max(float(img_h), 1.0)
+    if has_torso and has_l_hip and has_r_hip:
+        hx_m = 0.5 * (l_hip[0] + r_hip[0])
+        hy_m = 0.5 * (l_hip[1] + r_hip[1])
+        dv_x, dv_y = hx_m - nx, hy_m - ny
+        dv_len = math.hypot(dv_x, dv_y)
+        if dv_len > 25.0 and dv_y > 0.2 * dv_len:
+            w_hip_c = float(smoothstep(min(l_hip[2], r_hip[2]), 0.35, 0.60))
+            w_hip_edge = float(1.0 - smoothstep(max(l_hip[1], r_hip[1]) / img_hf, 0.88, 0.96))
+            w_roll = w_hip_c * w_hip_edge
+            if w_roll > 1e-4:
+                bx = w_roll * (dv_x / dv_len)
+                by = w_roll * (dv_y / dv_len) + (1.0 - w_roll)
+                bn = math.hypot(bx, by)
+                if bn > 1e-6:
+                    ey_x, ey_y = bx / bn, by / bn
+    ex_x, ex_y = ey_y, -ey_x
 
-    if spine_h > 25.0:
-        ppm = float(np.clip(spine_h / 440.0, 0.15, 4.0))
-    elif head_neck > 10.0:
-        # COCO-17 ny is the shoulder-joint midpoint (below OpenPose Neck), ~190 mm below nose.
-        ppm = float(np.clip(head_neck / 190.0, 0.15, 4.0))
-    elif has_l_sh and has_r_sh and abs(l_sh[0] - r_sh[0]) > 25.0:
-        ppm = float(np.clip(abs(l_sh[0] - r_sh[0]) / 320.0, 0.15, 4.0))
+    # ---- Boundary-safe ppm(t) with smooth 0.88..0.96*H spine/head blend ----
+    # Project spine_h along e_y and head_neck along torso-UP (-e_y) for roll invariance.
+    valid_hips = [q for q in (l_hip, r_hip) if q[2] >= 0.45]
+    if valid_hips:
+        hip_mx = float(np.mean([q[0] for q in valid_hips]))
+        hip_my = float(np.mean([q[1] for q in valid_hips]))
+        hip_max_y = max(q[1] for q in valid_hips)
+        hip_min_c = min(q[2] for q in valid_hips)
+        spine_h = (hip_mx - nx) * ey_x + (hip_my - ny) * ey_y
+        w_spine_edge = float(1.0 - smoothstep(hip_max_y / img_hf, 0.88, 0.96))
+    else:
+        spine_h = 0.0
+        hip_max_y = img_hf
+        hip_min_c = 0.0
+        w_spine_edge = 0.0
+
+    ear_pts = [q for q in (l_ear, r_ear) if q[2] >= 0.25]
+    if nose[2] >= 0.25:
+        head_x, head_y, has_head = nose[0], nose[1], True
+    elif ear_pts:
+        head_x = float(np.mean([q[0] for q in ear_pts]))
+        head_y = float(np.mean([q[1] for q in ear_pts]))
+        has_head = True
+    else:
+        head_x, head_y, has_head = nx, ny, False
+    # Distance from shoulder midpoint to head along torso-UP (-e_y)
+    head_neck = -((head_x - nx) * ey_x + (head_y - ny) * ey_y) if has_head else 0.0
+    if head_neck < 0.0:
+        head_neck = 0.0
+
+    ppm_spine = float(np.clip(spine_h / 440.0, 0.15, 4.0)) if spine_h > 25.0 else None
+    # COCO-17 shoulder-joint midpoint -> nose along spine is ~190 mm.
+    ppm_head = float(np.clip(head_neck / 190.0, 0.15, 4.0)) if head_neck > 10.0 else None
+    ear_span = (
+        math.hypot(l_ear[0] - r_ear[0], l_ear[1] - r_ear[1])
+        if (l_ear[2] >= 0.25 and r_ear[2] >= 0.25)
+        else 0.0
+    )
+    ppm_ear = float(np.clip(ear_span / 145.0, 0.15, 4.0)) if ear_span > 12.0 else None
+
+    # Non-shoulder ppm anchors (NEVER derived from shoulder width so c_yaw never algebraically cancels!)
+    ppm_non_sh: float | None = None
+    if ppm_spine is not None and w_spine_edge > 0.0:
+        if ppm_head is not None:
+            ppm_non_sh = w_spine_edge * ppm_spine + (1.0 - w_spine_edge) * ppm_head
+        elif w_spine_edge >= 0.5 or (hip_min_c >= 0.65 and hip_max_y <= 0.98 * img_hf):
+            ppm_non_sh = ppm_spine
+    if ppm_non_sh is None:
+        if ppm_head is not None:
+            ppm_non_sh = ppm_head
+        elif ppm_spine is not None and hip_min_c >= 0.65 and hip_max_y <= 0.98 * img_hf:
+            ppm_non_sh = ppm_spine
+        elif ppm_ear is not None:
+            ppm_non_sh = ppm_ear
+
+    sh_dx = ((l_sh[0] - r_sh[0]) * ex_x + (l_sh[1] - r_sh[1]) * ex_y) if (has_l_sh and has_r_sh) else 0.0
+    if ppm_non_sh is not None:
+        ppm = float(np.clip(ppm_non_sh, 0.15, 4.0))
+    elif has_l_sh and has_r_sh and abs(sh_dx) > 25.0:
+        # Unified calibrated female COCO shoulder-joint span ~280 mm
+        ppm = float(np.clip(abs(sh_dx) / 280.0, 0.15, 4.0))
     else:
         ppm = float(np.clip(img_h / 620.0, 0.20, 3.0))
 
     # ---- Continuous yaw(t) & true 180° back-view suppression ----
-    # Front-facing: subject's anatomical LEFT shoulder appears on image RIGHT -> (l_sh.x - r_sh.x) > 0
-    # Back-facing : subject's anatomical LEFT shoulder appears on image LEFT  -> (l_sh.x - r_sh.x) < 0
+    # Front-facing: subject's anatomical LEFT shoulder appears on torso RIGHT -> (l_sh - r_sh) · e_x > 0
+    # Back-facing : subject's anatomical LEFT shoulder appears on torso LEFT  -> (l_sh - r_sh) · e_x < 0
+    # IMPORTANT: always use non-shoulder ppm for c_yaw (never shoulder-derived ppm) to prevent cancellation!
+    ppm_yaw = ppm_non_sh if ppm_non_sh is not None else float(np.clip(img_h / 620.0, 0.20, 3.0))
     c_yaw = 0.0
     if has_l_sh and has_r_sh:
-        # Calibrated female COCO shoulder-joint span ~280 mm (not 320 mm).
-        c_yaw = float(np.clip((l_sh[0] - r_sh[0]) / max(280.0 * ppm, 1.0), -1.25, 1.25))
+        c_yaw = float(np.clip(sh_dx / max(280.0 * ppm_yaw, 1.0), -1.25, 1.25))
 
     face_front_conf = max(nose[2], l_eye[2], r_eye[2])
     s_yaw = 0.0
     nose_thr = 0.30 if person.source == "onnx_yolox_rtmpose" else 0.15
     if nose[2] >= nose_thr:
-        s_yaw = float(np.clip((nose[0] - nx) / max(95.0 * ppm, 1.0), -1.25, 1.25))
+        nose_lat = (nose[0] - nx) * ex_x + (nose[1] - ny) * ex_y
+        s_yaw = float(np.clip(nose_lat / max(95.0 * ppm_yaw, 1.0), -1.25, 1.25))
         # C1 smoothstep profile boost (replaces discontinuous 39.4° jump at |c_yaw|=0.22 / |s_yaw|=0.15).
         w_side_boost = float(
             (1.0 - smoothstep(abs(c_yaw), 0.15, 0.35)) * smoothstep(abs(s_yaw), 0.10, 0.25)
@@ -153,11 +218,11 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
         if w_side_boost > 0.0 and abs(s_yaw) > 1e-6:
             s_boosted = math.copysign(max(abs(s_yaw), 0.75), s_yaw)
             s_yaw = (1.0 - w_side_boost) * s_yaw + w_side_boost * s_boosted
-        # Head-turn-resistant bound: when both shoulders are visible and clearly front-facing,
-        # constrain nose-derived |s_yaw| using torso geometry and damp nose weight as c_yaw -> 1.0.
-        if has_l_sh and has_r_sh and c_yaw > 0.55:
+        # Head-turn-resistant bound extended down to c_yaw > 0.35:
+        # constrain nose-derived |s_yaw| using torso geometry and damp nose weight smoothly as c_yaw -> 0.90.
+        if has_l_sh and has_r_sh and c_yaw > 0.35:
             s_cap = math.sqrt(max(0.0, 1.0 - min(c_yaw, 1.0) ** 2)) + 0.18
-            w_front = float(smoothstep(c_yaw, 0.55, 1.0))
+            w_front = float(smoothstep(c_yaw, 0.35, 0.90))
             s_bounded = math.copysign(min(abs(s_yaw), s_cap), s_yaw) if abs(s_yaw) > 1e-6 else 0.0
             s_yaw = (1.0 - w_front) * s_yaw + w_front * (s_bounded * (1.0 - 0.55 * w_front))
     else:
@@ -169,8 +234,27 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
         elif l_ear[2] >= 0.25 and r_ear[2] < 0.25:
             s_yaw = -0.85
 
-    # Strong 180° back-view override: swapped shoulders + missing/low-conf face landmarks
-    back_override = bool(has_l_sh and has_r_sh and c_yaw < -0.22 and face_front_conf < 0.45)
+    # Strong 180° back-view override corroborated with l_hip/r_hip horizontal swap when hips are confident
+    hips_conf_both = l_hip[2] >= 0.45 and r_hip[2] >= 0.45
+    c_hip = (
+        float(np.clip(((l_hip[0] - r_hip[0]) * ex_x + (l_hip[1] - r_hip[1]) * ex_y) / max(200.0 * ppm_yaw, 1.0), -1.25, 1.25))
+        if hips_conf_both
+        else 0.0
+    )
+    hips_swapped = hips_conf_both and c_hip < -0.15
+    hips_clearly_front = hips_conf_both and c_hip > 0.35
+    back_override = bool(
+        has_l_sh
+        and has_r_sh
+        and c_yaw < -0.22
+        and (
+            (hips_swapped and face_front_conf < 0.65)
+            or (
+                face_front_conf < 0.45
+                and not (hips_clearly_front and c_yaw > -0.55 and face_front_conf >= 0.25)
+            )
+        )
+    )
     if back_override:
         c_yaw = min(c_yaw, -0.90)
 
@@ -180,22 +264,23 @@ def compute_thorax_kinematics(person: PersonPerception, img_h: int) -> dict[str,
     if yaw_deg >= 125.0 or back_override:
         w_yaw = 0.0
 
-    # ---- Raised-arm suppression w_pose ----
-    # When either elbow rises >= 16*ppm above its shoulder, suppress warp smoothly to 0.0.
+    # ---- Raised-arm suppression w_pose (roll-invariant with 15 mm deadband, 15..75 mm smooth ramp) ----
+    # Deadband absorbs ~16 mm keypoint jitter without false pose kill while genuinely raised arms damp to 0.0.
     w_pose = 1.0
+    pose_deadband = 15.0 * ppm
+    pose_kill = 75.0 * ppm
     for sh_pt, elb_pt in ((l_sh, l_elb), (r_sh, r_elb)):
         if sh_pt[2] >= 0.25 and elb_pt[2] >= 0.25:
-            rise_px = sh_pt[1] - elb_pt[1]
-            if rise_px >= 16.0 * ppm:
+            rise_px = -((elb_pt[0] - sh_pt[0]) * ey_x + (elb_pt[1] - sh_pt[1]) * ey_y)
+            if rise_px >= pose_kill:
                 w_pose = 0.0
                 break
-            if rise_px > 0.0:
-                w_pose = min(w_pose, float(1.0 - smoothstep(rise_px, 0.0, 16.0 * ppm)))
+            if rise_px > pose_deadband:
+                w_pose = min(w_pose, float(1.0 - smoothstep(rise_px, pose_deadband, pose_kill)))
 
-    ax = nx
-    # COCO-17 shoulder-joint midpoint ny -> thorax origin oy (~130 mm below shoulders;
-    # aligns frontal N3 dead-center on bust apex without pushing T2/U3 into V-neck collar).
-    ay = ny + 130.0 * ppm
+    # COCO-17 shoulder-joint midpoint -> thorax origin oy (~130 mm down along torso basis e_y)
+    ax = nx + 130.0 * ppm * ey_x
+    ay = ny + 130.0 * ppm * ey_y
 
     return {
         "has_torso": has_torso,

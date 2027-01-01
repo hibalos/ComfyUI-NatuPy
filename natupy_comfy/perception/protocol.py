@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 from typing import Protocol, runtime_checkable
 
 import numpy as np
@@ -47,8 +48,21 @@ class AlphaROI:
         m = np.asarray(self.mask_f32, dtype=np.float32)
         if m.ndim != 2:
             raise ValueError(f"AlphaROI.mask_f32 must be 2D, got shape {m.shape}.")
-        # Preserve non-finite values (+inf, -inf, NaN) instead of clipping ±inf to [0, 1].
-        self.mask_f32 = np.where(np.isfinite(m), np.clip(m, 0.0, 1.0), m).astype(np.float32, copy=False)
+        if m.size == 0:
+            self.mask_f32 = m
+            return
+        # Zero-alloc finite fast path while preserving non-finite values (+inf, -inf, NaN) fail-closed.
+        m_min = float(m.min())
+        m_max = float(m.max())
+        if math.isfinite(m_min) and math.isfinite(m_max):
+            if 0.0 <= m_min and m_max <= 1.0:
+                self.mask_f32 = m
+            else:
+                self.mask_f32 = np.clip(m, np.float32(0.0), np.float32(1.0))
+        else:
+            self.mask_f32 = np.where(np.isfinite(m), np.clip(m, np.float32(0.0), np.float32(1.0)), m).astype(
+                np.float32, copy=False
+            )
 
     def shifted(self, dx: int, dy: int) -> "AlphaROI":
         return AlphaROI(
@@ -132,11 +146,15 @@ def person_matte_from_full_mask(
 
     full_arr = np.asarray(mask_hw)
     full_f32 = full_arr.astype(np.float32, copy=False)
-    has_non_finite = (
-        full_arr.size > 0
-        and np.issubdtype(full_arr.dtype, np.floating)
-        and (not bool(np.all(np.isfinite(full_arr))) or not bool(np.all(np.isfinite(full_f32))))
-    )
+    has_non_finite = False
+    already_in_unit = False
+    if full_f32.size > 0 and np.issubdtype(full_arr.dtype, np.floating):
+        f_min = float(full_f32.min())
+        f_max = float(full_f32.max())
+        if math.isfinite(f_min) and math.isfinite(f_max):
+            already_in_unit = 0.0 <= f_min and f_max <= 1.0
+        else:
+            has_non_finite = True
     h, w = full_f32.shape[:2]
     bx0, by0, bx1, by1 = bbox_xyxy
     bw = max(32.0, float(bx1 - bx0))
@@ -153,13 +171,13 @@ def person_matte_from_full_mask(
     raw_crop = full_f32[y0:y1, x0:x1]
     ch, cw = raw_crop.shape[:2]
     needs_resize = not (is_external or preserve_native_res) and max(ch, cw) > max_side
-    if has_non_finite or not bool(np.all(np.isfinite(raw_crop))):
+    if has_non_finite:
         if needs_resize:
             scale = max_side / float(max(ch, cw))
             nw = max(8, int(round(cw * scale)))
             nh = max(8, int(round(ch * scale)))
             finite_crop = np.isfinite(raw_crop)
-            safe_crop = np.where(finite_crop, np.clip(raw_crop, 0.0, 1.0), np.float32(0.0))
+            safe_crop = np.where(finite_crop, np.clip(raw_crop, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
             crop = cv2.resize(safe_crop, (nw, nh), interpolation=cv2.INTER_AREA).astype(np.float32, copy=False)
             if not bool(finite_crop.all()):
                 bad_rs = cv2.resize((~finite_crop).astype(np.uint8), (nw, nh), interpolation=cv2.INTER_NEAREST) > 0
@@ -167,12 +185,16 @@ def person_matte_from_full_mask(
             if bool(np.all(np.isfinite(crop))):
                 crop[0, 0] = np.nan
         else:
-            crop = np.where(np.isfinite(raw_crop), np.clip(raw_crop, 0.0, 1.0), raw_crop).astype(np.float32, copy=True)
+            crop = np.where(np.isfinite(raw_crop), np.clip(raw_crop, np.float32(0.0), np.float32(1.0)), raw_crop).astype(
+                np.float32, copy=True
+            )
             if bool(np.all(np.isfinite(crop))):
                 crop[0, 0] = np.nan
         return AlphaROI(x0=x0, y0=y0, x1=x1, y1=y1, mask_f32=crop, is_external=bool(is_external))
 
-    crop = np.clip(raw_crop, 0.0, 1.0).astype(np.float32, copy=False)
+    crop = raw_crop.copy() if (already_in_unit and not needs_resize) else (
+        raw_crop if already_in_unit else np.clip(raw_crop, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+    )
     if needs_resize:
         scale = max_side / float(max(ch, cw))
         nw = max(8, int(round(cw * scale)))
@@ -187,8 +209,9 @@ def normalize_external_person_mask(
     h: int,
     w: int,
 ) -> np.ndarray | None:
-    """Normalize external person_mask ([B,H,W] or [H,W] float/uint8/bool) to (B, H, W) float32 [0, 1].
+    """Normalize external person_mask ([B,H,W] or [H,W] float/uint16/uint8/bool) to (B, H, W) float32 [0, 1].
 
+    Resizes and normalizes before batch expansion and returns a read-only broadcast view for singleton masks.
     Preserves non-finite values (+inf, -inf, NaN) without clipping ±inf or letting cv2.resize
     erase them so downstream matte health checks always fail closed.
     """
@@ -199,40 +222,64 @@ def normalize_external_person_mask(
     raw = np.asarray(mask)
     if raw.size == 0:
         raise ValueError("person_mask must not be empty.")
-    if raw.dtype == np.bool_:
-        m = raw.astype(np.float32)
-    elif raw.dtype == np.uint8:
-        m = raw.astype(np.float32) if int(raw.max()) <= 1 else raw.astype(np.float32) * np.float32(1.0 / 255.0)
-    else:
-        m = raw.astype(np.float32)
-    if m.ndim == 2:
-        m = np.repeat(m[None, ...], b, axis=0)
-    elif m.ndim == 4 and m.shape[-1] == 1:
-        m = m[..., 0]
-    if m.ndim != 3:
-        raise ValueError(f"Expected person_mask shape (B, H, W) or (H, W), got {m.shape}.")
-    if m.shape[0] == 1 and b > 1:
-        m = np.repeat(m, b, axis=0)
-    elif m.shape[0] != b:
+
+    arr = raw
+    if arr.ndim == 2:
+        arr = arr[None, ...]
+    elif arr.ndim == 4 and arr.shape[-1] == 1:
+        arr = arr[..., 0]
+    if arr.ndim != 3:
+        raise ValueError(f"Expected person_mask shape (B, H, W) or (H, W), got {arr.shape}.")
+
+    in_b = int(arr.shape[0])
+    is_singleton = in_b == 1 and b > 1
+    if not is_singleton and in_b != b:
         raise ValueError(
-            f"person_mask batch length ({m.shape[0]}) does not match video frame count ({b}); "
+            f"person_mask batch length ({in_b}) does not match video frame count ({b}); "
             "expected singleton (1 frame or 2D) or exact match B."
         )
-    if m.shape[1] != h or m.shape[2] != w:
-        out = np.empty((b, h, w), dtype=np.float32)
-        for t in range(b):
+
+    if arr.dtype == np.bool_:
+        m = arr.astype(np.float32)
+    elif arr.dtype == np.uint8:
+        m = arr.astype(np.float32) if int(arr.max()) <= 1 else arr.astype(np.float32) * np.float32(1.0 / 255.0)
+    elif arr.dtype == np.uint16:
+        m = arr.astype(np.float32) if int(arr.max()) <= 1 else arr.astype(np.float32) * np.float32(1.0 / 65535.0)
+    else:
+        m = arr.astype(np.float32, copy=False)
+
+    mh, mw = int(m.shape[1]), int(m.shape[2])
+    if mh != h or mw != w:
+        interp = cv2.INTER_AREA if (h < mh or w < mw) else cv2.INTER_LINEAR
+        out = np.empty((in_b, h, w), dtype=np.float32)
+        for t in range(in_b):
             mt = m[t]
-            finite_t = np.isfinite(mt)
-            if bool(finite_t.all()):
-                clipped_mt = np.clip(mt, 0.0, 1.0)
-                out[t] = np.clip(cv2.resize(clipped_mt, (w, h), interpolation=cv2.INTER_LINEAR), 0.0, 1.0)
+            mt_min = float(mt.min())
+            mt_max = float(mt.max())
+            if math.isfinite(mt_min) and math.isfinite(mt_max):
+                clipped_mt = mt if (0.0 <= mt_min and mt_max <= 1.0) else np.clip(mt, np.float32(0.0), np.float32(1.0))
+                out[t] = np.clip(cv2.resize(clipped_mt, (w, h), interpolation=interp), np.float32(0.0), np.float32(1.0))
             else:
-                safe_mt = np.where(finite_t, np.clip(mt, 0.0, 1.0), np.float32(0.0))
-                resized = cv2.resize(safe_mt, (w, h), interpolation=cv2.INTER_LINEAR).astype(np.float32, copy=False)
+                finite_t = np.isfinite(mt)
+                safe_mt = np.where(finite_t, np.clip(mt, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+                resized = cv2.resize(safe_mt, (w, h), interpolation=interp).astype(np.float32, copy=False)
                 bad_rs = cv2.resize((~finite_t).astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
                 resized[bad_rs] = np.nan
                 if bool(np.all(np.isfinite(resized))):
                     resized[0, 0] = np.nan
                 out[t] = resized
-        return out
-    return np.where(np.isfinite(m), np.clip(m, 0.0, 1.0), m).astype(np.float32, copy=False)
+        m = out
+    else:
+        m_min = float(m.min())
+        m_max = float(m.max())
+        if math.isfinite(m_min) and math.isfinite(m_max):
+            if not (0.0 <= m_min and m_max <= 1.0):
+                m = np.clip(m, np.float32(0.0), np.float32(1.0))
+        else:
+            m = np.where(np.isfinite(m), np.clip(m, np.float32(0.0), np.float32(1.0)), m).astype(
+                np.float32, copy=False
+            )
+
+    if is_singleton:
+        return np.broadcast_to(m, (b, h, w))
+    return m

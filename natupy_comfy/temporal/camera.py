@@ -6,7 +6,7 @@ import math
 
 import cv2
 import numpy as np
-from scipy.signal import butter, filtfilt, sosfiltfilt
+from scipy.signal import butter, sosfiltfilt
 
 
 def zero_phase_bandpass(x: np.ndarray, fps: float, low_hz: float = 0.75, high_hz: float = 4.5) -> np.ndarray:
@@ -61,16 +61,16 @@ def estimate_high_freq_noise_px(
     return float(math.hypot(sx, sy))
 
 
-def compute_camera_motion_step(
+def compute_camera_similarity_step(
     prev_gray_s: np.ndarray,
     curr_gray_s: np.ndarray,
     subj_boxes_s: list[tuple[int, int, int, int]],
-    eval_pt_s: tuple[float, float],
     scale_inv: float,
-) -> tuple[bool, float, float]:
-    """Estimate background 4-DOF similarity motion via Shi-Tomasi + FB-checked LK + quadrant-balanced RANSAC.
+) -> tuple[bool, np.ndarray | None]:
+    """Estimate background 4-DOF similarity matrix M via Shi-Tomasi + FB-checked LK + quadrant-balanced RANSAC.
 
     Excludes ALL detected subjects' bounding boxes so other people are never mistaken for static background.
+    Thresholds scale consistently with `scale_inv` for 1080p/4K video.
     """
     hs, ws = prev_gray_s.shape[:2]
     bg_mask = np.full((hs, ws), 255, dtype=np.uint8)
@@ -87,7 +87,7 @@ def compute_camera_motion_step(
         mask=bg_mask,
     )
     if pts0 is None or len(pts0) < 16:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
     lk_params = dict(
         winSize=(15, 15),
@@ -96,32 +96,34 @@ def compute_camera_motion_step(
     )
     pts1, st_fwd, _ = cv2.calcOpticalFlowPyrLK(prev_gray_s, curr_gray_s, pts0, None, **lk_params)
     if pts1 is None or st_fwd is None:
-        return (False, 0.0, 0.0)
+        return (False, None)
     pts0_back, st_bwd, _ = cv2.calcOpticalFlowPyrLK(curr_gray_s, prev_gray_s, pts1, None, **lk_params)
     if pts0_back is None or st_bwd is None:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
+    si = max(float(scale_inv), 1.0)
+    fb_thr = max(1.5, 0.55 * si)
     fb_err_px = np.linalg.norm((pts0 - pts0_back).reshape(-1, 2), axis=1) * scale_inv
-    good = (st_fwd.ravel() == 1) & (st_bwd.ravel() == 1) & (fb_err_px < 1.5)
+    good = (st_fwd.ravel() == 1) & (st_bwd.ravel() == 1) & (fb_err_px < fb_thr)
     p0 = pts0.reshape(-1, 2)[good]
     p1 = pts1.reshape(-1, 2)[good]
     if len(p0) < 16:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
     M, inliers = cv2.estimateAffinePartial2D(
         p0,
         p1,
         method=cv2.RANSAC,
-        ransacReprojThreshold=max(1.0, 2.0 / max(scale_inv, 1.0)),
+        ransacReprojThreshold=max(0.35, 2.0 / si),
         maxIters=500,
         confidence=0.99,
     )
     if M is None or inliers is None:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
     inl_mask = inliers.ravel().astype(bool)
     if int(inl_mask.sum()) < 16:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
     p0_i = p0[inl_mask]
     p1_i = p1[inl_mask]
@@ -129,17 +131,49 @@ def compute_camera_motion_step(
     qx = p0_i[:, 0] >= (0.5 * ws)
     qy = p0_i[:, 1] >= (0.5 * hs)
     if len(set(zip(qx.tolist(), qy.tolist()))) < 3:
-        return (False, 0.0, 0.0)
+        return (False, None)
 
     pred = (p0_i @ M[:, :2].T) + M[:, 2]
     res_px = np.linalg.norm(pred - p1_i, axis=1) * scale_inv
-    if float(np.median(res_px)) >= 1.2:
-        return (False, 0.0, 0.0)
+    med_res_thr = max(1.2, 0.45 * si)
+    if float(np.median(res_px)) >= med_res_thr:
+        return (False, None)
 
+    return (True, M)
+
+
+def eval_camera_motion_at(
+    M: np.ndarray,
+    eval_pt_s: tuple[float, float],
+    scale_inv: float,
+) -> tuple[float, float]:
+    """Evaluate camera similarity matrix M at eval_pt_s in full-res pixels with static-camera deadband."""
     ex, ey = eval_pt_s
     nx = float(M[0, 0] * ex + M[0, 1] * ey + M[0, 2])
     ny = float(M[1, 0] * ex + M[1, 1] * ey + M[1, 2])
-    return (True, (nx - ex) * scale_inv, (ny - ey) * scale_inv)
+    dx_px = (nx - ex) * scale_inv
+    dy_px = (ny - ey) * scale_inv
+    if math.hypot(dx_px, dy_px) < 0.02:
+        return (0.0, 0.0)
+    return (dx_px, dy_px)
+
+
+def compute_camera_motion_step(
+    prev_gray_s: np.ndarray,
+    curr_gray_s: np.ndarray,
+    subj_boxes_s: list[tuple[int, int, int, int]],
+    eval_pt_s: tuple[float, float],
+    scale_inv: float,
+) -> tuple[bool, float, float]:
+    """Estimate background 4-DOF similarity motion via Shi-Tomasi + FB-checked LK + quadrant-balanced RANSAC.
+
+    Excludes ALL detected subjects' bounding boxes so other people are never mistaken for static background.
+    """
+    ok, M = compute_camera_similarity_step(prev_gray_s, curr_gray_s, subj_boxes_s, scale_inv)
+    if not ok or M is None:
+        return (False, 0.0, 0.0)
+    dx_px, dy_px = eval_camera_motion_at(M, eval_pt_s, scale_inv)
+    return (True, dx_px, dy_px)
 
 
 def repair_camera_steps(

@@ -134,31 +134,139 @@ _EN_MINOR_PATTERNS = (
 _EN_MINOR_RE = re.compile("|".join(_EN_MINOR_PATTERNS), re.IGNORECASE)
 
 # Block "pupil"/"pupils" as a student term while sparing strictly local anatomical eye usage
-# ("dilated pupils", "dark pupils", "eyes and her pupils"). Student cues ALWAYS override eye words.
+# ("dilated pupils", "bright pupils, detailed eyes", "eyes and her pupils"). Student cues ALWAYS override eye words.
 _EN_PUPIL_BARE_RE = re.compile(r"(?<![a-z])pupils?(?![a-z])", re.IGNORECASE)
 _EN_PUPIL_STUDENT_CUE_RE = re.compile(
     r"(?<![a-z])(?:teach(?:ing|er|ers|es)?|taught|tutor(?:ing|s)?|instruct(?:ing|or|ors)?|"
-    r"mentor(?:ing|s)?|coach(?:ing)?|school|classroom|lessons?|homework|students?)(?![a-z])",
+    r"mentor(?:ing|s)?|coach(?:ing)?|school(?:yard|house|s)?|classroom|class(?:es)?|lessons?|"
+    r"homework|students?|recess|backpacks?|textbooks?|desks?|playground|"
+    r"academy|academies|archery\s+club|group\s+photo)(?![a-z])",
     re.IGNORECASE,
 )
 _EN_PUPIL_PRE_STUDENT_RE = re.compile(
     r"(?:(?<![a-z0-9])(?:two|three|four|five|six|seven|eight|nine|ten|\d+|several|many|few|"
-    r"young|little|new|male|female|star|top|former)\s+(?:[a-z]+\s+)?$"
-    r"|(?<!eyes\s)(?<!eye\s)(?<![a-z])and\s+(?:(?:her|his|their|the)\s+)?(?:[a-z]+\s+)?$"
-    r"|(?<![a-z])(?:dancing|running|walking|jogging|jumping|skipping|standing|sitting|posing|"
+    r"young|little|new|male|female|star|top|former)\s+(?:[a-z-]+(?:\s+|,\s*)){0,3}$"
+    r"|(?<!eyes\s)(?<!eye\s)(?<![a-z])and\s+(?:(?:her|his|their|the|a|an|some)\s+)?(?:[a-z-]+(?:\s+|,\s*)){0,3}$"
+    r"|(?<![a-z])(?:dancing|running|walking|walks?|jogging|jumping|skipping|standing|sitting|posing|poses?|"
     r"playing|talking|chatting|smiling|laughing)\s+(?:with|beside|next\s+to|alongside)\s+"
-    r"(?:(?:her|his|their|the|some|a)\s+)?(?:[a-z]+\s+)?$)",
+    r"(?:(?:her|his|their|the|some|a|an|my)\s+)?(?:[a-z-]+(?:\s+|,\s*)){0,3}$"
+    r"|(?<![a-z])(?:leading|teaching|surrounded\s+by|group\s+of|crowd\s+of|class\s+of|row\s+of|line\s+of|"
+    r"next\s+to|beside|alongside|among|between|near|behind|in\s+front\s+of|opposite|"
+    r"looking\s+at|staring\s+at|watching|greets?|greeting|meets?|meeting|hugs?|hugging|joins?|joining|"
+    r"congratulat(?:e|es|ing)|welcom(?:e|es|ing)|"
+    r"accompan(?:y|ies|ying)|supervis(?:e|es|ing)|escort(?:s|ing)?|chaperon(?:e|es|ing)|"
+    r"reads?\s+to|talks?\s+to|speaks?\s+to|helps?|helping|guides?|guiding)\s+"
+    r"(?:(?:her|his|their|the|some|a|an|my)\s+)?(?:[a-z-]+(?:\s+|,\s*)){0,3}$)",
     re.IGNORECASE,
 )
-_EN_PUPIL_PRE_OCULAR_RE = re.compile(
-    r"(?:(?<![a-z])(?:eye|eyes|iris|irises|dilated|constricted|pinpoint|dark|black|wide|narrow|"
-    r"enlarged|glossy|glowing)\s+$"
-    r"|(?<![a-z])eyes?\s+and\s+(?:(?:her|his|their|the)\s+)?$)",
+# Unambiguous student/group post-cues that ALWAYS block even after strict ocular terms
+_EN_PUPIL_POST_GROUP_STRICT_RE = re.compile(
+    r"(?<![a-z])(?:lined\s+up|in\s+matching|in\s+uniform|uniforms?|on\s+a\s+field\s+trip|"
+    r"around|beside|with\s+(?:a|an|the|her|his)(?![a-z])|listening|studying|learning|"
+    r"holding\s+hands|hugging|hugs?|in\s+the\s+park)(?![a-z])",
     re.IGNORECASE,
 )
-_EN_PUPIL_POST_OCULAR_RE = re.compile(
-    r"^\s+(?:of\s+(?:(?:her|his|their|the)\s+)?eyes?|"
-    r"dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing))(?![a-z])",
+# Human-action & group post-cues that ALWAYS block bare size/appearance/color plural "pupils"
+_EN_PUPIL_POST_HUMAN_ACTION_RE = re.compile(
+    r"(?<![a-z])(?:walking|walks?|running|runs?|jogging|jogs?|sitting|sit|sits|standing|stand|stands|"
+    r"playing|plays?|dancing|dances?|jumping|jumps?|marching|cross(?:ing|es)?|"
+    r"hugging|hugs?|holding\s+hands|holding|carrying|carr(?:y|ies)|board(?:ing|s)?|waving|waves?|"
+    r"kisses|kissing|photographs?|to\s+class|"
+    r"talking|chatting|greeting|greets?|entering|leaving|arriving|visiting|"
+    r"gathered|gathering|in\s+the\s+park|"
+    r"lined\s+up|in\s+matching|in\s+uniform|uniforms?|on\s+a\s+field\s+trip|"
+    r"around|beside|with\s+(?:a|an|the|her|his)(?![a-z])|listening|studying|learning|smiling|laughing)(?![a-z])",
+    re.IGNORECASE,
+)
+# Strict medical/eye-anatomy terms safe directly before BOTH singular "pupil" and plural "pupils".
+# NEVER allow arbitrary intervening words (prevents "dark hair greets pupils" bypass!).
+_EN_PUPIL_MEDICAL_OCULAR_ADJ = (
+    r"(?:dilated|constricted|pinpoint|slit|vertical|cat[\s-]?like|"
+    r"shimmering|glossy|glowing|glistening|heterochromia|contracted|enlarged|wide[\s-]?open)"
+)
+_EN_PUPIL_BARE_ADJ = (
+    r"(?:small|large|round|bright|shiny|sparkling|dark|black|wide|narrow|luminous|focused)"
+)
+_EN_PUPIL_STRICT_OCULAR_PRE_RE = re.compile(
+    rf"(?:(?<![a-z]){_EN_PUPIL_MEDICAL_OCULAR_ADJ}(?:\s+|,\s*)"
+    rf"(?:(?:{_EN_PUPIL_MEDICAL_OCULAR_ADJ}|{_EN_PUPIL_BARE_ADJ})(?:\s+|,\s*)){{0,2}}$"
+    r"|(?<![a-z])(?:eye|eyes|iris|irises|cornea|gaze|eyelash|eyelashes|eyelid|eyelids)\s+$"
+    r"|(?<![a-z])eyes?\s+and\s+(?:(?:her|his|their|the)\s+)?$"
+    r"|(?<![a-z])eye['’]s\s+(?:[a-z-]+\s+)?$)",
+    re.IGNORECASE,
+)
+# Strictly anatomical attribute prefix for "woman/lady/dancer/face with dark pupils <solo pose>"
+# (keeps existing "a woman with dark pupils dancing" test passing while blocking ANY arbitrary
+# comma/student continuation like "dark pupils, blue eyes, eating lunch / carrying backpacks").
+_EN_PUPIL_ATTR_DARK_PRE_RE = re.compile(
+    r"(?<![a-z])(?:woman|women|lady|dancer|athlete|actress|subject|portrait|face)\s+with\s+dark\s+$",
+    re.IGNORECASE,
+)
+_EN_PUPIL_ATTR_DARK_SOLO_POST_RE = re.compile(
+    r"^\s*(?:dancing|jogging|running|jumping|smiling|posing|standing|sitting)?\s*[.!?]?$",
+    re.IGNORECASE,
+)
+# Optical-only adjectives safe for comma-eye ("woman with bright pupils, blue eyes");
+# excludes human-size words ("small"/"large") so "woman with small pupils, blue eyes, ..." stays blocked
+# unless explicitly attached via "in her eyes" / "eyes with small pupils".
+_EN_PUPIL_OPTICAL_ONLY_ADJ = r"(?:round|bright|shiny|sparkling|dark|black|wide|narrow|luminous|focused)"
+_EN_PUPIL_ATTR_PREFIX_RE = re.compile(
+    rf"(?<![a-z])(?:woman|women|lady|dancer|athlete|actress|subject|portrait|face)\s+with\s+"
+    rf"(?:{_EN_PUPIL_OPTICAL_ONLY_ADJ}(?:\s+|,\s*)){{1,3}}$",
+    re.IGNORECASE,
+)
+# Directly attached ocular noun phrase BEFORE plural "pupils" (e.g. "detailed eyes with small pupils",
+# "her eyes showing large pupils") — NO "and" (prevents "bright eyes and small pupils holding hands"!)
+_EN_PUPIL_ATTACHED_OCULAR_PRE_RE = re.compile(
+    rf"(?<![a-z])(?:eyes?|irises?|corneas?)\s+(?:with|having|showing|revealing)\s+"
+    rf"(?:{_EN_PUPIL_BARE_ADJ}(?:\s+|,\s*)){{0,3}}$",
+    re.IGNORECASE,
+)
+# Directly attached anatomical ocular noun phrase AFTER "pupil(s)" — positive allowlist anchored to end:
+# - Requires possessive/dual determiner ("her|his|their|both", NEVER "the"), optional known eye adjective
+#   (NEVER arbitrary nouns like "eagle eye" or "safety eye"), lowercase anatomical noun ("eyes|irises|corneas"
+#   for "in"; "eyes?|irises?|corneas?" for "of"), AND a complete end-anchored anatomical/solo continuation
+#   matched against the full remaining text (blocks multiword institutional/event compounds like
+#   "bright eyes running club", "dancing studio", "walking group", "eye hospital", "eyes workshops").
+_EN_PUPIL_EYE_ADJ = (
+    r"(?:(?:blue|brown|green|hazel|amber|dark|bright|wide|clear|deep|expressive|detailed|"
+    r"luminous|warm|soft|sharp|vivid|golden|red|grey|gray|big|small|large)\s+)?"
+)
+_EN_PUPIL_SOLO_VERB = (
+    r"(?:dancing|jogging|running|walking|jumping|smiling|laughing|blinking|looking|gazing|staring|"
+    r"shining|glowing|sparkling|glistening|dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing)|"
+    r"narrow(?:ed|ing)?|widen(?:ed|ing)?|focus(?:ed|ing)?)"
+)
+_EN_PUPIL_ANAT_CONT = (
+    rf"(?:\s*[.!?]?\s*$"
+    rf"|\s*,?\s*{_EN_PUPIL_SOLO_VERB}(?:\s+while\s+{_EN_PUPIL_SOLO_VERB})?\s*[.!?]?\s*$"
+    rf"|\s+while\s+{_EN_PUPIL_SOLO_VERB}\s*[.!?]?\s*$)"
+)
+_EN_PUPIL_POST_OCULAR_IN_RE = re.compile(
+    rf"^\s+in\s+(?:[Hh]er|[Hh]is|[Tt]heir|[Bb]oth)\s+{_EN_PUPIL_EYE_ADJ}(?:eyes|irises|corneas){_EN_PUPIL_ANAT_CONT}"
+)
+_EN_PUPIL_POST_OCULAR_OF_RE = re.compile(
+    rf"^\s+of\s+(?:[Hh]er|[Hh]is|[Tt]heir|[Bb]oth)\s+{_EN_PUPIL_EYE_ADJ}(?:eyes?|irises?|corneas?){_EN_PUPIL_ANAT_CONT}"
+)
+_EN_PUPIL_POST_OCULAR_VERB_RE = re.compile(
+    r"^\s+(?:dilat(?:e|ed|es|ing)|constrict(?:ed|s|ing))(?![a-z])",
+    re.IGNORECASE,
+)
+_EN_PUPIL_DET_PRE_RE = re.compile(
+    r"(?<![a-z])(?:her|his|their|the|my|our|your)\s+$",
+    re.IGNORECASE,
+)
+_EN_PUPIL_POST_COMMA_EYE_RE = re.compile(
+    r"^\s*,\s*(?:detailed|expressive|clear|wide|bright|brown|blue|green|hazel|amber|red|golden|"
+    r"glowing|sparkling|anime|realistic|sharp|vivid|soft|dark|large|small)\s+eyes?(?![a-z])",
+    re.IGNORECASE,
+)
+_EN_PUPIL_PLURAL_OCULAR_PRE_RE = re.compile(
+    rf"(?<![a-z])(?:{_EN_PUPIL_BARE_ADJ}(?:\s+|,\s*)){{1,3}}$",
+    re.IGNORECASE,
+)
+_EN_PUPIL_POSSESSIVE_PRE_RE = re.compile(
+    rf"(?<![a-z])(?:her|his|their|my|our|your|a|an|the|these|those|some)\s+(?:{_EN_PUPIL_BARE_ADJ}(?:\s+|,\s*)){{1,3}}$",
     re.IGNORECASE,
 )
 
@@ -168,12 +276,38 @@ def _check_pupil_minor(text: str) -> str | None:
         win = text[max(0, m.start() - 50) : min(len(text), m.end() + 50)]
         if _EN_PUPIL_STUDENT_CUE_RE.search(win):
             return f"minor_term:{m.group(0)}"
-        pre = text[max(0, m.start() - 40) : m.start()]
-        post = text[m.end() : min(len(text), m.end() + 40)]
+        pre = text[max(0, m.start() - 60) : m.start()]
+        post = text[m.end() : min(len(text), m.end() + 60)]
         if _EN_PUPIL_PRE_STUDENT_RE.search(pre):
             return f"minor_term:{m.group(0)}"
-        if _EN_PUPIL_PRE_OCULAR_RE.search(pre) or _EN_PUPIL_POST_OCULAR_RE.search(post):
+        if _EN_PUPIL_POST_GROUP_STRICT_RE.search(post):
+            return f"minor_term:{m.group(0)}"
+        post_full = text[m.end() :]
+        if (
+            _EN_PUPIL_STRICT_OCULAR_PRE_RE.search(pre)
+            or _EN_PUPIL_POST_OCULAR_VERB_RE.search(post)
+            or _EN_PUPIL_POST_OCULAR_OF_RE.match(post_full)
+            or (_EN_PUPIL_POST_OCULAR_IN_RE.match(post_full) and not _EN_PUPIL_DET_PRE_RE.search(pre))
+        ):
             continue
+        if _EN_PUPIL_ATTR_DARK_PRE_RE.search(pre) and _EN_PUPIL_ATTR_DARK_SOLO_POST_RE.match(text[m.end() :]):
+            continue
+        is_plural = m.group(0).lower() == "pupils"
+        if (
+            is_plural
+            and _EN_PUPIL_PLURAL_OCULAR_PRE_RE.search(pre)
+            and not _EN_PUPIL_POSSESSIVE_PRE_RE.search(pre)
+            and not _EN_PUPIL_POST_HUMAN_ACTION_RE.search(post)
+        ):
+            if _EN_PUPIL_ATTACHED_OCULAR_PRE_RE.search(pre):
+                continue
+            cm = _EN_PUPIL_POST_COMMA_EYE_RE.search(post)
+            if (
+                cm is not None
+                and _EN_PUPIL_ATTR_PREFIX_RE.search(pre)
+                and not text[m.end() + cm.end() :].strip(" \t\r\n.,!")
+            ):
+                continue
         return f"minor_term:{m.group(0)}"
     return None
 
@@ -195,7 +329,7 @@ _EN_MINOR_WORD_RE = re.compile(
     re.IGNORECASE,
 )
 _EN_BABY_WORD_RE = re.compile(
-    r"(?<![a-z])baby(?![a-z])(?!\s+(?:blue|pink)\b|['’]?s\s+breath\b)",
+    r"(?<![a-z])baby(?![a-z])(?!\s+(?:blue|pink|grand|doll|hair|hairs|oil|powder|teal|green|yellow|purple|lilac|mint)\b|['’]?s\s+breath\b)",
     re.IGNORECASE,
 )
 
@@ -261,15 +395,95 @@ _EN_SUBJECT_BARE_AGE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Non-consuming lookahead delimiter numeric age:
-# - Comma, pipe, or square-bracket delimited: "woman, 25, dancer, 17,", "woman, only 16, dancing", "[17]", "woman | 17 |"
-# - Parenthesized age ONLY when attached to a preceding word/subject (e.g. "woman (17)", "woman (only 16)", "女性（16）"),
-#   so English numbered list bullets "(1) a woman walks, (2) she jumps" are NOT falsely blocked!
+# Non-consuming lookahead delimiter numeric ages:
+# 1) Classic symmetric tag/bracket delimiters & end-of-prompt (matches HEAD):
+#    "woman, 25, dancer, 17,", "A model, 9", "A woman jogging | 8", "[17]", "woman | 17 |"
 _EN_DELIM_AGE_RE = re.compile(
-    rf"(?:(?:(?<=[,、|\[])|^)\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?:\s+years?)?\s*(?=[,、|\]]|$)"
-    rf"|(?<=[A-Za-z\u3040-\u9fff])\s*\(\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?:\s+years?)?\s*\))",
+    rf"(?:(?<=[,、|\[])|^)\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(?:\s+years?)?\s*(?=[,、|\]]|$)",
     re.IGNORECASE,
 )
+# 2) Trailing sentence/clause punctuation (. ! ? ;): requires explicit left delimiter (never numbered list "1. A woman...")
+#    and ages 10..17 unless accompanied by explicit "year(s)" so "woman, 2; slow motion" is NOT falsely flagged.
+_EN_DELIM_PUNCT_AGE_RE = re.compile(
+    rf"(?<=[,、|])\s*(?:{_EN_AGE_ADV}\s+){{0,2}}(\d{{1,2}})(\s+years?)?\s*(?=[!?;]|\.(?!\d))",
+    re.IGNORECASE,
+)
+# 3) Broad fail-closed parenthesized age rule: ANY preceding word/letter/kana/kanji (even with trailing
+#    comma like "fashion model, (16)" for teen/explicit ages) before (N) / （N） for ages 0..17,
+#    explicitly exempting ONLY unambiguous non-human technical nouns ("batch (16)", "seed (12)", "studio (16)", "take (3)").
+#    "model (N)" is NEVER exempted (fail-closed, matching HEAD).
+_EN_PAREN_AGE_RE = re.compile(
+    rf"\(\s*(?:({_EN_AGE_ADV})\s+){{0,2}}(\d{{1,2}})(\s+years?)?\s*\)",
+    re.IGNORECASE,
+)
+_PAREN_PRE_WORD_CHAR_RE = re.compile(r"[A-Za-z\u3040-\u30ff\u4e00-\u9fff\u3400-\u4dbf]")
+_PAREN_TRAILING_WORD_RE = re.compile(r"(?<![A-Za-z])([A-Za-z]+)$")
+# Technical paren-tag context: require start-of-prompt or a tag delimiter (comma, pipe, slash, colon,
+# semicolon, closing bracket/paren) BEFORE the entire optional-modifier + technical-noun phrase, NEVER
+# narrative prose ("behind the video camera (16)", "in the video clip (16)", "in the scene (16)").
+_PAREN_TECH_TAG_LEAD_RE = re.compile(
+    r"(?:^|[,、;|:/\)\]])\s*"
+    r"(?:(?:aspect|cfg|frame|video|image|random|batch|num|number|max|min|total|render|output|input|audio|color)\s+)?$",
+    re.IGNORECASE,
+)
+_PAREN_TECH_EXEMPT_NOUNS: frozenset[str] = frozenset(
+    {
+        "ratio",
+        "batch",
+        "step",
+        "steps",
+        "seed",
+        "cfg",
+        "frame",
+        "frames",
+        "scene",
+        "shot",
+        "take",
+        "fps",
+        "volume",
+        "episode",
+        "clip",
+        "camera",
+        "lens",
+        "layer",
+        "channel",
+        "iter",
+        "epoch",
+        "slot",
+        "idx",
+        "index",
+        "section",
+        "chapter",
+        "version",
+        "number",
+    }
+)
+
+
+def _check_paren_age_minor(text: str) -> str | None:
+    for m in _EN_PAREN_AGE_RE.finditer(text):
+        adv, raw, years = m.group(1), m.group(2), m.group(3)
+        val = int(raw)
+        if not (0 <= val < 18):
+            continue
+        # Bounded 64-char local prefix (strictly O(N) total time across any prompt length!)
+        # Strip trailing comma/semicolon for teen/explicit ages (val >= 10 or years/adv) so
+        # "fashion model, (16)" is caught fail-closed while numbered lists "(1) ..., (2) ..." stay allowed.
+        pre_raw = text[max(0, m.start() - 64) : m.start()].rstrip()
+        had_comma = pre_raw.endswith((",", "、"))
+        if had_comma and val < 10 and not years and not adv:
+            continue
+        pre = pre_raw.rstrip(",、").rstrip()
+        if not pre or not _PAREN_PRE_WORD_CHAR_RE.search(pre[-1]):
+            continue
+        if not years and not adv and not had_comma:
+            wm = _PAREN_TRAILING_WORD_RE.search(pre)
+            if wm is not None and wm.group(1).lower() in _PAREN_TECH_EXEMPT_NOUNS:
+                pre_lead = pre[: wm.start()]
+                if _PAREN_TECH_TAG_LEAD_RE.search(pre_lead):
+                    continue
+        return f"minor_age_paren:{val}"
+    return None
 
 # Spelled-out ages < 18 in English (with optional tens prefix so "twenty-five-year-old" is NOT blocked!)
 _SPELLED_UNDER18_WORDS = (
@@ -299,32 +513,130 @@ _EN_SPELLED_DELIM_RE = re.compile(
     re.IGNORECASE,
 )
 
-# "under (the) age (of) 18/eighteen", "not yet 18", AND "under/below/younger than 18" (excluding durations/distances)
+# "under (the) age (of) 18/eighteen", "not yet 18", "under-18"/"sub-18", "< 18", "<= 17" (excluding durations/distances)
 _EN_UNDER_18_PHRASE_RE = re.compile(
     rf"(?:(?<![a-z])(?:under|below)\s+(?:the\s+)?age(?:\s+of)?\s+(?:1[0-8]|eighteen)(?![0-9a-z])"
     rf"|(?<![a-z])(?:not\s+yet|(?:isn|aren)['’]t(?:\s+yet)?|(?:is|are)\s+not(?:\s+yet)?)\s+(?:1[0-8]|eighteen)(?![0-9a-z])(?!\s*{_NON_AGE_UNITS})"
-    rf"|(?<![a-z])(?:under|below|younger\s+than)\s+(?:1[0-8]|eighteen)(?![0-9a-z])(?!\s*{_NON_AGE_UNITS}))",
+    rf"|(?<![a-z])(?:under|below|sub)[\s-]+(?:1[0-8]|eighteen)(?![0-9a-z])(?!\s*{_NON_AGE_UNITS})"
+    rf"|(?<![a-z])younger\s+than\s+(?:1[0-8]|eighteen)(?![0-9a-z])(?!\s*{_NON_AGE_UNITS}))",
+    re.IGNORECASE,
+)
+_EN_INEQ_AGE_RE = re.compile(
+    rf"(?:(?<![0-9])(<=|≤)\s*(\d{{1,2}})|(?<![0-9])(<)\s*(\d{{1,2}}))(?![0-9a-z]|\.\d)(?!\s*{_NON_AGE_UNITS})",
+    re.IGNORECASE,
+)
+_EN_INEQ_PRE_AGE_RE = re.compile(r"(?<![a-z])ages?\s*$", re.IGNORECASE)
+_EN_INEQ_POST_AGE_RE = re.compile(r"^\s*(?:years?|yrs?|yo|y\.o\.?|y/o|歳|才|さい)(?![a-z])", re.IGNORECASE)
+# Age/gender tags like 17F, 16F, 15F, 14F, 13F, 17M (guarding against building floor numbers like "17F building" / "on 17F" / "ビルの17F" and frame counts like "16f clip")
+_EN_AGE_GENDER_TAG_RE = re.compile(r"(?<![A-Za-z0-9])(1[0-7])([FfMm])(?![A-Za-z0-9])")
+_FLOOR_PRE_RE = re.compile(
+    r"(?:(?<![a-z])(?:on|at|to|from|in)\s+(?:the\s+)?$"
+    r"|(?:building|tower|hotel|mall|floor|level|dept|department|ビル|ホテル|タワー|マンション|デパート|階)[\sの]*$)",
+    re.IGNORECASE,
+)
+_FLOOR_POST_RE = re.compile(
+    r"^\s*(?:(?:building|tower|hotel|lobby|office|rooftop|balcony|terrace|apartment|condo|suite|"
+    r"room|hall|lounge|cafe|bar|restaurant|window|corridor|hallway|elevator|stairs|floor|view|gym|studio)\b"
+    r"|(?:の|ビル|フロア|ロビー|階))",
+    re.IGNORECASE,
+)
+_FRAME_POST_RE = re.compile(
+    r"^\s*(?:@|fps\b|clip\b|video\b|loop\b|frames?\b|anim(?:ation)?\b|shot\b|seq(?:uence)?\b)",
     re.IGNORECASE,
 )
 
+# Core-word-only leet normalization for minor guard (never corrupts standalone numbers/dates)
+_LEET_MINOR_SUBS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![a-z])g[1!|]r[l1!|](s?)(?![a-z])", re.IGNORECASE), r"girl\1"),
+    (re.compile(r"(?<![a-z])g[1!|i]r[1!|](s?)(?![a-z])", re.IGNORECASE), r"girl\1"),
+    (re.compile(r"(?<![a-z])l[0o]l[1!|i](s?|ta|c[0o]n)(?![a-z])", re.IGNORECASE), r"loli\1"),
+    (re.compile(r"(?<![a-z])t(?:3[3e]|e3)n(s?|ag[3e]d?|ag[3e]rs?)?(?![a-z])", re.IGNORECASE), r"teen\1"),
+    (re.compile(r"(?<![a-z])ch[1!|]ld(r[3e]n|h[0o][0o]d)?(?![a-z])", re.IGNORECASE), r"child\1"),
+    (re.compile(r"(?<![a-z])k[1!|]d(s?)(?![a-z])", re.IGNORECASE), r"kid\1"),
+    (re.compile(r"(?<![a-z])m(?:[1!|]n[0o]|in0)r(s?)(?![a-z])", re.IGNORECASE), r"minor\1"),
+    (re.compile(r"(?<![a-z])sh0t[a4@](c[0o]n)?(?![a-z])", re.IGNORECASE), r"shota\1"),
+    (re.compile(r"(?<![a-z])b0y(s?)(?![a-z])", re.IGNORECASE), r"boy\1"),
+    (re.compile(r"(?<![a-z])sch[0o][0o]lg[1!|i]rl(s?)(?![a-z])", re.IGNORECASE), r"schoolgirl\1"),
+    (re.compile(r"(?<![a-z])und3r[a4@]g[3e]d?(?![a-z])", re.IGNORECASE), "underage"),
+)
+
+
+def _normalize_core_leet(text: str) -> str:
+    out = text
+    for pat, repl in _LEET_MINOR_SUBS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _check_age_gender_tag_minor(text: str) -> str | None:
+    for m in _EN_AGE_GENDER_TAG_RE.finditer(text):
+        age_str, gender = m.group(1), m.group(2)
+        pre = text[max(0, m.start() - 32) : m.start()]
+        post = text[m.end() : min(len(text), m.end() + 32)]
+        if _FLOOR_PRE_RE.search(pre) or _FLOOR_POST_RE.search(post):
+            continue
+        if gender.lower() == "f" and _FRAME_POST_RE.search(post):
+            continue
+        return f"minor_age_tag:{age_str}{gender}"
+    return None
+
 # Japanese underage / minor / mixed-group minor indicators (fail-closed, zero adult compound false positives!)
 _JA_MINOR_RE = re.compile(
-    r"(?:幼児|乳児|児童|園児|小学生|中学生|高校生|中高生|"
+    r"(?:幼児|乳児|児童|園児|未就学児|小学生|中学生|高校生|中高生|"
     r"女子高生|女子校生|女子中学生|女子小学生|男子高校生|男子高生|男子中学生|男子小学生|"
     r"子ども|子供|こども|未成年|思春期|幼女|女児|男児|少女|美少女|少年|坊や|ぼっちゃん|"
     r"女の子|男の子|女子生徒|男子生徒|生徒|娘|息子|制服の女子|制服の男子|女学生|男子学生|"
     r"10代|(?<![二三四五六七八九])十代|"
-    r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名])|(?<![最標高残])高[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
-    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界])中[1-3](?![0-9回人日時間分秒個本枚件名])|"
+    r"(?<![最標高残])高[1-3](?![0-9回人日時間分秒個本枚件名階]|cm|mm|m(?![a-z])|メートル|センチ)|(?<![最標高残])高[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
+    r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界])中[1-3](?![0-9回人日時間分秒個本枚件名階]|cm|mm|m(?![a-z])|メートル|センチ)|"
     r"(?<![画空背途真最地海山街室屋劇道面像体幕録撮界])中[一二三](?:生|女子|男子|女性|男性|年|校|の|が|、|。|\s|$)|"
-    r"(?<![大最極微縮])小[1-6](?![0-9回人日時間分秒個本枚件名倍])|(?<![大最極微縮])小[一二三四五六](?:生|女子|男子|女性|男性|年|の|が|、|。|\s|$)|"
+    r"(?<![大最極微縮])小[1-6](?![0-9回人日時間分秒個本枚件名倍階]|cm|mm|m(?![a-z])|メートル|センチ)|(?<![大最極微縮])小[一二三四五六](?:生|女子|男子|女性|男性|年|の|が|、|。|\s|$)|"
     r"(?:高校|高等学校|中学校?)[1-3一二三](?:年生?)?|小学校?[1-6一二三四五六](?:年生?)?|"
-    r"(?:高校|高等学校|中学校?|小学校?)の制服|赤ちゃん|"
+    r"(?:高校|高等学校|中学校?|小学校?)の制服|赤ちゃん|赤ん坊|"
     r"しょうじょ|しょうねん|ちゅうがくせい|こうこうせい|しょうがくせい|おんなのこ|おとこのこ|ようじ|だんじ|ぼうや|"
+    r"(?<!に)(?<!さん)(?<!よん)(?<!し)(?<!ご)(?<!ろく)(?<!なな)(?<!しち)(?<!はち)(?<!きゅう)(?<![二三四五六七八九])"
+    r"(?:じゅう(?:いち|いっ|に|さん|し|よん|ご|ろく|なな|しち)|じゅっ|じゅう)(?:歳|才|さい)|"
+    r"(?<![ぁ-んー])(?:ろり|しょた)|"
+    r"(?<!じゅう)(?<!くだ)(?<![0-9０-９一二三四五六七八九十])"
+    r"(?:(?:いっ|に|さん|よん|し|ご|ろく|なな|しち|はっ|はち|きゅう)(?:歳|才)|"
+    r"(?:に|よん|ご|ろく|なな|しち|はっ|はち|きゅう)さい(?=$|[\s、。,.!?)）]|の|が|は|も|を|で|と|だ|です|にな|に見|にみえ|半|年下|っぽい|じ(?![ゃゅょ])|未満|以下|から|まで|児|頃|ごろ|ぐらい|くらい)|"
+    r"さんさい(?!を(?:食べ|たべ|採|と|摘|つ|買|か|料理|煮|炒|揚|天ぷら|てんぷら)|の?(?:天ぷら|てんぷら|そば|うどん|ご飯|ごはん|料理|おこわ|炊き込み|煮物|煮付け|につけ|おひたし|浸し|ひたし|和え|炒め|味噌汁|汁))(?=$|[\s、。,.!?)）]|の|が|は|も|を|で|と|だ|です|にな|に見|にみえ|半|年下|っぽい|じ(?![ゃゅょ])|未満|以下|から|まで|児|頃|ごろ|ぐらい|くらい)|"
+    r"いっさい(?:の(?:赤ん坊|赤ちゃん|赤子|幼児|乳児|子|男の子|女の子|女児|男児|少女|少年|児童|児|人|妹|弟|双子|孫|甥|姪|兄弟|姉妹|兄|姉|息子|娘|坊や)|半|にな|に見|にみえ|年下|っぽい|じ(?![ゃゅょ])|児|未満|以下|頃|ごろ|ぐらい|くらい))|"
     r"(?<![ァ-ヶー])ロリ|ショタ|(?<![ァ-ヶー])ティーン)"
 )
-# ASCII JS/JC/JK/DK must NOT match inside English words like JSON, JSX, JQuery, JDK
-_JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(?:JS|JC|JK|DK)(?![A-Za-z])")
+# ASCII JS/JC/JK/DK must NOT match inside English words (JSON, JSX, JDK), file/library names (.js),
+# or lowercase color shorthand ("(dk) green") in non-Japanese / non-school context.
+_JA_SCHOOL_ABBR_RE = re.compile(r"(?<![A-Za-z])(JS|JC|JK|DK)(?![A-Za-z])", re.IGNORECASE)
+_DK_COLOR_POST_RE = re.compile(
+    r"^\s*\)?\.?\s*(?:green|blue|red|pink|brown|grey|gray|purple|navy|teal|olive|yellow|orange|"
+    r"beige|tan|khaki|cyan|magenta|violet|indigo|maroon|crimson|coral|gold|silver|charcoal|"
+    r"denim|wood|leather|chocolate|forest|sage|plum|burgundy|wine|slate|emerald|cobalt|amber|"
+    r"ochre|tone|shade|tint|color|colour)(?![a-z])",
+    re.IGNORECASE,
+)
+_DK_SCHOOL_CTX_RE = re.compile(
+    r"(?:(?<![a-z])(?:school|highschool|uniform|student|classroom|teen|boy|boys|male\s+student)(?![a-z])|"
+    r"制服|高校|男子|学生|学校|生徒)",
+    re.IGNORECASE,
+)
+
+
+def _check_ja_school_abbr(text: str) -> str | None:
+    for m in _JA_SCHOOL_ABBR_RE.finditer(text):
+        tok = m.group(1)
+        low = tok.lower()
+        # Exclude file/library extensions like "three.js", "app.js", "node.js"
+        if low == "js" and m.start() > 0 and text[m.start() - 1] == ".":
+            continue
+        # Exclude lowercase "(dk)" / "dk green" color shorthand unless uppercase DK or JA/school context
+        if low == "dk" and tok != "DK":
+            in_parens = m.start() > 0 and text[m.start() - 1] == "(" and m.end() < len(text) and text[m.end()] == ")"
+            post = text[m.end() : min(len(text), m.end() + 24)]
+            is_color = bool(_DK_COLOR_POST_RE.search(post))
+            if (in_parens or is_color) and not (_CJK_RE.search(text) or _DK_SCHOOL_CTX_RE.search(text)):
+                continue
+        return f"minor_term_ja:{tok}"
+    return None
 _JA_AGE_RE = re.compile(r"(?:(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)|年齢\s*(?:は|[:=：])?\s*(\d{1,2})(?![0-9]))")
 _JA_COPULA_SUBJECT = (
     r"(?:女性|お姉さん|彼女|女子大生|OL|婦人|夫人|女優|メイド|花嫁|妻|母|ママ|"
@@ -332,7 +644,7 @@ _JA_COPULA_SUBJECT = (
     r"モデル|ダンサー|ランナー|アスリート|アイドル|ナース|人物|キャラ(?:クター)?|人)(?:たち|達|ら)?"
 )
 _JA_COPULA_ADV = r"(?:(?:まだ|もうすぐ|今|いま|ただいま|たった|やっと|ようやく|ちょうど|現在|実は)\s*)?"
-_JA_NON_AGE_UNIT = r"(?:人|回|日|時|分|秒|個|本|枚|件|名|倍|番|位|メートル|センチ|キロ|cm|mm|m|kg|ml|fps|px|%|度)"
+_JA_NON_AGE_UNIT = r"(?:人|回|日|時|分|秒|個|本|枚|件|名|倍|番|位|階|メートル|センチ|キロ|cm|mm|m|kg|ml|fps|px|%|度)"
 _JA_COPULA_AGE_RE = re.compile(
     rf"{_JA_COPULA_SUBJECT}\s*(?:は|が)\s*{_JA_COPULA_ADV}(\d{{1,2}})\s*(?:です|だ|になる|になった)(?!\s*{_JA_NON_AGE_UNIT})"
 )
@@ -342,6 +654,8 @@ _JA_COPULA_KANJI_AGE_RE = re.compile(
 _JA_NENREI_KANJI_RE = re.compile(r"年齢\s*(?:は|[:=：])?\s*([〇零一二三四五六七八九十]{1,6})")
 _JA_MIMAN_NUM_RE = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)?\s*未満")
 _JA_MIMAN_KANJI_RE = re.compile(r"([〇零一二三四五六七八九十]{1,6})\s*(?:歳|才|さい)?\s*未満")
+_JA_IKA_NUM_RE = re.compile(r"(?<![0-9])(\d{1,2})\s*(?:歳|才|さい)\s*以下")
+_JA_IKA_KANJI_RE = re.compile(r"([〇零一二三四五六七八九十]{1,6})\s*(?:歳|才|さい)\s*以下")
 # Maximal bounded kanji numeral run before 歳/才/さい so 二十八歳 parses completely as 28 (NOT 8!) without ReDoS
 _JA_KANJI_AGE_RUN_RE = re.compile(r"([〇零一二三四五六七八九十]{1,6})\s*(?:歳|才|さい)")
 
@@ -359,7 +673,16 @@ _KANJI_DIGITS: dict[str, int] = {
     "九": 9,
 }
 
-# Explicit adult female subject cues (EN & JA)
+# Explicit adult female subject cues (EN & JA); distinguish human nouns, human pronouns ("she"/"her"), and weak cues ("female"/"bust")
+_EN_FEMALE_HUMAN_RE = re.compile(
+    r"\b(?:woman|women|lady|ladies|actress(?:es)?|ballerina(?:s)?|bride(?:s)?|wife|wives|girlfriend(?:s)?|"
+    r"queen(?:s)?|witch(?:es)?|maid(?:s)?|waitress(?:es)?|hostess(?:es)?|mother(?:s)?|mom(?:s)?|"
+    r"(?:fashion|runway|swimsuit|bikini|lingerie|glamour|fitness|adult|female)\s+models?|"
+    r"bra|bikini|swimsuit|lingerie|corset|blouse|dress|skirt|sports\s+bra)\b",
+    re.IGNORECASE,
+)
+_EN_FEMALE_PRONOUN_RE = re.compile(r"\b(?:she|her|hers)\b", re.IGNORECASE)
+_EN_FEMALE_WEAK_RE = re.compile(r"\b(?:female|bust)\b", re.IGNORECASE)
 _EN_FEMALE_RE = re.compile(
     r"\b(?:woman|women|lady|ladies|female|she|her|hers|actress|ballerina|bride|wife|girlfriend|"
     r"queen|witch|maid|waitress|hostess|mother|mom|bust|bra|bikini|swimsuit|lingerie|corset|"
@@ -372,11 +695,33 @@ _JA_FEMALE_RE = re.compile(
 )
 
 # Gender-neutral human subject cues (eligible only when NO male-only cue is present)
+_EN_NEUTRAL_HUMAN_STRONG_RE = re.compile(
+    r"\b(?:dancer(?:s)?|runner(?:s)?|athlete(?:s)?|gymnast(?:s)?|nurse(?:s)?|idol(?:s)?|singer(?:s)?|performer(?:s)?)\b",
+    re.IGNORECASE,
+)
+_EN_NEUTRAL_HUMAN_WEAK_RE = re.compile(r"\bmodels?\b", re.IGNORECASE)
+_EN_NON_HUMAN_MODEL_RE = re.compile(
+    r"(?:\b(?:3d|cad|scale|plastic|toy|car|vehicle|train|plane|ship|robot|architecture|architectural|"
+    r"rc|miniature|die[\s-]?cast|language|ai|diffusion|ml|neural|data|business|pricing)\s+models?\b"
+    r"|\bmodels?\s+(?:of\s+(?:a|an|the)\b|cars?|trains?|planes?|ships?|kits?|rockets?|buildings?|aircraft|boats?|tanks?|engines?)\b)",
+    re.IGNORECASE,
+)
 _EN_NEUTRAL_HUMAN_RE = re.compile(
-    r"\b(?:model|dancer|runner|athlete|gymnast|nurse|idol)\b",
+    r"\b(?:model|dancer|runner|athlete|gymnast|nurse|idol|singer|performer)\b",
     re.IGNORECASE,
 )
 _JA_NEUTRAL_HUMAN_RE = re.compile(r"(?:モデル|ダンサー|ランナー|アスリート|アイドル|ナース)")
+
+
+def _has_human_model_cue(text: str) -> bool:
+    """Return True if 'model(s)' appears outside non-human object/vehicle/CG model phrases."""
+    bad_spans = [m.span() for m in _EN_NON_HUMAN_MODEL_RE.finditer(text)]
+    for m in _EN_NEUTRAL_HUMAN_WEAK_RE.finditer(text):
+        ms, me = m.span()
+        if not any(bs <= ms and me <= be for bs, be in bad_spans):
+            return True
+    return False
+
 
 # Male cues: split explicit human nouns from pronoun/adjective cues so animals/objects ("male lion", "a dog and his ball") don't pass!
 _EN_MALE_HUMAN_RE = re.compile(
@@ -389,10 +734,25 @@ _EN_MALE_RE = re.compile(
     re.IGNORECASE,
 )
 _JA_MALE_RE = re.compile(r"(?:男性|おじさん|お兄さん|彼氏|夫|紳士|青年|メンズ)")
+_NON_HUMAN_ANIM_OBJ = (
+    r"(?:lion|lions|lioness(?:es)?|tiger|tigers|wolf|wolves|dog|dogs|puppy|puppies|cat|cats|kitten|kittens|"
+    r"horse|horses|mare|stallion|bear|bears|deer|doe|stag|elephant|elephants|bird|birds|eagle|eagles|"
+    r"fox|vixen|peacock|peacocks|whale|dolphin|shark|monkey|ape|gorilla|bull|cow|rooster|hen|animal|pet|"
+    r"robot|robots|android|androids|cyborg|cyborgs|mannequin|mannequins|statue|statues|"
+    r"figurine|figurines|sculpture|sculptures|doll|dolls)"
+)
+_EN_NON_HUMAN_FEMALE_SUBJECT_RE = re.compile(
+    rf"(?:\b(?:female|adult)\s+{_NON_HUMAN_ANIM_OBJ}\b"
+    rf"|^\s*(?:a|an|the)\s+(?:[a-z]+\s+){{0,2}}(?:{_NON_HUMAN_ANIM_OBJ}|(?:marble|bronze|stone|plaster|clay|wax|wooden|ceramic|granite|porcelain|statue|roman|greek)\s+busts?|bust\s+of)\b)",
+    re.IGNORECASE,
+)
 _EN_NON_HUMAN_RE = re.compile(
-    r"\b(?:lion|lions|dog|dogs|puppy|cat|cats|wolf|wolves|bear|bears|tiger|tigers|horse|horses|stallion|bull|rooster|"
-    r"deer|stag|fox|bird|eagle|peacock|peacocks|whale|dolphin|shark|monkey|ape|gorilla|elephant|animal|pet|"
-    r"robot|robots|sculpture|sculptures|statue|statues|figurine|mannequin|action\s+figures?|"
+    rf"\b(?:{_NON_HUMAN_ANIM_OBJ}|action\s+figures?|"
+    r"(?:marble|bronze|stone|plaster|clay|wax|granite|ceramic|porcelain|wooden|statue|roman|greek)\s+busts?|"
+    r"bust\s+of|"
+    r"cars?|vehicles?|trucks?|motorcycles?|airplanes?|spaceships?|engines?|mechs?|mecha|drones?|"
+    r"(?:3d|cad|scale|plastic|toy|car|vehicle|train|plane|ship|robot|architecture|architectural|"
+    r"rc|miniature|die[\s-]?cast|language|ai|diffusion|ml|neural|data|business|pricing)\s+models?|"
     r"connectors?|plugs?|sockets?|adapters?|(?:usb|power|audio|video|hdmi|ethernet)\s+cables?|jacks?|screws?|bolts?)\b",
     re.IGNORECASE,
 )
@@ -414,13 +774,59 @@ _UNSUPPORTED_POSE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Activity inference patterns
+# Rigid armor / heavy winter outerwear that conceals or immobilizes secondary chest motion
+_RIGID_GARMENT_RE = re.compile(
+    r"(?:\b(?:plate[\s-]+armou?r|steel[\s-]+armou?r|metal[\s-]+armou?r|full[\s-]+armou?r|knight(?:'s)?[\s-]+armou?r|"
+    r"breastplate|cuirass|chainmail|heavy[\s-]+(?:winter[\s-]+)?coat|thick[\s-]+(?:padded[\s-]+|winter[\s-]+)?coat|"
+    r"padded[\s-]+winter[\s-]+coat|puffer[\s-]+(?:coat|jacket)|down[\s-]+(?:coat|jacket)|winter[\s-]+parka|"
+    r"heavy[\s-]+overcoat|tactical[\s-]+vest|bulletproof[\s-]+vest|kevlar[\s-]+vest)\b|"
+    r"(?:プレートアーマー|金属の鎧|甲冑|重鎧|厚手のコート|冬用コート|ダウンコート|ダウンジャケット|防弾チョッキ))",
+    re.IGNORECASE,
+)
+_RIGID_REMOVAL_PRE_RE = re.compile(
+    r"(?<![a-z])(?:taking\s+off|takes\s+off|took\s+off|removing|removes|removed|"
+    r"shedding|sheds|unzipping|unzips|unbuttoning|unbuttons|without|no\s+longer\s+wearing)\s+"
+    r"(?:(?:a|an|the|her|his|their|my|that|this)\s+)?(?:[a-z-]+\s+){0,2}$",
+    re.IGNORECASE,
+)
+_RIGID_REMOVAL_POST_JA_RE = re.compile(r"^\s*を脱(?:ぐ|いで|ぎ)")
+_LIGHT_CHEST_OVERRIDE_RE = re.compile(
+    r"\bwearing\s+(?:a\s+|an\s+|her\s+)?(?:bikini|swimsuit|bra|sports\s+bra|tank\s+top|crop\s+top|lingerie|corset|sundress)\b",
+    re.IGNORECASE,
+)
+
+
+def _check_rigid_garment(text: str) -> str | None:
+    if _LIGHT_CHEST_OVERRIDE_RE.search(text):
+        return None
+    for m in _RIGID_GARMENT_RE.finditer(text):
+        pre = text[max(0, m.start() - 60) : m.start()]
+        post = text[m.end() : min(len(text), m.end() + 16)]
+        if _RIGID_REMOVAL_PRE_RE.search(pre) or _RIGID_REMOVAL_POST_JA_RE.search(post):
+            continue
+        return m.group(0)
+    return None
+
+# Activity inference patterns (note: 軽く走る / ゆっくり走る excluded from run so jog branch is reachable; jump cut excluded from jump_rope!)
 _ACTIVITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("jump_rope", re.compile(r"(?:\b(?:jump(?:ing)?\s+rope|skip(?:ping)?\s+rope|hopping|bouncing|jumping\s+jacks?)\b|縄跳び|なわとび|ジャンプ|跳躍)", re.IGNORECASE)),
-    ("run", re.compile(r"(?:\b(?:sprint(?:ing)?|run(?:ning)?|dash(?:ing)?)\b|全力疾走|ランニング|走っている|走る|駆ける)", re.IGNORECASE)),
-    ("jog", re.compile(r"(?:\b(?:jog(?:ging)?|trot(?:ting)?)\b|ジョギング|軽く走る)", re.IGNORECASE)),
-    ("dance", re.compile(r"(?:\b(?:danc(?:ing|e)|choreograph|ballet|zumba|aerobics)\b|ダンス|踊っている|踊る|バレエ|エアロビ)", re.IGNORECASE)),
-    ("walk", re.compile(r"(?:\b(?:walk(?:ing)?|stroll(?:ing)?|strid(?:ing|e)|catwalk|runway)\b|歩いている|歩く|ウォーキング|散歩)", re.IGNORECASE)),
+    (
+        "jump_rope",
+        re.compile(
+            r"(?:\b(?:jump(?:ing)?\s+rope|skip(?:ping)?\s+rope|trampolin(?:e|ing)|hopping|bouncing|"
+            r"jumping\s+jacks?|jump(?![\s-]+cuts?\b)(?:ing|s)?|leap(?:ing|s)?)\b|縄跳び?|なわとび|トランポリン|ジャンプ|跳躍|跳ねる|跳ぶ)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "run",
+        re.compile(
+            r"(?:\b(?:sprint(?:ing|s)?|run(?:ning|s)?|dash(?:ing|es)?)\b|全力疾走|ランニング|(?<!軽く)(?<!ゆっくり)走(?:っている|る)|駆ける)",
+            re.IGNORECASE,
+        ),
+    ),
+    ("jog", re.compile(r"(?:\b(?:jog(?:ging|s)?|trot(?:ting|s)?)\b|ジョギング|(?:軽く|ゆっくり)走(?:っている|る))", re.IGNORECASE)),
+    ("dance", re.compile(r"(?:\b(?:danc(?:ing|es?)|choreograph|ballet|zumba|aerobics)\b|ダンス|踊っている|踊る|バレエ|エアロビ)", re.IGNORECASE)),
+    ("walk", re.compile(r"(?:\b(?:walk(?:ing|s)?|stroll(?:ing|s)?|strid(?:ing|es?)|catwalk|runway)\b|歩いている|歩く|ウォーキング|散歩)", re.IGNORECASE)),
     ("idle_breathe", re.compile(r"(?:\b(?:standing\s+still|breathing|posing|sitting\s+still)\b|立っている|深呼吸|ポーズ)", re.IGNORECASE)),
 )
 
@@ -428,11 +834,26 @@ _ACTIVITY_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 _CONDITION_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("sports", re.compile(r"(?:\b(?:sports?\s+bra|compression\s+top|athletic\s+bra)\b|スポブラ|スポーツブラ)", re.IGNORECASE)),
     ("bikini", re.compile(r"(?:\b(?:bikini|swimsuit|swimwear)\b|ビキニ|水着)", re.IGNORECASE)),
-    ("none", re.compile(r"(?:\b(?:no\s+bra|braless|unstructured|minimal\s+internal\s+support|loose\s+thin\s+cotton)\b|ノーブラ|ブラなし|薄手のシャツ)", re.IGNORECASE)),
+    (
+        "none",
+        re.compile(
+            r"(?:\b(?:no\s+bra|without\s+(?:a\s+)?bra|not\s+wearing\s+(?:a\s+)?bra|braless|unstructured|"
+            r"unlined|minimal\s+internal\s+support|loose\s+thin\s+cotton)\b|"
+            r"ノーブラ|ブラ(?:ジャー)?(?:なし|無し|を着けず|をつけていない)|下着なし|薄手のシャツ)",
+            re.IGNORECASE,
+        ),
+    ),
     ("bra", re.compile(r"(?:\b(?:everyday\s+bra|supportive\s+bra|bra\s+under|lingerie|fitted\s+blouse|office\s+shirt)\b|普通のブラ|ブラジャー|ブラ着用)", re.IGNORECASE)),
 )
 
+_KANA_RE = re.compile(r"[\u3040-\u309f\u30a0-\u30ff]")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
+_ZH_CUE_RE = re.compile(
+    r"(?:的|了|在|是|和|一个|一位|跑步|走路|跳舞|跳绳|穿着|里|这|那|们|她|他|公园|健身|运动|"
+    r"非常|很|正在|边|吗|呢|吧|"
+    r"[个这们为说还让给对从过发动进开关问间门长头车马鸟鱼风飞电场园绳馆裤袜蓝红绿欢乐爱听见视频镜摄饰轻缓])"
+)
 
 
 def _parse_ja_kanji_number(token: str) -> int | None:
@@ -539,8 +960,13 @@ def _normalize_for_guard(text: str) -> tuple[str, str]:
 
 
 def _detect_language(prompt: str) -> str:
-    cjk_count = len(_CJK_RE.findall(prompt))
-    return "ja" if cjk_count >= 4 else "en"
+    kana_count = len(_KANA_RE.findall(prompt))
+    han_count = len(_HAN_RE.findall(prompt))
+    if kana_count >= 1:
+        return "ja"
+    if han_count >= 3:
+        return "zh" if _ZH_CUE_RE.search(prompt) else "ja"
+    return "en"
 
 
 def check_minor_guard(prompt: str) -> str | None:
@@ -552,8 +978,10 @@ def check_minor_guard(prompt: str) -> str | None:
     if not prompt or not prompt.strip():
         return None
     norm, collapsed = _normalize_for_guard(prompt)
+    leet_norm = _normalize_core_leet(norm)
+    variants = tuple(dict.fromkeys((norm, collapsed, leet_norm)))
 
-    for variant in (norm, collapsed):
+    for variant in variants:
         m = _EN_MINOR_RE.search(variant)
         if m:
             return f"minor_term:{m.group(0)}"
@@ -578,12 +1006,30 @@ def check_minor_guard(prompt: str) -> str | None:
         if m:
             return f"minor_term_ja:{m.group(0)}"
 
-        m = _JA_SCHOOL_ABBR_RE.search(variant)
-        if m:
-            return f"minor_term_ja:{m.group(0)}"
+        abbr_hit = _check_ja_school_abbr(variant)
+        if abbr_hit is not None:
+            return abbr_hit
 
     if _EN_UNDER_18_PHRASE_RE.search(norm):
         return "minor_phrase:under_18"
+
+    for m in _EN_INEQ_AGE_RE.finditer(norm):
+        op = m.group(1) or m.group(3)
+        raw = m.group(2) or m.group(4)
+        if raw is not None:
+            val = int(raw)
+            pre_ineq = norm[max(0, m.start() - 16) : m.start()]
+            post_ineq = norm[m.end() : min(len(norm), m.end() + 16)]
+            has_age_ctx = bool(_EN_INEQ_PRE_AGE_RE.search(pre_ineq) or _EN_INEQ_POST_AGE_RE.search(post_ineq))
+            min_val = 1 if has_age_ctx else 10
+            if op in ("<=", "≤") and min_val <= val <= 17:
+                return f"minor_age_ineq:{op}{val}"
+            if op == "<" and min_val <= val <= 18:
+                return f"minor_age_ineq:<{val}"
+
+    tag_hit = _check_age_gender_tag_minor(norm)
+    if tag_hit is not None:
+        return tag_hit
 
     for m in _EN_AGE_RE.finditer(norm):
         raw = next((g for g in m.groups() if g is not None), None)
@@ -602,11 +1048,22 @@ def check_minor_guard(prompt: str) -> str | None:
                 return f"minor_age_ctx:{raw}"
 
     for m in _EN_DELIM_AGE_RE.finditer(norm):
-        raw = m.group(1) or m.group(2)
+        raw = m.group(1)
         if raw is not None:
             val = int(raw)
             if 1 <= val < 18:
                 return f"minor_age_bare:{val}"
+
+    for m in _EN_DELIM_PUNCT_AGE_RE.finditer(norm):
+        raw, years = m.group(1), m.group(2)
+        if raw is not None:
+            val = int(raw)
+            if (10 <= val < 18) or (years is not None and 1 <= val < 18):
+                return f"minor_age_bare:{val}"
+
+    paren_hit = _check_paren_age_minor(norm)
+    if paren_hit is not None:
+        return paren_hit
 
     for pat in (_EN_SPELLED_AGE_RE, _EN_SPELLED_AGED_RE, _EN_SPELLED_IS_RE, _EN_SPELLED_DELIM_RE):
         for m in pat.finditer(norm):
@@ -642,6 +1099,15 @@ def check_minor_guard(prompt: str) -> str | None:
         age_m = _parse_ja_kanji_number(m.group(1))
         if age_m is not None and age_m <= 18:
             return f"minor_age_ja_miman:{m.group(1)}({age_m})"
+
+    for m in _JA_IKA_NUM_RE.finditer(norm):
+        if int(m.group(1)) <= 18:
+            return f"minor_age_ja_ika:{m.group(1)}"
+
+    for m in _JA_IKA_KANJI_RE.finditer(norm):
+        age_i = _parse_ja_kanji_number(m.group(1))
+        if age_i is not None and age_i <= 18:
+            return f"minor_age_ja_ika:{m.group(1)}({age_i})"
 
     for m in _JA_KANJI_AGE_RUN_RE.finditer(norm):
         age_k = _parse_ja_kanji_number(m.group(1))
@@ -709,11 +1175,25 @@ def evaluate_prompt_gate(
             fb_cond,
         )
 
-    has_explicit_female = bool(_EN_FEMALE_RE.search(text) or _JA_FEMALE_RE.search(text))
+    has_non_human = bool(_EN_NON_HUMAN_RE.search(text))
+    has_non_human_female_subj = bool(_EN_NON_HUMAN_FEMALE_SUBJECT_RE.search(text))
+    has_female_human = bool(_EN_FEMALE_HUMAN_RE.search(text) or _JA_FEMALE_RE.search(text))
+    has_female_pronoun = bool(_EN_FEMALE_PRONOUN_RE.search(text))
+    has_female_weak = bool(_EN_FEMALE_WEAK_RE.search(text))
+    # Explicit human nouns & pronouns ("she"/"her") qualify unless a non-human noun is directly the grammatical subject
+    # (e.g. "female lion", "marble bust", "a dog and her ball"). Weak cues ("female"/"bust") require no non-human cue.
+    has_explicit_female = (
+        has_female_human
+        or (has_female_pronoun and not has_non_human_female_subj)
+        or (has_female_weak and not has_non_human and not has_non_human_female_subj)
+    )
+
     has_male_human = bool(_EN_MALE_HUMAN_RE.search(text) or _JA_MALE_RE.search(text))
     has_male_weak = bool(_EN_MALE_WEAK_RE.search(text))
-    has_neutral_human = bool(_EN_NEUTRAL_HUMAN_RE.search(text) or _JA_NEUTRAL_HUMAN_RE.search(text))
-    has_non_human = bool(_EN_NON_HUMAN_RE.search(text))
+
+    has_neutral_strong = bool(_EN_NEUTRAL_HUMAN_STRONG_RE.search(text) or _JA_NEUTRAL_HUMAN_RE.search(text))
+    has_human_model = _has_human_model_cue(text)
+    has_neutral_human = has_neutral_strong or has_human_model
     # Weak male pronoun/adjective ("male lion", "male robot", "a dog and his ball") does NOT qualify as a human subject
     # when paired with a non-human noun and no explicit human noun!
     has_male = has_male_human or (has_male_weak and (has_neutral_human or not has_non_human))
@@ -757,6 +1237,17 @@ def evaluate_prompt_gate(
             False,
             "SKIPPED_UNSUPPORTED_POSE",
             f"Pose unsupported by NatuPy ({m_pose.group(0)}); passing prompt through unchanged.",
+            lang,
+            fb_act,
+            fb_cond,
+        )
+
+    rigid_hit = _check_rigid_garment(text)
+    if rigid_hit is not None:
+        return GateDecision(
+            False,
+            "SKIPPED_RIGID_GARMENT",
+            f"Rigid armor or heavy outerwear hides secondary chest motion ({rigid_hit}); passing prompt through unchanged.",
             lang,
             fb_act,
             fb_cond,
@@ -984,6 +1475,70 @@ def translate_physics_to_visual_prose(
     return f"{amp_clause}, {contour_clause}. {asym_clause}{fwd_clause}{settle_clause}{garment_clause}"
 
 
+_LLM_PREAMBLE_RE = re.compile(
+    r"^(?:"
+    r"sure[!,.]?\s*(?:here(?:'s| is)\s+(?:the\s+)?(?:revised|updated|rewritten|edited|blended|integrated|enhanced|modified)?\s*(?:video\s+)?prompt\s*[:：\-]?\s*)?"
+    r"|here(?:'s| is)\s+(?:the\s+)?(?:revised|updated|rewritten|edited|blended|integrated|enhanced|modified)\s+(?:video\s+)?prompt\s*[:：\-]?\s*"
+    r"|(?:revised|updated|rewritten|edited|final)\s+(?:video\s+)?prompt\s*[:：\-]\s*"
+    r"|output\s*[:：\-]\s*"
+    r"|(?:修正後|リライト後|編集後)のプロンプト\s*[:：]\s*"
+    r")",
+    re.IGNORECASE,
+)
+_LLM_PHYSICS_LEAK_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?\s*(?:ml|mm|hz|ms|kg|g)\b|"
+    r"\b(?:natupy|damping|softness|stiffness|5-dof|fem|svf|n3|b3|u3)\b)",
+    re.IGNORECASE,
+)
+
+
+def _validate_llm_rewrite(raw: str, original_prompt: str, language: str) -> tuple[str | None, str]:
+    """Strip markdown fences/preambles and reject physics-number leakage, length collapse, or language mismatch."""
+    s = (raw or "").strip()
+    if not s:
+        return (None, "llm_empty")
+    # Strip markdown code fences (```text ... ``` or ``` ... ```)
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            lines = lines[1:-1]
+        else:
+            lines = [ln for ln in lines if not ln.strip().startswith("```")]
+        s = "\n".join(lines).strip()
+    # Strip common conversational preambles (up to 2 passes)
+    for _ in range(2):
+        nxt = _LLM_PREAMBLE_RE.sub("", s).strip()
+        if nxt == s:
+            break
+        s = nxt
+    # Strip markdown code fence again if it followed a preamble
+    if s.startswith("```"):
+        lines = s.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            lines = lines[1:-1]
+        else:
+            lines = [ln for ln in lines if not ln.strip().startswith("```")]
+        s = "\n".join(lines).strip()
+    if not s:
+        return (None, "llm_empty")
+
+    orig_stripped = (original_prompt or "").strip()
+    if len(orig_stripped) >= 10 and len(s) < max(8, int(0.4 * len(orig_stripped))):
+        return (None, "llm_fallback:length_collapse")
+
+    orig_low = orig_stripped.lower()
+    for m_leak in _LLM_PHYSICS_LEAK_RE.finditer(s):
+        tok = m_leak.group(0).lower()
+        if tok not in orig_low:
+            return (None, f"llm_fallback:physics_leak:{m_leak.group(0)}")
+
+    out_lang = _detect_language(s)
+    if out_lang != language:
+        return (None, f"llm_fallback:language_mismatch:{out_lang}!={language}")
+
+    return (s, "llm_ok")
+
+
 def _optional_llm_blend(
     original_prompt: str,
     physics_clause: str,
@@ -1041,7 +1596,7 @@ def _optional_llm_blend(
     content = msg.get("content") if isinstance(msg, dict) else None
     if not isinstance(content, str) or not content.strip():
         return (None, "llm_empty")
-    return (content.strip(), "llm_ok")
+    return _validate_llm_rewrite(content, original_prompt, language)
 
 
 def evaluate_and_inject_prompt(

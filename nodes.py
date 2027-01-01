@@ -1,8 +1,9 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.0 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.1 (7 nodes)."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 from typing import Any
 
@@ -68,12 +69,48 @@ try:
 except ImportError:
     torch = None  # Allows CPU-only unit tests without torch
 
+try:
+    import comfy.model_management as _comfy_mm  # type: ignore
+    import comfy.utils as _comfy_utils  # type: ignore
+except ImportError:
+    _comfy_mm = None
+    _comfy_utils = None
+
 _BG_LOCK_CHOICES: tuple[str, ...] = tuple(
     dict.fromkeys(("auto", "external_only", "strict_interior", "off", *BG_LOCK_MODES))
 )
 
 # Sentinel distinguishing an UNCONNECTED optional lazy input from a LINKED pending input (None)
 _UNCONNECTED = object()
+
+
+def _check_comfy_interrupt() -> None:
+    """Honor ComfyUI cancel/interrupt requests when running inside ComfyUI (no-op standalone)."""
+    if _comfy_mm is not None:
+        fn = getattr(_comfy_mm, "throw_exception_if_processing_interrupted", None)
+        if callable(fn):
+            fn()
+
+
+class _OptionalProgressBar:
+    """Guarded wrapper around comfy.utils.ProgressBar (silent no-op outside ComfyUI)."""
+
+    def __init__(self, total: int) -> None:
+        self._pbar = None
+        if _comfy_utils is not None and total > 0:
+            cls = getattr(_comfy_utils, "ProgressBar", None)
+            if cls is not None:
+                try:
+                    self._pbar = cls(int(total))
+                except Exception:
+                    self._pbar = None
+
+    def update(self, value: int = 1) -> None:
+        if self._pbar is not None:
+            try:
+                self._pbar.update(int(value))
+            except Exception:
+                pass
 
 
 def _images_to_numpy(images: Any) -> np.ndarray:
@@ -85,17 +122,71 @@ def _images_to_numpy(images: Any) -> np.ndarray:
         arr = arr[None, ...]
     if arr.ndim != 4 or arr.shape[-1] < 3:
         raise ValueError(f"Expected ComfyUI IMAGE tensor (B, H, W, 3), got shape {arr.shape}.")
-    return np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32, copy=False)
+    return np.clip(arr[..., :3], np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+
+
+def _images_to_u8_numpy(images: Any) -> np.ndarray:
+    """Convert ComfyUI IMAGE tensor or ndarray to contiguous uint8 RGB (B, H, W, 3) with minimal peak RAM."""
+    if torch is not None and isinstance(images, torch.Tensor):
+        t = images.detach()
+        if t.ndim == 3:
+            t = t.unsqueeze(0)
+        if t.ndim != 4 or int(t.shape[-1]) < 3:
+            raise ValueError(f"Expected ComfyUI IMAGE tensor (B, H, W, 3), got shape {tuple(t.shape)}.")
+        b, h, w = int(t.shape[0]), int(t.shape[1]), int(t.shape[2])
+        if t.dtype == torch.uint8:
+            arr_u8 = t[..., :3].to("cpu").numpy()
+            return np.array(arr_u8, dtype=np.uint8, copy=True, order="C")
+        out_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
+        if b == 0 or h == 0 or w == 0:
+            return out_u8
+        scratch = np.empty((h, w, 3), dtype=np.float32)
+        for i in range(b):
+            f_np = t[i, ..., :3].to("cpu", dtype=torch.float32).numpy()
+            np.clip(f_np, np.float32(0.0), np.float32(1.0), out=scratch)
+            if not math.isfinite(float(scratch.min())):
+                np.nan_to_num(scratch, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+            scratch *= np.float32(255.0)
+            np.rint(scratch, out=scratch)
+            out_u8[i] = scratch.astype(np.uint8)
+        return out_u8
+
+    raw = np.asarray(images)
+    if raw.ndim == 3:
+        raw = raw[None, ...]
+    if raw.ndim != 4 or raw.shape[-1] < 3:
+        raise ValueError(f"Expected ComfyUI IMAGE tensor (B, H, W, 3), got shape {raw.shape}.")
+    if raw.dtype == np.uint8:
+        return np.array(raw[..., :3], dtype=np.uint8, copy=True, order="C")
+    b, h, w = int(raw.shape[0]), int(raw.shape[1]), int(raw.shape[2])
+    out_u8 = np.empty((b, h, w, 3), dtype=np.uint8)
+    if b == 0 or h == 0 or w == 0:
+        return out_u8
+    scratch = np.empty((h, w, 3), dtype=np.float32)
+    for i in range(b):
+        f_np = np.asarray(raw[i, ..., :3], dtype=np.float32)
+        np.clip(f_np, np.float32(0.0), np.float32(1.0), out=scratch)
+        if not math.isfinite(float(scratch.min())):
+            np.nan_to_num(scratch, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
+        scratch *= np.float32(255.0)
+        np.rint(scratch, out=scratch)
+        out_u8[i] = scratch.astype(np.uint8)
+    return out_u8
 
 
 def _slice_single_frame_to_numpy(images: Any, frame_idx: int) -> np.ndarray:
-    """Extract only one frame to CPU float32 numpy without copying the whole video tensor."""
+    """Extract only one frame to CPU numpy without copying the whole video tensor."""
     if torch is not None and isinstance(images, torch.Tensor):
         f = images[frame_idx] if images.ndim == 4 else images
-        arr = f.detach().to("cpu", dtype=torch.float32).numpy()
+        if f.dtype == torch.uint8:
+            return np.array(f[..., :3].detach().to("cpu").numpy(), dtype=np.uint8, copy=True, order="C")
+        arr = f[..., :3].detach().to("cpu", dtype=torch.float32).numpy()
     else:
-        arr = np.asarray(images[frame_idx] if np.ndim(images) == 4 else images, dtype=np.float32)
-    return np.clip(arr[..., :3], 0.0, 1.0).astype(np.float32, copy=False)
+        raw = np.asarray(images[frame_idx] if np.ndim(images) == 4 else images)
+        if raw.dtype == np.uint8:
+            return np.array(raw[..., :3], dtype=np.uint8, copy=True, order="C")
+        arr = np.asarray(raw[..., :3], dtype=np.float32)
+    return np.clip(arr, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
 
 
 def _batch_frame_count(images: Any) -> int:
@@ -107,30 +198,72 @@ def _batch_frame_count(images: Any) -> int:
 
 
 def _mask_to_numpy(mask: Any) -> np.ndarray | None:
-    if mask is None:
+    if mask is None or mask is _UNCONNECTED:
         return None
+    owned = False
     if torch is not None and isinstance(mask, torch.Tensor):
         raw = mask.detach().to("cpu")
         is_u8 = raw.dtype == torch.uint8
-        arr = raw.to(dtype=torch.float32).numpy()
+        if is_u8:
+            arr = raw.to(dtype=torch.float32).numpy()
+            owned = True
+        else:
+            arr = raw.to(dtype=torch.float32).numpy()
     else:
         raw = np.asarray(mask)
         is_u8 = raw.dtype == np.uint8
-        arr = raw.astype(np.float32, copy=False)
-    if is_u8 and arr.size > 0 and float(arr.max()) > 1.0:
-        arr = arr * np.float32(1.0 / 255.0)
+        if raw.dtype == np.float32:
+            arr = raw
+        else:
+            arr = raw.astype(np.float32)
+            owned = True
+    if arr.size == 0:
+        return arr.astype(np.float32, copy=False)
+    if is_u8:
+        mx_u8 = float(arr.max())
+        if mx_u8 > 1.0:
+            if owned and arr.flags.writeable:
+                arr *= np.float32(1.0 / 255.0)
+            else:
+                arr = arr * np.float32(1.0 / 255.0)
+        return arr
+    # Fast-path: single min/max pass catches NaN/±inf and skips all extra copies when already finite in [0, 1]!
+    mn = float(arr.min())
+    mx = float(arr.max())
+    if math.isfinite(mn) and math.isfinite(mx):
+        if 0.0 <= mn and mx <= 1.0:
+            return arr
+        if owned and arr.flags.writeable:
+            np.clip(arr, np.float32(0.0), np.float32(1.0), out=arr)
+            return arr
+        return np.clip(arr, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
     # Preserve non-finite values (+inf, -inf, NaN) instead of clipping ±inf to [0, 1]
     # so downstream matte health checks always fail closed.
     return np.where(np.isfinite(arr), np.clip(arr, 0.0, 1.0), arr).astype(np.float32, copy=False)
 
 
-def _numpy_to_images(arr: np.ndarray) -> Any:
-    out = np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32)
+def _numpy_to_images(arr: np.ndarray, *, owned: bool = False) -> Any:
+    if arr.dtype == np.uint8:
+        out = np.ascontiguousarray(arr, dtype=np.float32)
+        out *= np.float32(1.0 / 255.0)
+    elif owned and arr.dtype == np.float32 and arr.flags.c_contiguous and arr.flags.writeable:
+        np.clip(arr, np.float32(0.0), np.float32(1.0), out=arr)
+        out = arr
+    else:
+        out = np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32)
     return torch.from_numpy(out) if torch is not None else out
 
 
-def _numpy_to_mask(arr: np.ndarray) -> Any:
-    out = np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32)
+def _numpy_to_mask(arr: np.ndarray, *, owned: bool = False) -> Any:
+    if arr.dtype == np.uint8:
+        out = np.ascontiguousarray(arr, dtype=np.float32)
+        if out.size > 0 and float(out.max()) > 1.0:
+            out *= np.float32(1.0 / 255.0)
+    elif owned and arr.dtype == np.float32 and arr.flags.c_contiguous and arr.flags.writeable:
+        np.clip(arr, np.float32(0.0), np.float32(1.0), out=arr)
+        out = arr
+    else:
+        out = np.ascontiguousarray(np.clip(arr, 0.0, 1.0), dtype=np.float32)
     return torch.from_numpy(out) if torch is not None else out
 
 
@@ -236,8 +369,58 @@ class NatuPyPromptGateAndInject:
                 "llm_base_url": ("STRING", {"default": ""}),
                 "llm_model": ("STRING", {"default": ""}),
                 "allow_male_subjects": ("BOOLEAN", {"default": False}),
+                "refresh_token": (
+                    "STRING",
+                    {
+                        "default": "",
+                        "multiline": False,
+                        "tooltip": "Change this token to force ComfyUI cache re-evaluation without network side-effects during hashing.",
+                    },
+                ),
             },
         }
+
+    @classmethod
+    def IS_CHANGED(
+        cls,
+        prompt: str = "",
+        volume_ml: float = 400.0,
+        condition: str = "auto",
+        activity: str = "auto",
+        confirm_adult_character: bool = False,
+        softness: float = 1.0,
+        damping: float = 1.0,
+        volume_mode: str = "interpolate",
+        fallback_condition: str = "bra",
+        fallback_activity: str = "walk",
+        preserve_garment_text: bool = True,
+        gate_mode: str = "rule",
+        llm_base_url: str = "",
+        llm_model: str = "",
+        allow_male_subjects: bool = False,
+        refresh_token: str = "",
+    ) -> Any:
+        # Pure deterministic cache key — zero network sockets opened during ComfyUI graph hashing.
+        allow_remote = os.environ.get("NATUPY_ALLOW_REMOTE_LLM", "").strip() == "1" if gate_mode == "rule_plus_llm" else False
+        return (
+            prompt,
+            float(volume_ml),
+            condition,
+            activity,
+            bool(confirm_adult_character),
+            float(softness),
+            float(damping),
+            volume_mode,
+            fallback_condition,
+            fallback_activity,
+            bool(preserve_garment_text),
+            gate_mode,
+            llm_base_url,
+            llm_model,
+            bool(allow_male_subjects),
+            str(refresh_token),
+            allow_remote,
+        )
 
     def process_prompt(
         self,
@@ -256,7 +439,10 @@ class NatuPyPromptGateAndInject:
         llm_base_url: str = "",
         llm_model: str = "",
         allow_male_subjects: bool = False,
+        refresh_token: str = "",
     ) -> tuple[str, bool, str, str, str]:
+        _ = refresh_token
+        _check_comfy_interrupt()
         res = evaluate_and_inject_prompt(
             prompt=prompt,
             volume_ml=volume_ml,
@@ -341,11 +527,15 @@ class NatuPyTrackAndAnalyze:
         person_mask: Any = None,
         bg_lock_mode: str = "auto",
     ) -> tuple[TrackAnalysisResult, Any, Any, bool, str]:
-        arr = _images_to_numpy(images)
+        _check_comfy_interrupt()
+        pbar = _OptionalProgressBar(2)
+        arr_u8 = _images_to_u8_numpy(images)
         occ = _mask_to_numpy(occlusion_mask)
         pmask = _mask_to_numpy(person_mask)
+        pbar.update(1)
+        _check_comfy_interrupt()
         res = analyze_video_track(
-            arr,
+            arr_u8,
             fps=fps,
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
@@ -363,11 +553,17 @@ class NatuPyTrackAndAnalyze:
             render_debug=render_debug,
             analyze_all_people=track_all_people,
         )
-        dbg = res.debug_rgb if res.debug_rgb is not None else arr[:1]
+        pbar.update(1)
+        if res.debug_rgb is not None:
+            dbg_out = _numpy_to_images(res.debug_rgb, owned=True)
+        elif torch is not None and isinstance(images, torch.Tensor):
+            dbg_out = images[:1] if images.ndim == 4 else images.unsqueeze(0)
+        else:
+            dbg_out = _numpy_to_images(arr_u8[:1])
         return (
             res,
-            _numpy_to_mask(res.occlusion_mask),
-            _numpy_to_images(dbg),
+            _numpy_to_mask(res.occlusion_mask, owned=True),
+            dbg_out,
             bool(res.has_eligible_subject),
             res.to_json(),
         )
@@ -451,6 +647,7 @@ class NatuPySemanticAdvisor:
         safety_strict: bool = False,
     ) -> tuple[AdvisorResult, str]:
         # Short-circuit BEFORE converting full video tensor to numpy!
+        _check_comfy_interrupt()
         if not enabled:
             res = neutral_advice("DISABLED", safety_strict=bool(safety_strict))
             return (res, res.to_json())
@@ -591,13 +788,13 @@ class NatuPyPhysicsWarpV2V:
             },
             "optional": {
                 "enable_gate": ("BOOLEAN", {"default": True}),
-                "track": ("NATUPY_TRACK",),
-                "advice": ("NATUPY_ADVICE",),
+                "track": ("NATUPY_TRACK", {"lazy": True}),
+                "advice": ("NATUPY_ADVICE", {"lazy": True}),
                 "prompt": ("STRING", {"default": "", "multiline": False}),
-                "motion_override": ("NATUPY_MOTION",),
+                "motion_override": ("NATUPY_MOTION", {"lazy": True}),
                 "pose_keypoints": ("POSE_KEYPOINT",),
                 "pose_keypoints_json": ("STRING", {"default": "", "multiline": False}),
-                "occlusion_mask": ("MASK",),
+                "occlusion_mask": ("MASK", {"lazy": True}),
                 "target_track": ("INT", {"default": -1, "min": -1, "max": 32, "step": 1}),
                 "roi_mode": (["auto", "manual"], {"default": "auto"}),
                 "view_angle": (["auto", "side_right", "side_left", "front"], {"default": "auto"}),
@@ -617,10 +814,79 @@ class NatuPyPhysicsWarpV2V:
                 "render_debug": ("BOOLEAN", {"default": False}),
                 "multi_person_mode": (list(MULTI_PERSON_MODES), {"default": "skip_if_multiple"}),
                 "per_track_volumes_json": ("STRING", {"default": "", "multiline": False}),
-                "person_mask": ("MASK",),
+                "person_mask": ("MASK", {"lazy": True}),
                 "bg_lock_mode": (list(_BG_LOCK_CHOICES), {"default": "auto"}),
             },
         }
+
+    def check_lazy_status(
+        self,
+        images: Any,
+        volume_ml: float,
+        condition: str,
+        fps: float,
+        confirm_adult_character: bool,
+        confirm_generated_or_cg: bool = False,
+        enable_gate: bool = True,
+        track: Any = _UNCONNECTED,
+        advice: Any = _UNCONNECTED,
+        prompt: str = "",
+        motion_override: Any = _UNCONNECTED,
+        pose_keypoints: Any = None,
+        pose_keypoints_json: str = "",
+        occlusion_mask: Any = _UNCONNECTED,
+        target_track: int = -1,
+        roi_mode: str = "auto",
+        view_angle: str = "auto",
+        warp_mode: str = "residual",
+        video_vae_stride: str = "pixel_1x",
+        softness: float = 1.0,
+        damping: float = 1.0,
+        volume_mode: str = "interpolate",
+        warp_strength: float = 1.0,
+        still_activity: str = "jump_rope",
+        still_frames: int = 72,
+        thorax_scale: float = 0.72,
+        manual_chest_x: float = 0.56,
+        manual_chest_y: float = 0.74,
+        manual_px_per_mm: float = 0.0,
+        chest_tilt_deg: float = 0.0,
+        render_debug: bool = False,
+        multi_person_mode: str = "skip_if_multiple",
+        per_track_volumes_json: str = "",
+        person_mask: Any = _UNCONNECTED,
+        bg_lock_mode: str = "auto",
+    ) -> list[str]:
+        # Skip ALL upstream heavy nodes when gated off, unconfirmed, minor-blocked, or 0 mL passthrough!
+        if (
+            not enable_gate
+            or confirm_adult_character is not True
+            or confirm_generated_or_cg is not True
+            or check_minor_guard(prompt or "") is not None
+        ):
+            return []
+        if (
+            abs(float(volume_ml)) <= 1e-6
+            and volume_mode != "strict"
+            and motion_override is _UNCONNECTED
+            and not (per_track_volumes_json or "").strip()
+        ):
+            return []
+        # If advice already arrived and globally vetoed, skip remaining heavy upstream inputs!
+        if advice is not _UNCONNECTED and advice is not None and not getattr(advice, "allow", True):
+            return []
+        needed: list[str] = []
+        if advice is None:
+            needed.append("advice")
+        if track is None:
+            needed.append("track")
+        if motion_override is None:
+            needed.append("motion_override")
+        if occlusion_mask is None:
+            needed.append("occlusion_mask")
+        if person_mask is None and bg_lock_mode != "off":
+            needed.append("person_mask")
+        return needed
 
     def warp(
         self,
@@ -631,10 +897,10 @@ class NatuPyPhysicsWarpV2V:
         confirm_adult_character: bool,
         confirm_generated_or_cg: bool = False,
         enable_gate: bool = True,
-        track: TrackAnalysisResult | None = None,
-        advice: AdvisorResult | None = None,
+        track: TrackAnalysisResult | Any = None,
+        advice: AdvisorResult | Any = None,
         prompt: str = "",
-        motion_override: MotionSimulationResult | None = None,
+        motion_override: MotionSimulationResult | Any = None,
         pose_keypoints: Any = None,
         pose_keypoints_json: str = "",
         occlusion_mask: Any = None,
@@ -660,16 +926,35 @@ class NatuPyPhysicsWarpV2V:
         person_mask: Any = None,
         bg_lock_mode: str = "auto",
     ) -> tuple[Any, Any, Any, bool, str, str, Any, bool]:
-        # Fast passthrough BEFORE touching video tensor on disabled/unconfirmed/minor-blocked paths!
+        _check_comfy_interrupt()
+        if track is _UNCONNECTED:
+            track = None
+        if advice is _UNCONNECTED:
+            advice = None
+        if motion_override is _UNCONNECTED:
+            motion_override = None
+        if occlusion_mask is _UNCONNECTED:
+            occlusion_mask = None
+        if person_mask is _UNCONNECTED:
+            person_mask = None
+
+        # Fast passthrough BEFORE touching video tensor on disabled/unconfirmed/minor-blocked/0-mL paths!
         minor_hit = check_minor_guard(prompt or "")
         base_cond = motion_override.condition if motion_override is not None else condition
         adv_allow, adv_veto, eff_cond, _, _ = apply_monotonic_advice(base_cond, float(warp_strength), advice)
+        zero_vol_skip = (
+            abs(float(volume_ml)) <= 1e-6
+            and volume_mode != "strict"
+            and motion_override is None
+            and not (per_track_volumes_json or "").strip()
+        )
         if (
             minor_hit is not None
             or not enable_gate
             or confirm_adult_character is not True
             or confirm_generated_or_cg is not True
             or not adv_allow
+            or zero_vol_skip
         ):
             shape = getattr(images, "shape", None)
             if shape is not None and len(shape) == 4:
@@ -685,25 +970,35 @@ class NatuPyPhysicsWarpV2V:
                 reason = "SKIPPED_ADULT_NOT_CONFIRMED"
             elif confirm_generated_or_cg is not True:
                 reason = "SKIPPED_GENERATED_OR_CG_NOT_CONFIRMED"
-            else:
+            elif not adv_allow:
                 reason = f"SKIPPED_BY_ADVISOR: {adv_veto}"
-            z = np.zeros((b_s, h_s, w_s), dtype=np.float32)
+            else:
+                reason = "SKIPPED_ZERO_VOLUME"
+            # Single zero mask allocation shared by bust_mask and latent_mask on fast passthrough
+            z_mask = (
+                torch.zeros((b_s, h_s, w_s), dtype=torch.float32)
+                if torch is not None
+                else np.zeros((b_s, h_s, w_s), dtype=np.float32)
+            )
             tel_json = json.dumps({"applied": False, "needs_stage2": False, "reason": reason}, ensure_ascii=False)
             return (
                 images,  # Original input tensor returned untouched!
-                _numpy_to_mask(z),
+                z_mask,
                 images[:1] if b_s > 1 else images,
                 False,
                 reason,
                 tel_json,
-                _numpy_to_mask(z),
+                z_mask,
                 False,
             )
 
+        pbar = _OptionalProgressBar(2)
         arr = _images_to_numpy(images)
         occ = _mask_to_numpy(occlusion_mask)
         pmask = _mask_to_numpy(person_mask)
         b = arr.shape[0]
+        pbar.update(1)
+        _check_comfy_interrupt()
 
         if b == 1:
             sim = (
@@ -784,26 +1079,27 @@ class NatuPyPhysicsWarpV2V:
                 per_track_volumes_json=per_track_volumes_json,
             )
 
+        pbar.update(1)
         if not res.applied:
             return (
                 images,  # Original input tensor returned untouched on static deadband / skipped shots!
-                _numpy_to_mask(res.bust_mask),
+                _numpy_to_mask(res.bust_mask, owned=True),
                 images[:1] if b > 1 else images,
                 False,
                 res.reason,
                 res.to_telemetry_json(),
-                _numpy_to_mask(res.latent_mask),
+                _numpy_to_mask(res.latent_mask, owned=True),
                 False,
             )
 
         return (
-            _numpy_to_images(res.images_rgb),
-            _numpy_to_mask(res.bust_mask),
-            _numpy_to_images(res.debug_rgb),
+            _numpy_to_images(res.images_rgb, owned=True),
+            _numpy_to_mask(res.bust_mask, owned=True),
+            _numpy_to_images(res.debug_rgb, owned=True),
             True,
             res.reason,
             res.to_telemetry_json(),
-            _numpy_to_mask(res.latent_mask),
+            _numpy_to_mask(res.latent_mask, owned=True),
             bool(res.needs_stage2),
         )
 
@@ -860,13 +1156,14 @@ class NatuPyCompositeStage2:
     ) -> tuple[Any, bool]:
         if not needs_stage2 or stage2_images is _UNCONNECTED or stage2_images is None:
             return (base_images, False)
+        _check_comfy_interrupt()
         base = _images_to_numpy(base_images)
         s2 = _images_to_numpy(stage2_images)
         mask = _mask_to_numpy(composite_mask)
         if mask is None:
             return (base_images, False)
         out = composite_stage2_frames(base, s2, mask, color_match=bool(color_match))
-        return (_numpy_to_images(out), True)
+        return (_numpy_to_images(out, owned=True), True)
 
 
 class NatuPyMotionPreview:

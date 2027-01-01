@@ -2,12 +2,32 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.0`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.1`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須です。実在の人物（非同意の人物）には使用しないでください。
 > - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` 出力再検査含む）と `NatuPyPhysicsWarpV2V` の双方で `check_minor_guard` を強制実行します。
 > - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品性能の根拠には使用できません。
+
+---
+
+## `v0.4.1` の主な改善点（高速化・FEM 精度向上・堅牢化）
+
+- **3D-SVF FEM 12 点精度＆横向き再現性の大幅改善 (`surface3d.py`)**：正面共分散ブロック不変・狭義 SPD・全容積単調性・yaw 連続性・遠景壁 `0/255` 保護を維持しつつ 3D 楕円体・3 ゾーン重み・`Q0_lo` 下極共分散を最適化し、正面 MeanEPE **-47.3%**（`6.298 → 3.318 mm`）・側面 MeanEPE **-29.3%**（`6.555 → 4.633 mm`、側面 `U3` **11.6×** 改善、`B3/U3 = 2.035` vs GT `2.128`）を達成。
+- **Layer 4 `2.25×` 高速化＆省メモリ化 (`clean_plate.py`, `render.py`, `jacobian.py`, `pipeline.py`, `surface3d.py`)**：分離 2-pass SIMD バイリニア、事前 `dec_eff` ゲート＋正確 `7×7` 4×4-cubic `active_src_mask`＋`pad=13` クロップ除染、融合局所 Jacobian ダンピング＋float32 丸め誤差上界ガード、静的ショットのマスク遅延確保、128K 画素ストリップ分割フル解像度露出検証（4K でも Pass C 増分 `36–38 MiB` tracemalloc）を導入。
+- **知覚・時系列・安全性の堅牢化**：SimCC サブピクセル精密化＋非有限軸ガード、緩やかなカメラパン保持（`0.02 px/f` デッドバンド）、手動追従遮蔽復帰の NCC 検証、パディングソース領域の連続値ソフト遮蔽除外、非有限直接プレートのソース領域フォールバック、順序不変な露出ゲイン＋予測輝度変化による静的コントロール保護、壁時計 HTTPS ダウンロードタイムアウト監視、EN/JA 未成年ガード強化。
+- **再現可能な CPU ベンチマークスイート（[`benchmarks/natupy_bench.py`](benchmarks/natupy_bench.py)）**：`v0.4.0` vs `v0.4.1`（`--suite full`, 48f @ 512×512）：
+
+| 指標（`benchmarks/natupy_bench.py --suite full`, 48f @ 512×512） | `v0.4.0` | **`v0.4.1`** | 改善幅 |
+|---|---:|---:|---:|
+| 正面 0° FEM 12 点 MeanEPE (mm) | 6.298 | **3.318** | **-47.3%** |
+| 側面 90° FEM 12 点 MeanEPE (mm) | 6.555 | **4.633** | **-29.3%** |
+| 側面 90° `U3` (mm, GT `7.695`) / `B3/U3` (GT `2.128`) | 0.506 / 21.96 | **5.854 / 2.035** | **11.6×** / 誤差 4.4% |
+| Anime Lineart `LapSharpRatio`（マスク外 `0`） | 0.5880 | **0.8436** | **+43.5%** |
+| 時間ジッタ `dy_mae` (px, `corr = 1.0000`) | 0.0128 | **0.0088** | **-31.3%** |
+| **Layer 4 Total 処理時間 (ms/frame)** | 20.661 | **9.178** | **2.25× 高速化** |
+| Still Canvas 処理時間 (ms/frame) | 57.358 | **17.039** | **3.37× 高速化** |
+| Full Suite 所要時間 / Peak RSS | 12.28s / 1415 MiB | **5.90s / 1055 MiB** | **2.08× / -25.5%** |
 
 ---
 
