@@ -8,6 +8,27 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
+_F32_MAX = float(np.finfo(np.float32).max)
+
+
+def _safe_cast_to_f32(arr: np.ndarray, *, copy: bool = False) -> np.ndarray:
+    """Cast to float32 without emitting overflow RuntimeWarning while preserving ±inf for huge finite values."""
+    if arr.dtype == np.float32:
+        return arr.copy() if copy else arr
+    if arr.size == 0 or not np.issubdtype(arr.dtype, np.floating) or arr.dtype.itemsize <= 4:
+        return arr.astype(np.float32, copy=copy)
+    a_min = float(arr.min())
+    a_max = float(arr.max())
+    if math.isfinite(a_min) and math.isfinite(a_max) and (a_min >= -_F32_MAX) and (a_max <= _F32_MAX):
+        return arr.astype(np.float32, copy=copy)
+    over_pos = np.isfinite(arr) & (arr > _F32_MAX)
+    over_neg = np.isfinite(arr) & (arr < -_F32_MAX)
+    if bool(over_pos.any()) or bool(over_neg.any()):
+        safe = np.where(over_pos, np.inf, np.where(over_neg, -np.inf, arr))
+        return safe.astype(np.float32, copy=False)
+    return arr.astype(np.float32, copy=copy)
+
+
 # COCO-17 keypoint layout indices:
 # 0:nose, 1:l_eye, 2:r_eye, 3:l_ear, 4:r_ear,
 # 5:l_sh, 6:r_sh, 7:l_elb, 8:r_elb, 9:l_wri, 10:r_wri,
@@ -45,7 +66,7 @@ class AlphaROI:
     is_external: bool = False
 
     def __post_init__(self) -> None:
-        m = np.asarray(self.mask_f32, dtype=np.float32)
+        m = _safe_cast_to_f32(np.asarray(self.mask_f32))
         if m.ndim != 2:
             raise ValueError(f"AlphaROI.mask_f32 must be 2D, got shape {m.shape}.")
         if m.size == 0:
@@ -145,7 +166,7 @@ def person_matte_from_full_mask(
     import cv2
 
     full_arr = np.asarray(mask_hw)
-    full_f32 = full_arr.astype(np.float32, copy=False)
+    full_f32 = _safe_cast_to_f32(full_arr, copy=False)
     has_non_finite = False
     already_in_unit = False
     if full_f32.size > 0 and np.issubdtype(full_arr.dtype, np.floating):
@@ -246,7 +267,7 @@ def normalize_external_person_mask(
     elif arr.dtype == np.uint16:
         m = arr.astype(np.float32) if int(arr.max()) <= 1 else arr.astype(np.float32) * np.float32(1.0 / 65535.0)
     else:
-        m = arr.astype(np.float32, copy=False)
+        m = _safe_cast_to_f32(arr, copy=False)
 
     mh, mw = int(m.shape[1]), int(m.shape[2])
     if mh != h or mw != w:

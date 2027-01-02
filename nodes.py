@@ -1,4 +1,4 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.1 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.2 (7 nodes)."""
 
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ if __package__:
         render_motion_plot,
         simulate_from_activity,
     )
+    from .natupy_comfy.perception.protocol import _safe_cast_to_f32
     from .natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
     from .natupy_comfy.tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
     from .natupy_comfy.warp import (
@@ -54,6 +55,7 @@ else:  # pragma: no cover - direct top-level import
         render_motion_plot,
         simulate_from_activity,
     )
+    from natupy_comfy.perception.protocol import _safe_cast_to_f32
     from natupy_comfy.prompt_gate import check_minor_guard, evaluate_and_inject_prompt
     from natupy_comfy.tracker import BG_LOCK_MODES, TrackAnalysisResult, analyze_video_track
     from natupy_comfy.warp import (
@@ -117,7 +119,7 @@ def _images_to_numpy(images: Any) -> np.ndarray:
     if torch is not None and isinstance(images, torch.Tensor):
         arr = images.detach().to("cpu", dtype=torch.float32).numpy()
     else:
-        arr = np.asarray(images, dtype=np.float32)
+        arr = _safe_cast_to_f32(np.asarray(images))
     if arr.ndim == 3:
         arr = arr[None, ...]
     if arr.ndim != 4 or arr.shape[-1] < 3:
@@ -164,7 +166,7 @@ def _images_to_u8_numpy(images: Any) -> np.ndarray:
         return out_u8
     scratch = np.empty((h, w, 3), dtype=np.float32)
     for i in range(b):
-        f_np = np.asarray(raw[i, ..., :3], dtype=np.float32)
+        f_np = _safe_cast_to_f32(np.asarray(raw[i, ..., :3]))
         np.clip(f_np, np.float32(0.0), np.float32(1.0), out=scratch)
         if not math.isfinite(float(scratch.min())):
             np.nan_to_num(scratch, copy=False, nan=0.0, posinf=1.0, neginf=0.0)
@@ -185,7 +187,7 @@ def _slice_single_frame_to_numpy(images: Any, frame_idx: int) -> np.ndarray:
         raw = np.asarray(images[frame_idx] if np.ndim(images) == 4 else images)
         if raw.dtype == np.uint8:
             return np.array(raw[..., :3], dtype=np.uint8, copy=True, order="C")
-        arr = np.asarray(raw[..., :3], dtype=np.float32)
+        arr = _safe_cast_to_f32(np.asarray(raw[..., :3]))
     return np.clip(arr, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
 
 
@@ -215,7 +217,7 @@ def _mask_to_numpy(mask: Any) -> np.ndarray | None:
         if raw.dtype == np.float32:
             arr = raw
         else:
-            arr = raw.astype(np.float32)
+            arr = _safe_cast_to_f32(raw)
             owned = True
     if arr.size == 0:
         return arr.astype(np.float32, copy=False)
@@ -443,6 +445,9 @@ class NatuPyPromptGateAndInject:
     ) -> tuple[str, bool, str, str, str]:
         _ = refresh_token
         _check_comfy_interrupt()
+        pbar = _OptionalProgressBar(2)
+        pbar.update(1)
+        _check_comfy_interrupt()
         res = evaluate_and_inject_prompt(
             prompt=prompt,
             volume_ml=volume_ml,
@@ -460,6 +465,7 @@ class NatuPyPromptGateAndInject:
             llm_model=llm_model,
             allow_male_subjects=allow_male_subjects,
         )
+        pbar.update(1)
         return (
             res["prompt"],
             bool(res["applied"]),
@@ -703,6 +709,9 @@ class NatuPySemanticAdvisor:
             )
             return (res, res.to_json())
 
+        pbar = _OptionalProgressBar(2)
+        pbar.update(1)
+        _check_comfy_interrupt()
         by_shot_spec, over_budget = select_advisor_frame_indices_by_shot(n_frames, track)
         if over_budget and safety_strict:
             res = AdvisorResult(
@@ -748,6 +757,7 @@ class NatuPySemanticAdvisor:
             safety_strict=bool(safety_strict),
             sampled_frame_spec=by_shot_spec,
         )
+        pbar.update(1)
         return (res, res.to_json())
 
 
@@ -1157,12 +1167,16 @@ class NatuPyCompositeStage2:
         if not needs_stage2 or stage2_images is _UNCONNECTED or stage2_images is None:
             return (base_images, False)
         _check_comfy_interrupt()
+        pbar = _OptionalProgressBar(2)
+        pbar.update(1)
+        _check_comfy_interrupt()
         base = _images_to_numpy(base_images)
         s2 = _images_to_numpy(stage2_images)
         mask = _mask_to_numpy(composite_mask)
         if mask is None:
             return (base_images, False)
         out = composite_stage2_frames(base, s2, mask, color_match=bool(color_match))
+        pbar.update(1)
         return (_numpy_to_images(out, owned=True), True)
 
 

@@ -2,12 +2,39 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.1`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.2`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須です。実在の人物（非同意の人物）には使用しないでください。
 > - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` 出力再検査含む）と `NatuPyPhysicsWarpV2V` の双方で `check_minor_guard` を強制実行します。
 > - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品性能の根拠には使用できません。
+
+---
+
+## `v0.4.2` の主な改善点（2パスストリーミング省メモリ・4K Clean-Plate・合成エッジ改善・CI 自動化）
+
+- **CLI 完全 2パスストリーミング化＆外部マスク O(1) メモリ動作 (`cli.py`, `temporal/pipeline.py`, `warp/pipeline.py`, `temporal/shots.py`)**：
+  - 全フレーム一括デコードを廃し、Pass 1a（逐次デコード・カット判定・メモリ上限付きチャンク RTMPose・ORT セッション解放）→ Pass 1b（選択済み適格トラックのみ遅延 `PP-HumanSegV2-Lite`＋`uint8 AlphaROI` 圧縮・即解放）→ Pass 2（逐次デコード・単調クリーンプレート読込・3D-SVF ワープ・`ffmpeg` パイプ直結）へ刷新。
+  - 720p 192f の NatuPy CLI プロセス Peak RSS を **-61〜65% 削減**（`~867–976 MiB → 340.8 MiB` ONNX auto / `266–277 MiB` 外部 `--person-mask` / `248.2 MiB` `bg_lock=off`）、1080p 192f も **`476.6 MiB`** で安定完走。
+  - 外部 `person_mask` / `occlusion_mask` も O(1) メモリ化（4 フレーム有界 LRU＋フレーム単位非有限性 fail-closed 伝播・`_LazyStreamAlphaROI`・`_OccMaskStream`・`_LazyMergedOccView`）。
+  - VFR 厳密シーケンシャル読込、MP4/MOV edit-list preroll（`D` フラグ）除外＋コンテナ `format=start_time` 基準の動画初期遅延音声同期（`sf=0` 含む）、入力側 `-t` 音声トリム、I/O 時間のみ監視の ffmpeg ウォッチドッグ、FFmpeg/OpenCV 間の奇数解像度黒枠パディング一致を実装。
+- **4K Clean-Plate 前段ストリップ読込＆飽和直前ハイライト対策 (`warp/clean_plate.py`)**：
+  - 露出ゲイン前段のフルフレーム float32 コピーを撤廃し、4K 8f の `tracemalloc` ピークを **-85.5%〜-86.3% 削減**（`255.5 → 37.0 MiB` moving / `257.3 → 35.3 MiB` static、境界一致ストリップ `dilate`・`BORDER_REPLICATE` 補間一致）。
+  - Pass B / Pass C の `exp_std` 予測式にクリッピング考慮 `min(1.0, ref / g)`（`k <= 64` ビットマスク＋`k > 64` 有界再走査）を導入し、飽和直前（`0.96–0.97`）ハイライトでの誤棄却を改善。
+- **ワープ高速化＆合成エッジ改善 (`warp/render.py`, `warp/clean_plate.py`)**：
+  - 4ch `(c, w)` 統合 pull-push ピラミッド、タイト bbox 静的コントロール検査、単一確保 `uint8→float32` 変換、フルドメイン pull-push 再利用により Layer 4 Total **`8.679 ms/frame`**（`-9.9%` vs `v0.4.1`）、正面 `S1_front` ワープも短縮（in-mem `4.21s → 3.70s` / CLI `13.79s → 12.15s`）。
+  - 除染フォールバック境界（`w_den_raw >= 0.015`）を対称スムーズランプ（`0.015..0.025`）で連続化し、`interior_holes` と `active_src_mask` を整合（unmasked 参照と差分 `0.0`）。
+- **GitHub Actions CI・ゼロ警告・3 ワークフローオフライン E2E (`.github/workflows/ci.yml`, `nodes.py`, `perception/protocol.py`, `tests/test_v042_phase1.py`)**：
+  - Python 3.10 / 3.12 CI で全テスト・`v0.4.1` 精度ゲート・高速ベンチマークを `-W error::RuntimeWarning -W error::ResourceWarning` で自動実行。全 588 テスト（実動画スモーク 4 件含む）で **0 failed / 0 skipped / 0 警告** を達成。
+
+| 指標 (`v0.4.1` → **`v0.4.2`**) | `v0.4.1` | **`v0.4.2`** | 変化 |
+|---|---:|---:|---:|
+| 720p 192f CLI Peak RSS（NatuPy プロセス, ONNX auto） | ~867–976 MiB | **340.8 MiB** | **-61〜65%** |
+| 1080p 192f CLI Peak RSS（NatuPy プロセス, ONNX auto） | — | **476.6 MiB** | 1080p 安定完走 |
+| 4K 8f 露出ゲイン `tracemalloc`（moving / static） | 255.5 / 257.3 MiB | **37.0 / 35.3 MiB** | **-85.5% / -86.3%** |
+| 実動画 7 クリップ CLI Peak RSS（`O1` + `S1`–`S6`） | 503–522 MiB | **315–329 MiB** | **-36〜37%** |
+| Layer 4 Total（`--suite full`, 48f @ 512×512） | 9.629 ms/f | **8.679 ms/f** | **-9.9%** |
+| 正面 / 側面 FEM 12 点 MeanEPE（マスク外 `0`） | 3.318 / 4.633 mm | **3.318 / 4.633 mm** | 完全維持 |
 
 ---
 

@@ -24,6 +24,8 @@ from .tps import (
     _smoothstep,
 )
 
+_RECT_7X7 = np.ones((7, 7), dtype=np.uint8)
+
 
 def _compute_occlusion_weights_with_hysteresis(
     occ_coverage: np.ndarray,
@@ -602,8 +604,17 @@ def _scalar_clamp_det_j_preserving_bounds(
 def _smootherstep_f32(x: np.ndarray, lo: float, hi: float) -> np.ndarray:
     """Fast strictly-float32 C2 quintic smootherstep (avoids float64 upcast in hot ROI loops)."""
     inv = np.float32(1.0 / (hi - lo))
-    t = np.clip((x - np.float32(lo)) * inv, np.float32(0.0), np.float32(1.0))
-    return t * t * t * (np.float32(10.0) + t * (np.float32(-15.0) + np.float32(6.0) * t))
+    t = np.subtract(x, np.float32(lo))
+    t *= inv
+    np.clip(t, np.float32(0.0), np.float32(1.0), out=t)
+    p = np.multiply(t, np.float32(6.0))
+    p -= np.float32(15.0)
+    p *= t
+    p += np.float32(10.0)
+    p *= t
+    p *= t
+    p *= t
+    return p
 
 
 def _write_comp_mask_dst(
@@ -687,7 +698,8 @@ def _decontaminate_premul_fg(
     active_src_mask: np.ndarray | None = None,
     premul_base: np.ndarray | None = None,
     occ_bg_src: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    return_full_pp: bool = False,
+) -> tuple[np.ndarray | None, ...]:
     """Compute division-free color-decontaminated premultiplied FG and per-pixel reliability map.
 
     Returns (premul_fg, rel_src, premul_full_dec, has_bg_src, ext_bg_src, ext_bg_valid_src):
@@ -702,15 +714,15 @@ def _decontaminate_premul_fg(
       on tangential linear gradients!).
     - Optional `active_src_mask` restricts Tier-2 decontamination strictly to the exact 4x4 cubic tap
       support of pixels with `dec_eff > 1e-4`, avoiding wasted pull-push work on solid torso interiors.
+    - When `return_full_pp=True`, appends the full-`src_crop` far_semi pull-push result (`full_pp_src` or None).
     """
     premul = premul_base if premul_base is not None else (src_crop * a0_src[..., None])
-    semi = (a0_src > np.float32(0.015)) & (a0_src < np.float32(0.999))
-    if active_src_mask is not None:
-        semi = semi & active_src_mask
-    if not bool(semi.any()):
-        return (premul, None, None, None, None, None)
-
     sh_s, sw_s = a0_src.shape[:2]
+    full_pp_src: np.ndarray | None = None
+
+    def _ret(res6: tuple[Any, ...]) -> tuple[Any, ...]:
+        return res6 + (full_pp_src,) if return_full_pp else res6
+
     plate_valid: np.ndarray | None = None
     if (
         bg_plate_src is not None
@@ -738,11 +750,24 @@ def _decontaminate_premul_fg(
         ext_b = ext_b & (occ_bg_eff < occ_ext_thr)
     has_ext = (not all_plate) and bool(ext_b.any())
 
+    need_ext_mask = (~plate_valid) if has_plate else np.ones((sh_s, sw_s), dtype=bool)
+    semi_full = (a0_src > np.float32(0.015)) & (a0_src < np.float32(0.999))
+    semi = semi_full & active_src_mask if active_src_mask is not None else semi_full
+    need_ext_semi = semi & need_ext_mask
+    need_ext_semi_full = semi_full & need_ext_mask
+    has_ext_eval = has_ext and (
+        bool(need_ext_semi.any())
+        or (
+            active_src_mask is not None
+            and bool(need_ext_semi_full.any())
+            and bool((need_ext_mask & active_src_mask).any())
+        )
+    )
+    if (not bool(semi.any())) and (not has_ext_eval):
+        return _ret((premul, None, None, None, None, None))
     if (not has_plate) and (not has_ext):
-        return (premul, None, None, None, None, None)
+        return _ret((premul, None, None, None, None, None))
 
-    t_dec = np.clip((a0_src - np.float32(0.015)) * np.float32(1.0 / 0.02), np.float32(0.0), np.float32(1.0))
-    decon_w = t_dec * t_dec * t_dec * (np.float32(10.0) + t_dec * (np.float32(-15.0) + np.float32(6.0) * t_dec))
     rel_src = np.zeros((sh_s, sw_s), dtype=np.float32)
     has_bg_src = np.zeros((sh_s, sw_s), dtype=np.float32)
     premul_dec = premul.copy()
@@ -752,8 +777,12 @@ def _decontaminate_premul_fg(
     # Priority 1: Exact measured clean plate (Tier-1 ShotCleanPlate or static still-canvas bg_plate_f32)
     sc_flat = src_crop.reshape(-1, 3)
     a0_flat = a0_src.ravel()
-    dw_flat = decon_w.ravel()
     pre_flat = premul_dec.reshape(-1, 3)
+
+    def _decon_w_idx(idx: np.ndarray) -> np.ndarray:
+        a_v = a0_flat[idx]
+        t = np.clip((a_v - np.float32(0.015)) * np.float32(1.0 / 0.02), np.float32(0.0), np.float32(1.0))
+        return t * t * t * (np.float32(10.0) + t * (np.float32(-15.0) + np.float32(6.0) * t))
 
     if has_plate:
         assert bg_plate_src is not None and plate_valid is not None
@@ -764,7 +793,7 @@ def _decontaminate_premul_fg(
             idx_p = np.flatnonzero(plate_semi)
             bg_est_p = np.clip(bg_plate_src[..., :3].reshape(-1, 3)[idx_p], np.float32(0.0), np.float32(1.0))
             a_sub = a0_flat[idx_p, None]
-            w_sub = dw_flat[idx_p, None]
+            w_sub = _decon_w_idx(idx_p)[:, None]
             p_dec = np.clip(
                 sc_flat[idx_p] - (np.float32(1.0) - a_sub) * bg_est_p,
                 np.float32(0.0),
@@ -779,9 +808,7 @@ def _decontaminate_premul_fg(
     # across flat, gradient, grain, AND arbitrary localized/multi-scale/interior-onset textures with
     # zero threshold discontinuity!) while setting has_bg_src = 1.0 so normal-to-silhouette motion
     # (|a1 - a0| > 0) smoothly applies full decontamination to eliminate expanding/contracting halos.
-    need_ext_mask = (~plate_valid) if has_plate else np.ones((sh_s, sw_s), dtype=bool)
-    need_ext_semi = semi & need_ext_mask
-    if has_ext and bool(need_ext_semi.any()):
+    if has_ext_eval:
         # Preserve EXACT full-domain 3x3 erosion + fallback semantics on 1-ch uint8 (~15 us),
         # then crop ONLY the expensive 4-ch float32 GaussianBlur(sigma=3.0, kernel radius=12px)
         # with pad=13px strictly around the active evaluation bbox (exact 0.0 difference vs full blur!).
@@ -846,7 +873,7 @@ def _decontaminate_premul_fg(
                 np.float32(0.0),
                 a_sub,
             )
-            w_full = dw_flat[idx_b, None]
+            w_full = _decon_w_idx(idx_b)[:, None]
             cur_b = pre_flat[idx_b]
             pre_flat[idx_b] = cur_b + w_full * (p_dec - cur_b)
 
@@ -861,6 +888,7 @@ def _decontaminate_premul_fg(
                 seed_rgb_f32=(bg_plate_src[..., :3] if has_plate and bg_plate_src is not None else None),
                 seed_valid_mask=(plate_valid if has_plate else None),
             )
+            full_pp_src = bg_pp
             ext_bg_src = np.where(far_semi[..., None], bg_pp, ext_bg_src)
             ext_bg_valid_src = ext_bg_valid_src | far_semi
             idx_f = np.flatnonzero(far_semi)
@@ -871,25 +899,27 @@ def _decontaminate_premul_fg(
                 np.float32(0.0),
                 a_sub,
             )
-            w_full = dw_flat[idx_f, None]
+            w_full = _decon_w_idx(idx_f)[:, None]
             cur_f = pre_flat[idx_f]
             pre_flat[idx_f] = cur_f + w_full * (p_dec - cur_f)
 
     if float(has_bg_src.max()) <= 1e-4:
-        return (premul, None, None, None, None, None)
+        return _ret((premul, None, None, None, None, None))
     if float(rel_src.min()) >= 1.0 - 1e-4:
         # Fast single-remap path: complete Tier-1 plate or full still-canvas bg_plate_f32.
-        return (premul_dec, rel_src, None, None, ext_bg_src, ext_bg_valid_src)
+        return _ret((premul_dec, rel_src, None, None, ext_bg_src, ext_bg_valid_src))
     # Dual-buffer path (Tier-2 exterior or partial Tier-1): return undecontaminated
     # premul + fully decontaminated premul_dec so the destination blends smoothly by
     # max(rel_src_warped * rel_dst, max(normal_w, vac_w) * has_bg_w).
-    return (
-        premul,
-        rel_src,
-        premul_dec,
-        has_bg_src,
-        ext_bg_src,
-        ext_bg_valid_src,
+    return _ret(
+        (
+            premul,
+            rel_src,
+            premul_dec,
+            has_bg_src,
+            ext_bg_src,
+            ext_bg_valid_src,
+        )
     )
 
 
@@ -1124,7 +1154,8 @@ def _finalize_and_remap_roi(
 
     if a0_src is not None:
         if frame_is_u8:
-            src_crop = np.ascontiguousarray(frame_img[sy0:sy1, sx0:sx1]).astype(np.float32) * np.float32(1.0 / 255.0)
+            src_crop = frame_img[sy0:sy1, sx0:sx1].astype(np.float32)
+            src_crop *= np.float32(1.0 / 255.0)
             orig_roi = src_crop[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
         else:
             src_view_f = frame_img[sy0:sy1, sx0:sx1]
@@ -1238,21 +1269,82 @@ def _finalize_and_remap_roi(
         )
         vac_w = _smootherstep_f32(a0_roi - a1_roi, 0.005, 0.04) * motion_gate
 
-        # Compute dec_eff BEFORE running _decontaminate_premul_fg on dual-path frames so we skip
-        # decontamination entirely when dec_eff == 0, and otherwise compute the exact 4x4 cubic-tap
-        # source support mask (preventing solid torso interiors from triggering wasted pull-push calls!).
-        premul_base = src_crop * a0_src[..., None]
+        # Allocate packed_4 once; compute premul_base directly into packed_4[..., :3].
+        packed_4 = np.empty((sh_s, sw_s, 4), dtype=np.float32)
+        packed_4[..., :3] = src_crop
+        packed_4[..., :3] *= a0_src[..., None]
+        occ_keep_s: np.ndarray | None = None
+        if occ_excl_src is not None:
+            occ_keep_s = np.clip(np.float32(1.0) - occ_excl_src, np.float32(0.0), np.float32(1.0))
+            packed_4[..., :3] *= occ_keep_s[..., None]
+        premul_base = packed_4[..., :3]
+        packed_4[..., 3] = w_src
+
         premul_fg = premul_base
         rel_src: np.ndarray | None = None
         premul_full_dec: np.ndarray | None = None
         ext_bg_src: np.ndarray | None = None
         ext_bg_valid_src: np.ndarray | None = None
+        full_pp_src: np.ndarray | None = None
         dec_eff_pre: np.ndarray | None = None
         dec_bbox: tuple[int, int, int, int] | None = None
+        dual_path = not all_plate_eff
+
+        w_premul: np.ndarray | None = None
+        w_den_raw: np.ndarray | None = None
+        valid_w_den: np.ndarray | None = None
+        fb_w: np.ndarray | None = None
+        fg_w: np.ndarray | None = None
+        interior_holes: np.ndarray | None = None
+        has_holes = False
+
+        def _fill_fg_w() -> None:
+            nonlocal fg_w, fb_w, valid_w_den
+            assert w_premul is not None and w_den_raw is not None
+            valid_w_den = w_den_raw >= np.float32(0.04)
+            fb_w = _smootherstep_f32(w_den_raw, 0.015, 0.025)
+            fg_w = np.divide(w_premul, np.maximum(w_den_raw, np.float32(0.015))[..., None])
+            np.clip(fg_w, np.float32(0.0), np.float32(1.0), out=fg_w)
+            fg_w -= orig_roi
+            fg_w *= fb_w[..., None]
+            fg_w += orig_roi
+
+        def _detect_interior_holes() -> None:
+            nonlocal interior_holes, has_holes, hole_frac
+            interior_holes = None
+            has_holes = False
+            if has_occ and occ_roi is not None and valid_w_den is not None:
+                fg_chest = (chest_roi > np.float32(0.20)) & (a1_roi >= np.float32(0.04))
+                interior_holes = (
+                    (~valid_w_den) & (a1_roi >= np.float32(0.04)) & (occ_roi < np.float32(0.99)) & moved_sil
+                )
+                if has_external_matte:
+                    chest_holes = interior_holes & (chest_roi > np.float32(0.20))
+                    chest_area = max(float(fg_chest.sum()), 1.0)
+                    hole_frac = float(chest_holes.sum()) / chest_area
+            has_holes = interior_holes is not None and bool(interior_holes.any())
+
+        if dual_path:
+            # premul_fg is always premul_base on the dual-buffer path -> remap FIRST to expose interior_holes
+            remapped_4 = cv2.remap(
+                packed_4, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            )
+            w_premul = remapped_4[..., :3]
+            w_den_raw = remapped_4[..., 3]
+            _fill_fg_w()
+            _detect_interior_holes()
 
         if has_any_semi:
             if all_plate_eff:
-                premul_fg, rel_src, premul_full_dec, _, ext_bg_src, ext_bg_valid_src = _decontaminate_premul_fg(
+                (
+                    premul_fg,
+                    rel_src,
+                    premul_full_dec,
+                    _,
+                    ext_bg_src,
+                    ext_bg_valid_src,
+                    full_pp_src,
+                ) = _decontaminate_premul_fg(
                     src_crop,
                     a0_src,
                     occ_excl_src=occ_excl_src,
@@ -1260,6 +1352,7 @@ def _finalize_and_remap_roi(
                     bg_plate_valid_src=plate_valid_eff,
                     premul_base=premul_base,
                     occ_bg_src=occ_bg_src,
+                    return_full_pp=True,
                 )
             else:
                 ext_b_pre = a0_bg_src < np.float32(0.02)
@@ -1277,24 +1370,41 @@ def _finalize_and_remap_roi(
                         dec_eff_pre = norm_vac
 
                     dec_mask_roi = dec_eff_pre > np.float32(1e-4)
-                    if bool(dec_mask_roi.any()):
-                        dy_nz, dx_nz = np.nonzero(dec_mask_roi)
-                        dy0_d, dy1_d = int(dy_nz.min()), int(dy_nz.max()) + 1
-                        dx0_d, dx1_d = int(dx_nz.min()), int(dx_nz.max()) + 1
-                        dec_bbox = (dy0_d, dy1_d, dx0_d, dx1_d)
-
+                    need_hole_bg = (
+                        interior_holes & (a1_roi < np.float32(0.999)) & (~vacated)
+                        if interior_holes is not None
+                        else None
+                    )
+                    has_need_hole = need_hole_bg is not None and bool(need_hole_bg.any())
+                    if bool(dec_mask_roi.any()) or has_need_hole:
                         # Build exact 4x4 cubic-tap source support mask (7x7 square around floor(map_y, map_x)
-                        # strictly encloses {floor-1, floor, floor+1, floor+2} + union with dec_mask_roi for
-                        # ext_bg_roi reuse). Bit-exact on every active pixel, skips solid torso interiors!
+                        # strictly encloses {floor-1, floor, floor+1, floor+2} + union with dec_mask_roi and
+                        # interior-hole background pixels for exact ext_bg_roi parity).
                         src_need_u8 = np.zeros((sh_s, sw_s), dtype=np.uint8)
-                        my_act = np.clip(np.floor(map_y[dec_mask_roi]).astype(np.intp), 0, sh_s - 1)
-                        mx_act = np.clip(np.floor(map_x[dec_mask_roi]).astype(np.intp), 0, sw_s - 1)
-                        src_need_u8[my_act, mx_act] = 1
-                        src_need_u8 = cv2.dilate(src_need_u8, np.ones((7, 7), dtype=np.uint8))
-                        src_need_u8[oy_off : oy_off + rh, ox_off : ox_off + rw][dec_mask_roi] = 1
+                        if bool(dec_mask_roi.any()):
+                            dy_nz, dx_nz = np.nonzero(dec_mask_roi)
+                            dy0_d, dy1_d = int(dy_nz.min()), int(dy_nz.max()) + 1
+                            dx0_d, dx1_d = int(dx_nz.min()), int(dx_nz.max()) + 1
+                            dec_bbox = (dy0_d, dy1_d, dx0_d, dx1_d)
+                            my_act = np.clip(np.floor(map_y[dec_mask_roi]).astype(np.intp), 0, sh_s - 1)
+                            mx_act = np.clip(np.floor(map_x[dec_mask_roi]).astype(np.intp), 0, sw_s - 1)
+                            src_need_u8[my_act, mx_act] = 1
+                            src_need_u8 = cv2.dilate(src_need_u8, _RECT_7X7)
+                            src_need_u8[oy_off : oy_off + rh, ox_off : ox_off + rw][dec_mask_roi] = 1
+                        if has_need_hole:
+                            assert need_hole_bg is not None
+                            src_need_u8[oy_off : oy_off + rh, ox_off : ox_off + rw][need_hole_bg] = 1
                         active_src_mask = src_need_u8 > 0
 
-                        premul_fg, rel_src, premul_full_dec, _, ext_bg_src, ext_bg_valid_src = _decontaminate_premul_fg(
+                        (
+                            premul_fg,
+                            rel_src,
+                            premul_full_dec,
+                            _,
+                            ext_bg_src,
+                            ext_bg_valid_src,
+                            full_pp_src,
+                        ) = _decontaminate_premul_fg(
                             src_crop,
                             a0_src,
                             occ_excl_src=occ_excl_src,
@@ -1303,46 +1413,38 @@ def _finalize_and_remap_roi(
                             active_src_mask=active_src_mask,
                             premul_base=premul_base,
                             occ_bg_src=occ_bg_src,
+                            return_full_pp=True,
                         )
 
-        if occ_excl_src is not None:
-            occ_keep_s = np.clip(np.float32(1.0) - occ_excl_src, np.float32(0.0), np.float32(1.0))[..., None]
-            premul_fg = premul_fg * occ_keep_s
-            if premul_full_dec is not None:
-                premul_full_dec = premul_full_dec * occ_keep_s
+        if dual_path:
+            if premul_fg is not premul_base:
+                packed_4[..., :3] = premul_fg
+                packed_4[..., 3] = w_src
+                remapped_4 = cv2.remap(
+                    packed_4, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+                )
+                w_premul = remapped_4[..., :3]
+                w_den_raw = remapped_4[..., 3]
+                _fill_fg_w()
+                _detect_interior_holes()
+            if premul_full_dec is not None and occ_keep_s is not None:
+                premul_full_dec = premul_full_dec * occ_keep_s[..., None]
+        else:
+            if occ_keep_s is not None and premul_fg is not premul_base:
+                premul_fg = premul_fg * occ_keep_s[..., None]
+            if premul_full_dec is not None and occ_keep_s is not None:
+                premul_full_dec = premul_full_dec * occ_keep_s[..., None]
+            packed_4[..., :3] = premul_fg
+            packed_4[..., 3] = w_src
+            remapped_4 = cv2.remap(
+                packed_4, map_x, map_y, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
+            )
+            w_premul = remapped_4[..., :3]
+            w_den_raw = remapped_4[..., 3]
+            _fill_fg_w()
+            _detect_interior_holes()
 
-        packed_4 = np.empty((sh_s, sw_s, 4), dtype=np.float32)
-        packed_4[..., :3] = premul_fg
-        packed_4[..., 3] = w_src
-        remapped_4 = cv2.remap(
-            packed_4,
-            map_x,
-            map_y,
-            interpolation=cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_REPLICATE,
-        )
-        w_premul = remapped_4[..., :3]
-        w_den_raw = remapped_4[..., 3]
-        valid_w_den = w_den_raw >= np.float32(0.04)
-        valid_fg_div = w_den_raw >= np.float32(0.015)
-
-        # Divide by unclipped cubic-weighted denominator w_den_raw so DC gain == 1.0 exactly on step edges!
-        fg_w = np.where(
-            valid_fg_div[..., None],
-            np.clip(w_premul / np.maximum(w_den_raw[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0)),
-            orig_roi,
-        )
-
-        interior_holes: np.ndarray | None = None
-        if has_occ and occ_roi is not None:
-            fg_chest = (chest_roi > np.float32(0.20)) & (a1_roi >= np.float32(0.04))
-            interior_holes = (~valid_w_den) & (a1_roi >= np.float32(0.04)) & (occ_roi < np.float32(0.99)) & moved_sil
-            if has_external_matte:
-                chest_holes = interior_holes & (chest_roi > np.float32(0.20))
-                chest_area = max(float(fg_chest.sum()), 1.0)
-                hole_frac = float(chest_holes.sum()) / chest_area
-
-        has_holes = interior_holes is not None and bool(interior_holes.any())
+        assert w_den_raw is not None and fg_w is not None and fb_w is not None
 
         # Dual clean-background & decontamination weight:
         #   - Fast path (premul_full_dec is None & rel_src is not None): rel_src == 1.0 everywhere
@@ -1379,19 +1481,20 @@ def _finalize_and_remap_roi(
                         borderMode=cv2.BORDER_REPLICATE,
                     )
                 w_den_sub = w_den_raw[dy0_d:dy1_d, dx0_d:dx1_d]
-                v_div_sub = valid_fg_div[dy0_d:dy1_d, dx0_d:dx1_d]
-                orig_sub = orig_roi[dy0_d:dy1_d, dx0_d:dx1_d]
-                fg_full_sub = np.where(
-                    v_div_sub[..., None],
-                    np.clip(
-                        remapped_full_sub / np.maximum(w_den_sub[..., None], np.float32(0.015)),
-                        np.float32(0.0),
-                        np.float32(1.0),
-                    ),
-                    orig_sub,
+                fb_sub = fb_w[dy0_d:dy1_d, dx0_d:dx1_d]
+                np.divide(
+                    remapped_full_sub,
+                    np.maximum(w_den_sub, np.float32(0.015))[..., None],
+                    out=remapped_full_sub,
                 )
-                dec_sub = dec_eff_pre[dy0_d:dy1_d, dx0_d:dx1_d, None]
+                np.clip(remapped_full_sub, np.float32(0.0), np.float32(1.0), out=remapped_full_sub)
+                fg_full_sub = remapped_full_sub
+                orig_sub = orig_roi[dy0_d:dy1_d, dx0_d:dx1_d]
+                fg_full_sub -= orig_sub
+                fg_full_sub *= fb_sub[..., None]
+                fg_full_sub += orig_sub
                 fg_w_sub = fg_w[dy0_d:dy1_d, dx0_d:dx1_d]
+                dec_sub = dec_eff_pre[dy0_d:dy1_d, dx0_d:dx1_d, None]
                 fg_w[dy0_d:dy1_d, dx0_d:dx1_d] = fg_w_sub + dec_sub * (fg_full_sub - fg_w_sub)
                 bg_clean_w = _smootherstep_f32(a0_roi, 0.015, 0.035) * dec_eff_pre
 
@@ -1404,6 +1507,48 @@ def _finalize_and_remap_roi(
         fill_req = (soft_fill | interior_holes) if has_holes else soft_fill
         has_vac = bool(vacated.any())
         need_bg_plate = has_vac or bool(fill_req.any())
+
+        src_is_roi = oy_off == 0 and ox_off == 0 and sh_s == rh and sw_s == rw
+
+        def _would_build_full(unobs_mask: np.ndarray, alpha: np.ndarray, v1: np.ndarray | None) -> bool:
+            sh_m, sw_m = unobs_mask.shape[:2]
+            ys_u, xs_u = np.nonzero(unobs_mask)
+            if ys_u.size == 0:
+                return False
+            pad = max(36, (1 << 4) * 2 + 5 + 8)
+            cy0 = max(0, int(ys_u.min()) - pad)
+            cy1 = min(sh_m, int(ys_u.max()) + 1 + pad)
+            cx0 = max(0, int(xs_u.min()) - pad)
+            cx1 = min(sw_m, int(xs_u.max()) + 1 + pad)
+            crop_area = (cy1 - cy0) * (cx1 - cx0)
+            if crop_area < int(0.75 * sh_m * sw_m):
+                a_crop = alpha[cy0:cy1, cx0:cx1]
+                v1_crop = v1[cy0:cy1, cx0:cx1] if v1 is not None else None
+                has_seed = bool((a_crop < np.float32(0.02)).any()) or (v1_crop is not None and bool(v1_crop.any()))
+                if has_seed:
+                    return False
+            return True
+
+        def _run_tier2_reuse(
+            src_f32: np.ndarray,
+            alpha_f32: np.ndarray,
+            unobs_mask: np.ndarray | None,
+            bg_t1: np.ndarray | None,
+            valid_t1: np.ndarray | None,
+        ) -> np.ndarray:
+            assert full_pp_src is not None
+            use_seed = bg_t1 is not None and valid_t1 is not None and bool(valid_t1.any())
+            if unobs_mask is not None and unobs_mask.shape == src_f32.shape[:2]:
+                ys_u, _ = np.nonzero(unobs_mask)
+                if ys_u.size == 0:
+                    if use_seed:
+                        assert bg_t1 is not None and valid_t1 is not None
+                        return np.where(valid_t1[..., None], bg_t1, src_f32).astype(np.float32, copy=False)
+                    return src_f32
+            if use_seed:
+                assert bg_t1 is not None and valid_t1 is not None
+                return np.where(valid_t1[..., None], bg_t1, full_pp_src).astype(np.float32, copy=False)
+            return full_pp_src
 
         if need_bg_plate:
             B_roi = None
@@ -1440,23 +1585,37 @@ def _finalize_and_remap_roi(
                         roi_has_seed = bool((a0_bg_roi < np.float32(0.02)).any()) or bool(b_fin_roi.any())
                         src_has_seed = bool((a0_bg_src < np.float32(0.02)).any()) or bool(b_fin_src.any())
                         if roi_has_seed or not src_has_seed:
-                            B_roi = _run_cropped_tier2_pull_push(
-                                orig_roi,
-                                a0_bg_roi,
-                                unobs_fill_b,
-                                bg_t1=b_safe_roi,
-                                valid_t1=b_fin_roi,
-                            )
+                            if (
+                                full_pp_src is not None
+                                and src_is_roi
+                                and _would_build_full(
+                                    unobs_fill_b, a0_bg_roi, b_fin_roi if bool(b_fin_roi.any()) else None
+                                )
+                            ):
+                                B_roi = _run_tier2_reuse(orig_roi, a0_bg_roi, unobs_fill_b, b_safe_roi, b_fin_roi)
+                            else:
+                                B_roi = _run_cropped_tier2_pull_push(
+                                    orig_roi,
+                                    a0_bg_roi,
+                                    unobs_fill_b,
+                                    bg_t1=b_safe_roi,
+                                    valid_t1=b_fin_roi,
+                                )
                         else:
                             unobs_fill_src = np.zeros(a0_src.shape, dtype=bool)
                             unobs_fill_src[oy_off : oy_off + rh, ox_off : ox_off + rw] = unobs_fill_b
-                            B_src = _run_cropped_tier2_pull_push(
-                                src_crop,
-                                a0_bg_src,
-                                unobs_fill_src,
-                                bg_t1=b_safe_src,
-                                valid_t1=b_fin_src,
-                            )
+                            if full_pp_src is not None and _would_build_full(
+                                unobs_fill_src, a0_bg_src, b_fin_src if bool(b_fin_src.any()) else None
+                            ):
+                                B_src = _run_tier2_reuse(src_crop, a0_bg_src, unobs_fill_src, b_safe_src, b_fin_src)
+                            else:
+                                B_src = _run_cropped_tier2_pull_push(
+                                    src_crop,
+                                    a0_bg_src,
+                                    unobs_fill_src,
+                                    bg_t1=b_safe_src,
+                                    valid_t1=b_fin_src,
+                                )
                             B_roi = B_src[oy_off : oy_off + rh, ox_off : ox_off + rw]
                 unobs_frac = 1.0 if has_vac else 0.0
 
@@ -1478,59 +1637,92 @@ def _finalize_and_remap_roi(
                         roi_has_seed = bool((a0_bg_roi < np.float32(0.02)).any()) or bool(t1_valid_roi.any())
                         src_has_seed = bool((a0_bg_src < np.float32(0.02)).any()) or bool(t1_valid_src.any())
                         if roi_has_seed or not src_has_seed:
-                            B_roi = _run_cropped_tier2_pull_push(
-                                orig_roi,
-                                a0_bg_roi,
-                                unobs_fill_roi,
-                                bg_t1=t1_bg_roi,
-                                valid_t1=t1_valid_roi,
-                            )
+                            if (
+                                full_pp_src is not None
+                                and src_is_roi
+                                and _would_build_full(
+                                    unobs_fill_roi, a0_bg_roi, t1_valid_roi if bool(t1_valid_roi.any()) else None
+                                )
+                            ):
+                                B_roi = _run_tier2_reuse(orig_roi, a0_bg_roi, unobs_fill_roi, t1_bg_roi, t1_valid_roi)
+                            else:
+                                B_roi = _run_cropped_tier2_pull_push(
+                                    orig_roi,
+                                    a0_bg_roi,
+                                    unobs_fill_roi,
+                                    bg_t1=t1_bg_roi,
+                                    valid_t1=t1_valid_roi,
+                                )
                         else:
                             unobs_fill_src = np.zeros(a0_src.shape, dtype=bool)
                             unobs_fill_src[oy_off : oy_off + rh, ox_off : ox_off + rw] = unobs_fill_roi
-                            B_src = _run_cropped_tier2_pull_push(
-                                src_crop,
-                                a0_bg_src,
-                                unobs_fill_src,
-                                bg_t1=t1_bg_src,
-                                valid_t1=t1_valid_src,
-                            )
+                            if full_pp_src is not None and _would_build_full(
+                                unobs_fill_src, a0_bg_src, t1_valid_src if bool(t1_valid_src.any()) else None
+                            ):
+                                B_src = _run_tier2_reuse(src_crop, a0_bg_src, unobs_fill_src, t1_bg_src, t1_valid_src)
+                            else:
+                                B_src = _run_cropped_tier2_pull_push(
+                                    src_crop,
+                                    a0_bg_src,
+                                    unobs_fill_src,
+                                    bg_t1=t1_bg_src,
+                                    valid_t1=t1_valid_src,
+                                )
                             B_roi = B_src[oy_off : oy_off + rh, ox_off : ox_off + rw]
                 else:
                     eff_shot_plate = None if t1_pre_checked else shot_clean_plate
                     if bool((a0_bg_roi < np.float32(0.02)).any()) or not bool((a0_bg_src < np.float32(0.02)).any()):
-                        B_roi, u_frac = resolve_clean_plate_roi(
-                            orig_roi,
-                            a0_bg_roi,
-                            shot_plate=eff_shot_plate,
-                            lt=shot_local_t,
-                            x0=x0,
-                            y0=y0,
-                            x1=x1,
-                            y1=y1,
-                            vacated_mask=vacated,
-                            fill_mask=fill_req,
-                        )
-                        unobs_frac = float(u_frac) if has_vac else 0.0
+                        req_fill_roi = (fill_req | vacated) if has_vac else fill_req
+                        if (
+                            full_pp_src is not None
+                            and eff_shot_plate is None
+                            and src_is_roi
+                            and _would_build_full(req_fill_roi, a0_bg_roi, None)
+                        ):
+                            B_roi = _run_tier2_reuse(orig_roi, a0_bg_roi, req_fill_roi, None, None)
+                            unobs_frac = 1.0 if has_vac else 0.0
+                        else:
+                            B_roi, u_frac = resolve_clean_plate_roi(
+                                orig_roi,
+                                a0_bg_roi,
+                                shot_plate=eff_shot_plate,
+                                lt=shot_local_t,
+                                x0=x0,
+                                y0=y0,
+                                x1=x1,
+                                y1=y1,
+                                vacated_mask=vacated,
+                                fill_mask=fill_req,
+                            )
+                            unobs_frac = float(u_frac) if has_vac else 0.0
                     else:
                         vac_src = np.zeros(a0_src.shape, dtype=bool)
                         vac_src[oy_off : oy_off + rh, ox_off : ox_off + rw] = vacated
                         fill_src = np.zeros(a0_src.shape, dtype=bool)
                         fill_src[oy_off : oy_off + rh, ox_off : ox_off + rw] = fill_req
-                        B_src, u_frac = resolve_clean_plate_roi(
-                            src_crop,
-                            a0_bg_src,
-                            shot_plate=eff_shot_plate,
-                            lt=shot_local_t,
-                            x0=sx0,
-                            y0=sy0,
-                            x1=sx1,
-                            y1=sy1,
-                            vacated_mask=vac_src,
-                            fill_mask=fill_src,
-                        )
+                        req_fill_src = (fill_src | vac_src) if has_vac else fill_src
+                        if (
+                            full_pp_src is not None
+                            and eff_shot_plate is None
+                            and _would_build_full(req_fill_src, a0_bg_src, None)
+                        ):
+                            B_src = _run_tier2_reuse(src_crop, a0_bg_src, req_fill_src, None, None)
+                            unobs_frac = 1.0 if has_vac else 0.0
+                        else:
+                            B_src, u_frac = resolve_clean_plate_roi(
+                                src_crop,
+                                a0_bg_src,
+                                shot_plate=eff_shot_plate,
+                                lt=shot_local_t,
+                                x0=sx0,
+                                y0=sy0,
+                                x1=sx1,
+                                y1=sy1,
+                                vacated_mask=vac_src,
+                                fill_mask=fill_src,
+                            )
+                            unobs_frac = float(u_frac) if has_vac else 0.0
                         B_roi = B_src[oy_off : oy_off + rh, ox_off : ox_off + rw]
-                        unobs_frac = float(u_frac) if has_vac else 0.0
             # Where Tier-2 exterior decontamination ran (no Tier-1 plate, non-vacated soft edge), reuse the
             # IDENTICAL exterior background estimate ext_bg_src that decontaminated fg_w so
             # a * (I - (1-a)*B_est)/a + (1-a)*B_est == I identically on tangential linear gradients!
@@ -1572,7 +1764,8 @@ def _finalize_and_remap_roi(
         comp += orig_roi
         a1_3 = a1_roi[..., None]
         comp *= np.float32(1.0) - a1_3
-        comp += a1_3 * fg_w
+        fg_w *= a1_3
+        comp += fg_w
         comp -= orig_roi
         comp *= motion_gate[..., None]
         comp += orig_roi
@@ -1606,9 +1799,10 @@ def _finalize_and_remap_roi(
         )
 
         if out_is_u8:
-            roi_u8_out = np.clip(np.rint(comp * np.float32(255.0)), np.float32(0.0), np.float32(255.0)).astype(
-                np.uint8
-            )
+            comp *= np.float32(255.0)
+            np.rint(comp, out=comp)
+            np.clip(comp, np.float32(0.0), np.float32(255.0), out=comp)
+            roi_u8_out = comp.astype(np.uint8)
             if bool(write_mask.any()):
                 out_roi_view = out_frame[y0:y1, x0:x1]
                 if out_frame.flags.c_contiguous and out_roi_view.strides[-1] == 1:
@@ -1648,7 +1842,8 @@ def _finalize_and_remap_roi(
         _write_comp_mask_dst(comp_mask_dst, y0, y1, x0, x1, cm_roi, cm_roi_u8=cm_roi_u8)
     else:
         if frame_is_u8:
-            src_crop = np.ascontiguousarray(frame_img[sy0:sy1, sx0:sx1]).astype(np.float32) * np.float32(1.0 / 255.0)
+            src_crop = frame_img[sy0:sy1, sx0:sx1].astype(np.float32)
+            src_crop *= np.float32(1.0 / 255.0)
             orig_roi = src_crop[y0 - sy0 : y1 - sy0, x0 - sx0 : x1 - sx0]
         else:
             src_view_f = frame_img[sy0:sy1, sx0:sx1]

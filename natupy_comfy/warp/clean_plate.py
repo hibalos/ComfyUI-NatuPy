@@ -56,6 +56,8 @@ def _sample_single_matte_window(
     wy1: int,
     frame_h: int,
     frame_w: int,
+    *,
+    skip_finite: bool = False,
 ) -> np.ndarray | None:
     """Sample a single AlphaROI or full-frame mask onto pixel window [wy0:wy1, wx0:wx1]."""
     wh, ww = wy1 - wy0, wx1 - wx0
@@ -64,7 +66,7 @@ def _sample_single_matte_window(
     if isinstance(matte, np.ndarray):
         if matte.ndim != 2 or matte.shape[:2] != (frame_h, frame_w):
             return None
-        if not _array_is_finite(matte):
+        if not skip_finite and not _array_is_finite(matte):
             return None
         out = np.zeros((wh, ww), dtype=np.float32)
         ix0, iy0 = max(wx0, 0), max(wy0, 0)
@@ -78,7 +80,7 @@ def _sample_single_matte_window(
         return out
 
     m = getattr(matte, "mask_f32", None)
-    if m is None or m.size == 0 or m.ndim != 2 or not _array_is_finite(m):
+    if m is None or m.size == 0 or m.ndim != 2 or (not skip_finite and not _array_is_finite(m)):
         return None
     out = np.zeros((wh, ww), dtype=np.float32)
     mx0, my0, mx1, my1 = int(matte.x0), int(matte.y0), int(matte.x1), int(matte.y1)
@@ -122,8 +124,7 @@ def _sample_single_matte_window(
                     m_aff,
                     (ow, oh),
                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
-                    borderMode=cv2.BORDER_CONSTANT,
-                    borderValue=0.0,
+                    borderMode=cv2.BORDER_REPLICATE,
                 ),
                 np.float32(0.0),
                 np.float32(1.0),
@@ -174,6 +175,8 @@ def _sample_matte_alpha_window(
     wy1: int,
     frame_h: int,
     frame_w: int,
+    *,
+    skip_finite: bool = False,
 ) -> np.ndarray | None:
     """Sample an AlphaROI, full-frame mask, or sequence of mattes onto [wy0:wy1, wx0:wx1]."""
     if matte_entry is None:
@@ -183,7 +186,9 @@ def _sample_matte_alpha_window(
             return None
         acc: np.ndarray | None = None
         for item in matte_entry:
-            a = _sample_single_matte_window(item, wx0, wy0, wx1, wy1, frame_h, frame_w)
+            a = _sample_single_matte_window(
+                item, wx0, wy0, wx1, wy1, frame_h, frame_w, skip_finite=skip_finite
+            )
             if a is None:
                 return None
             if acc is None:
@@ -191,7 +196,21 @@ def _sample_matte_alpha_window(
             else:
                 np.maximum(acc, a, out=acc)
         return acc
-    return _sample_single_matte_window(matte_entry, wx0, wy0, wx1, wy1, frame_h, frame_w)
+    return _sample_single_matte_window(
+        matte_entry, wx0, wy0, wx1, wy1, frame_h, frame_w, skip_finite=skip_finite
+    )
+
+
+def _matte_entry_samplable(matte_entry: Any, frame_h: int, frame_w: int) -> bool:
+    """Lightweight one-shot validation matching _sample_matte_alpha_window null conditions."""
+    if matte_entry is None:
+        return False
+    if isinstance(matte_entry, (list, tuple)):
+        return len(matte_entry) > 0 and all(_matte_entry_samplable(item, frame_h, frame_w) for item in matte_entry)
+    if isinstance(matte_entry, np.ndarray):
+        return matte_entry.ndim == 2 and matte_entry.shape[:2] == (frame_h, frame_w) and _array_is_finite(matte_entry)
+    m = getattr(matte_entry, "mask_f32", None)
+    return m is not None and m.size > 0 and m.ndim == 2 and _array_is_finite(m)
 
 
 def _matte_bbox_xyxy(matte_entry: Any, frame_h: int, frame_w: int) -> tuple[int, int, int, int] | None:
@@ -232,8 +251,7 @@ def _matte_bbox_xyxy(matte_entry: Any, frame_h: int, frame_w: int) -> tuple[int,
     return (x0, y0, x1, y1) if (x1 > x0 and y1 > y0) else None
 
 
-def _frame_slice_to_f32(frame: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
-    sl = frame[y0:y1, x0:x1, :3]
+def _arr_to_f32(sl: np.ndarray) -> np.ndarray:
     if sl.dtype == np.uint8:
         out = np.ascontiguousarray(sl).astype(np.float32)
         out *= np.float32(1.0 / 255.0)
@@ -247,6 +265,10 @@ def _frame_slice_to_f32(frame: np.ndarray, y0: int, y1: int, x0: int, x1: int) -
         np.clip(np.where(fin, arr, np.float32(0.0)), np.float32(0.0), np.float32(1.0)),
         np.float32(np.nan),
     )
+
+
+def _frame_slice_to_f32(frame: np.ndarray, y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+    return _arr_to_f32(frame[y0:y1, x0:x1, :3])
 
 
 def _snap_shift(shift: float) -> tuple[int, float]:
@@ -330,7 +352,9 @@ def _translate_bilinear_rgb_valid(
             partial = None
             w_sum = None
         else:
-            w_sum = v0.astype(np.float32) * np.float32(w0) + v1.astype(np.float32) * np.float32(w1)
+            w_sum = v0.astype(np.float32)
+            w_sum *= np.float32(w0)
+            w_sum += v1.astype(np.float32) * np.float32(w1)
             valid_sub = w_sum > thr
             if not bool(valid_sub.any()):
                 return None
@@ -363,7 +387,9 @@ def _translate_bilinear_rgb_valid(
             partial = None
             w_sum = None
         else:
-            w_sum = v0.astype(np.float32) * np.float32(w0) + v1.astype(np.float32) * np.float32(w1)
+            w_sum = v0.astype(np.float32)
+            w_sum *= np.float32(w0)
+            w_sum += v1.astype(np.float32) * np.float32(w1)
             valid_sub = w_sum > thr
             if not bool(valid_sub.any()):
                 return None
@@ -402,12 +428,11 @@ def _translate_bilinear_rgb_valid(
         partial = None
         w_sum = None
     else:
-        w_sum = (
-            v00.astype(np.float32) * np.float32(w00)
-            + v01.astype(np.float32) * np.float32(w01)
-            + v10.astype(np.float32) * np.float32(w10)
-            + v11.astype(np.float32) * np.float32(w11)
-        )
+        w_sum = v00.astype(np.float32)
+        w_sum *= np.float32(w00)
+        w_sum += v01.astype(np.float32) * np.float32(w01)
+        w_sum += v10.astype(np.float32) * np.float32(w10)
+        w_sum += v11.astype(np.float32) * np.float32(w11)
         valid_sub = w_sum > thr
         if not bool(valid_sub.any()):
             return None
@@ -487,10 +512,8 @@ class ShotCleanPlate:
         rx0_i, ry0_i, rx1_i, ry1_i = int(rx0), int(ry0), int(rx1), int(ry1)
         dh = max(0, ry1_i - ry0_i)
         dw = max(0, rx1_i - rx0_i)
-        out_bg = np.zeros((dh, dw, 3), dtype=np.float32)
-        out_valid = np.zeros((dh, dw), dtype=bool)
         if dh == 0 or dw == 0 or self.bg_rgb_f32.size == 0 or self.valid_mask.size == 0:
-            return (out_bg, out_valid)
+            return (np.zeros((dh, dw, 3), dtype=np.float32), np.zeros((dh, dw), dtype=bool))
 
         n_cam = min(len(self.cam_cum_dx), len(self.cam_cum_dy))
         if n_cam > 0:
@@ -501,7 +524,7 @@ class ShotCleanPlate:
             cdx = 0.0
             cdy = 0.0
         if not (math.isfinite(cdx) and math.isfinite(cdy)):
-            return (out_bg, out_valid)
+            return (np.zeros((dh, dw, 3), dtype=np.float32), np.zeros((dh, dw), dtype=bool))
 
         # x_ref = x_lt - cdx; mosaic index mx = x_ref - self.x0 = (rx0_i + k) - (cdx + self.x0)
         shift_x0 = float(rx0_i) - (cdx + float(self.x0))
@@ -515,10 +538,15 @@ class ShotCleanPlate:
             dw,
             valid_thresh=0.95,
         )
-        if res is not None:
-            oy0, oy1, ox0, ox1, rgb_sub, valid_sub = res
-            out_bg[oy0:oy1, ox0:ox1] = rgb_sub
-            out_valid[oy0:oy1, ox0:ox1] = valid_sub
+        if res is None:
+            return (np.zeros((dh, dw, 3), dtype=np.float32), np.zeros((dh, dw), dtype=bool))
+        oy0, oy1, ox0, ox1, rgb_sub, valid_sub = res
+        if oy0 == 0 and oy1 == dh and ox0 == 0 and ox1 == dw:
+            return (rgb_sub, valid_sub)
+        out_bg = np.zeros((dh, dw, 3), dtype=np.float32)
+        out_valid = np.zeros((dh, dw), dtype=bool)
+        out_bg[oy0:oy1, ox0:ox1] = rgb_sub
+        out_valid[oy0:oy1, ox0:ox1] = valid_sub
         return (out_bg, out_valid)
 
 
@@ -578,30 +606,22 @@ def _estimate_order_independent_frame_gains(
     s_exp = max(1, int(math.ceil(math.sqrt(float(area) / float(target_px)))))
     sh_s = (rh + s_exp - 1) // s_exp
     sw_s = (rw + s_exp - 1) // s_exp
+    matte_ok_map = {lt: _matte_entry_samplable(person_mattes[lt], h, w) for lt in usable}
 
     def _sample_frame_mosaic(
         lt: int, stride: int
     ) -> tuple[int, int, int, int, np.ndarray, np.ndarray] | None:
         cdx_lt = float(cdx_arr[lt])
         cdy_lt = float(cdy_arr[lt])
+        if not matte_ok_map.get(lt, False):
+            return None
+        use_strip = (stride > 1) or ((rh * rw) > 131_072)
         if math.hypot(cdx_lt, cdy_lt) < 1e-3:
             ix0, iy0 = max(x0, 0), max(y0, 0)
             ix1, iy1 = min(x0 + rw, w), min(y0 + rh, h)
             if ix1 <= ix0 or iy1 <= iy0:
                 return None
             ih, iw = iy1 - iy0, ix1 - ix0
-            px0, py0 = ix0 - dil_pad, iy0 - dil_pad
-            px1, py1 = ix1 + dil_pad, iy1 + dil_pad
-            alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w)
-            if alpha_pad is None:
-                return None
-            fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
-            dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
-            dil_win = dil_u8[dil_pad : dil_pad + ih, dil_pad : dil_pad + iw] if dil_pad > 0 else dil_u8
-            rgb_win = _frame_slice_to_f32(frames_shot[lt], iy0, iy1, ix0, ix1)
-            ext_b = (dil_win == 0) if frame_is_u8 else ((dil_win == 0) & np.all(np.isfinite(rgb_win), axis=-1))
-            if not bool(ext_b.any()):
-                return None
             my0, my1 = iy0 - y0, iy1 - y0
             mx0, mx1 = ix0 - x0, ix1 - x0
             gy0 = (my0 + stride - 1) // stride
@@ -612,11 +632,61 @@ def _estimate_order_independent_frame_gains(
                 return None
             oy0 = gy0 * stride - my0
             ox0 = gx0 * stride - mx0
-            rgb_sub = rgb_win[oy0 : oy0 + (gy1 - gy0) * stride : stride, ox0 : ox0 + (gx1 - gx0) * stride : stride]
-            val_sub = ext_b[oy0 : oy0 + (gy1 - gy0) * stride : stride, ox0 : ox0 + (gx1 - gx0) * stride : stride]
-            if not bool(val_sub.any()):
+            nh, nw = gy1 - gy0, gx1 - gx0
+            if not use_strip:
+                px0, py0 = ix0 - dil_pad, iy0 - dil_pad
+                px1, py1 = ix1 + dil_pad, iy1 + dil_pad
+                alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w, skip_finite=True)
+                if alpha_pad is None:
+                    return None
+                fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
+                dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
+                dil_win = dil_u8[dil_pad : dil_pad + ih, dil_pad : dil_pad + iw] if dil_pad > 0 else dil_u8
+                rgb_win = _frame_slice_to_f32(frames_shot[lt], iy0, iy1, ix0, ix1)
+                ext_b = (dil_win == 0) if frame_is_u8 else ((dil_win == 0) & np.all(np.isfinite(rgb_win), axis=-1))
+                if not bool(ext_b.any()):
+                    return None
+                rgb_sub = rgb_win[oy0 : oy0 + nh * stride : stride, ox0 : ox0 + nw * stride : stride]
+                val_sub = ext_b[oy0 : oy0 + nh * stride : stride, ox0 : ox0 + nw * stride : stride]
+                if not bool(val_sub.any()):
+                    return None
+                return (gy0, gy1, gx0, gx1, rgb_sub, val_sub)
+
+            # Direct strided RGB extraction (no full-frame float32 conversion) + strip-bounded dilation
+            rgb_slice = frames_shot[lt][
+                iy0 + oy0 : iy0 + oy0 + nh * stride : stride,
+                ix0 + ox0 : ix0 + ox0 + nw * stride : stride,
+                :3,
+            ]
+            rgb_sub = _arr_to_f32(rgb_slice)
+            px0, px1 = ix0 - dil_pad, ix1 + dil_pad
+            strip_h = max(stride, 1_572_864 // max(1, iw))
+            strip_h = ((strip_h + stride - 1) // stride) * stride
+            row_positions = oy0 + np.arange(nh, dtype=np.intp) * stride
+            col_stop = ox0 + nw * stride
+            dil_val = np.zeros((nh, nw), dtype=bool)
+            for sy0 in range(0, ih, strip_h):
+                sy1 = min(ih, sy0 + strip_h)
+                k0 = int(np.searchsorted(row_positions, sy0, side="left"))
+                k1 = int(np.searchsorted(row_positions, sy1, side="left"))
+                if k1 <= k0:
+                    continue
+                py0_s = iy0 + sy0 - dil_pad
+                py1_s = iy0 + sy1 + dil_pad
+                alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0_s, px1, py1_s, h, w, skip_finite=True)
+                if alpha_pad is None:
+                    return None
+                fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
+                dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
+                strip_rows = sy1 - sy0
+                dil_strip = dil_u8[dil_pad : dil_pad + strip_rows, dil_pad : dil_pad + iw]
+                lr0 = int(row_positions[k0]) - sy0
+                dil_sub = dil_strip[lr0 : lr0 + (k1 - k0) * stride : stride, ox0:col_stop:stride]
+                dil_val[k0:k1, :] = dil_sub == 0
+            ext_b = dil_val if frame_is_u8 else (dil_val & np.all(np.isfinite(rgb_sub), axis=-1))
+            if not bool(ext_b.any()):
                 return None
-            return (gy0, gy1, gx0, gx1, rgb_sub, val_sub)
+            return (gy0, gy1, gx0, gx1, rgb_sub, ext_b)
 
         fx0 = max(0, int(math.floor(float(x0) + cdx_lt)) - 2)
         fy0 = max(0, int(math.floor(float(y0) + cdy_lt)) - 2)
@@ -625,174 +695,222 @@ def _estimate_order_independent_frame_gains(
         if fx1 <= fx0 or fy1 <= fy0:
             return None
         fh_s, fw_s = fy1 - fy0, fx1 - fx0
-        px0, py0 = fx0 - dil_pad, fy0 - dil_pad
-        px1, py1 = fx1 + dil_pad, fy1 + dil_pad
-        alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w)
-        if alpha_pad is None:
-            return None
-        fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
-        dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
-        dil_crop = dil_u8[dil_pad : dil_pad + fh_s, dil_pad : dil_pad + fw_s] if dil_pad > 0 else dil_u8
-        rgb_src = _frame_slice_to_f32(frames_shot[lt], fy0, fy1, fx0, fx1)
-        ext_src_b = (dil_crop == 0) if frame_is_u8 else ((dil_crop == 0) & np.all(np.isfinite(rgb_src), axis=-1))
-        if not bool(ext_src_b.any()):
-            return None
         shift_x0 = float(x0) + cdx_lt - float(fx0)
         shift_y0 = float(y0) + cdy_lt - float(fy0)
-        if stride > 1:
-            ix0_g, fx_g = _snap_shift(shift_x0)
-            iy0_g, fy_g = _snap_shift(shift_y0)
-            nx1_g = fx_g > 0.0
-            ny1_g = fy_g > 0.0
-            ox0_g = max(0, -ix0_g)
-            ox1_g = min(rw, fw_s - (1 if nx1_g else 0) - ix0_g)
-            oy0_g = max(0, -iy0_g)
-            oy1_g = min(rh, fh_s - (1 if ny1_g else 0) - iy0_g)
-            if ox1_g <= ox0_g or oy1_g <= oy0_g:
-                return None
-            gy0 = (oy0_g + stride - 1) // stride
-            gy1 = (oy1_g + stride - 1) // stride
-            gx0 = (ox0_g + stride - 1) // stride
-            gx1 = (ox1_g + stride - 1) // stride
-            if gy1 <= gy0 or gx1 <= gx0:
-                return None
-            sy_s0 = iy0_g + gy0 * stride
-            sy_s1 = iy0_g + gy1 * stride
-            sx_s0 = ix0_g + gx0 * stride
-            sx_s1 = ix0_g + gx1 * stride
-            if (not nx1_g) and (not ny1_g):
-                val_sub = ext_src_b[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                if not bool(val_sub.any()):
-                    return None
-                rgb_sub = rgb_src[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-            elif nx1_g and (not ny1_g):
-                w0, w1 = np.float32(1.0 - fx_g), np.float32(fx_g)
-                v0 = ext_src_b[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                v1 = ext_src_b[sy_s0:sy_s1:stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                v_all = v0 & v1
-                if min(1.0 - fx_g, fx_g) >= 0.01 + 1e-6:
-                    val_sub = v_all
-                    if not bool(val_sub.any()):
-                        return None
-                    part = None
-                    w_sum_g = None
-                else:
-                    w_sum_g = v0.astype(np.float32) * w0 + v1.astype(np.float32) * w1
-                    val_sub = w_sum_g > np.float32(0.99)
-                    if not bool(val_sub.any()):
-                        return None
-                    part = val_sub & (~v_all)
-                r0 = rgb_src[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                r1 = rgb_src[sy_s0:sy_s1:stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                rgb_sub = r0 * w0 + r1 * w1
-                if part is not None and bool(part.any()):
-                    assert w_sum_g is not None
-                    r0_p = np.where(v0[part][:, None], r0[part], np.float32(0.0))
-                    r1_p = np.where(v1[part][:, None], r1[part], np.float32(0.0))
-                    p_num = r0_p * w0 + r1_p * w1
-                    rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
-            elif (not nx1_g) and ny1_g:
-                w0, w1 = np.float32(1.0 - fy_g), np.float32(fy_g)
-                v0 = ext_src_b[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                v1 = ext_src_b[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0:sx_s1:stride]
-                v_all = v0 & v1
-                if min(1.0 - fy_g, fy_g) >= 0.01 + 1e-6:
-                    val_sub = v_all
-                    if not bool(val_sub.any()):
-                        return None
-                    part = None
-                    w_sum_g = None
-                else:
-                    w_sum_g = v0.astype(np.float32) * w0 + v1.astype(np.float32) * w1
-                    val_sub = w_sum_g > np.float32(0.99)
-                    if not bool(val_sub.any()):
-                        return None
-                    part = val_sub & (~v_all)
-                r0 = rgb_src[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                r1 = rgb_src[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0:sx_s1:stride]
-                rgb_sub = r0 * w0 + r1 * w1
-                if part is not None and bool(part.any()):
-                    assert w_sum_g is not None
-                    r0_p = np.where(v0[part][:, None], r0[part], np.float32(0.0))
-                    r1_p = np.where(v1[part][:, None], r1[part], np.float32(0.0))
-                    p_num = r0_p * w0 + r1_p * w1
-                    rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
-            else:
-                w00 = (1.0 - fx_g) * (1.0 - fy_g)
-                w01 = fx_g * (1.0 - fy_g)
-                w10 = (1.0 - fx_g) * fy_g
-                w11 = fx_g * fy_g
-                v00 = ext_src_b[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                v01 = ext_src_b[sy_s0:sy_s1:stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                v10 = ext_src_b[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0:sx_s1:stride]
-                v11 = ext_src_b[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                v_all = (v00 & v01) & (v10 & v11)
-                if min(w00, w01, w10, w11) >= 0.01 + 1e-6:
-                    val_sub = v_all
-                    if not bool(val_sub.any()):
-                        return None
-                    part = None
-                    w_sum_g = None
-                else:
-                    w_sum_g = (
-                        v00.astype(np.float32) * np.float32(w00)
-                        + v01.astype(np.float32) * np.float32(w01)
-                        + v10.astype(np.float32) * np.float32(w10)
-                        + v11.astype(np.float32) * np.float32(w11)
-                    )
-                    val_sub = w_sum_g > np.float32(0.99)
-                    if not bool(val_sub.any()):
-                        return None
-                    part = val_sub & (~v_all)
-                r00 = rgb_src[sy_s0:sy_s1:stride, sx_s0:sx_s1:stride]
-                r01 = rgb_src[sy_s0:sy_s1:stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                r10 = rgb_src[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0:sx_s1:stride]
-                r11 = rgb_src[sy_s0 + 1 : sy_s1 + 1 : stride, sx_s0 + 1 : sx_s1 + 1 : stride]
-                rgb_sub = (
-                    r00 * np.float32(w00)
-                    + r01 * np.float32(w01)
-                    + r10 * np.float32(w10)
-                    + r11 * np.float32(w11)
-                )
-                if part is not None and bool(part.any()):
-                    assert w_sum_g is not None
-                    r00_p = np.where(v00[part][:, None], r00[part], np.float32(0.0))
-                    r01_p = np.where(v01[part][:, None], r01[part], np.float32(0.0))
-                    r10_p = np.where(v10[part][:, None], r10[part], np.float32(0.0))
-                    r11_p = np.where(v11[part][:, None], r11[part], np.float32(0.0))
-                    p_num = (
-                        r00_p * np.float32(w00)
-                        + r01_p * np.float32(w01)
-                        + r10_p * np.float32(w10)
-                        + r11_p * np.float32(w11)
-                    )
-                    rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
-            if not frame_is_u8:
-                np.clip(rgb_sub, np.float32(0.0), np.float32(1.0), out=rgb_sub)
-                val_sub = val_sub & np.all(np.isfinite(rgb_sub), axis=-1)
-                if not bool(val_sub.any()):
-                    return None
-            return (gy0, gy1, gx0, gx1, rgb_sub, val_sub)
 
-        shifted = _translate_bilinear_rgb_valid(
-            rgb_src,
-            ext_src_b,
-            shift_x0,
-            shift_y0,
-            rh,
-            rw,
-            valid_thresh=0.99,
-            zero_invalid=False,
-            clip_unit=(not frame_is_u8),
-        )
-        if shifted is None:
+        if not use_strip:
+            px0, py0 = fx0 - dil_pad, fy0 - dil_pad
+            px1, py1 = fx1 + dil_pad, fy1 + dil_pad
+            alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w, skip_finite=True)
+            if alpha_pad is None:
+                return None
+            fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
+            dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
+            dil_crop = dil_u8[dil_pad : dil_pad + fh_s, dil_pad : dil_pad + fw_s] if dil_pad > 0 else dil_u8
+            rgb_src = _frame_slice_to_f32(frames_shot[lt], fy0, fy1, fx0, fx1)
+            ext_src_b = (dil_crop == 0) if frame_is_u8 else ((dil_crop == 0) & np.all(np.isfinite(rgb_src), axis=-1))
+            if not bool(ext_src_b.any()):
+                return None
+            shifted = _translate_bilinear_rgb_valid(
+                rgb_src,
+                ext_src_b,
+                shift_x0,
+                shift_y0,
+                rh,
+                rw,
+                valid_thresh=0.99,
+                zero_invalid=False,
+                clip_unit=(not frame_is_u8),
+            )
+            if shifted is None:
+                return None
+            my0, my1, mx0, mx1, rgb_clean, pure = shifted
+            if not frame_is_u8:
+                pure = pure & np.all(np.isfinite(rgb_clean), axis=-1)
+            if not bool(pure.any()):
+                return None
+            return (my0, my1, mx0, mx1, rgb_clean, pure)
+
+        ix0_g, fx_g = _snap_shift(shift_x0)
+        iy0_g, fy_g = _snap_shift(shift_y0)
+        nx1_g = fx_g > 0.0
+        ny1_g = fy_g > 0.0
+        ox0_g = max(0, -ix0_g)
+        ox1_g = min(rw, fw_s - (1 if nx1_g else 0) - ix0_g)
+        oy0_g = max(0, -iy0_g)
+        oy1_g = min(rh, fh_s - (1 if ny1_g else 0) - iy0_g)
+        if ox1_g <= ox0_g or oy1_g <= oy0_g:
             return None
-        my0, my1, mx0, mx1, rgb_clean, pure = shifted
+        gy0 = (oy0_g + stride - 1) // stride
+        gy1 = (oy1_g + stride - 1) // stride
+        gx0 = (ox0_g + stride - 1) // stride
+        gx1 = (ox1_g + stride - 1) // stride
+        if gy1 <= gy0 or gx1 <= gx0:
+            return None
+        sy_s0 = iy0_g + gy0 * stride
+        sy_s1 = iy0_g + gy1 * stride
+        sx_s0 = ix0_g + gx0 * stride
+        sx_s1 = ix0_g + gx1 * stride
+        n_rows, n_cols = gy1 - gy0, gx1 - gx0
+        frame_lt = frames_shot[lt]
+        taps: dict[tuple[int, int], np.ndarray] = {}
+        for dr in ([0, 1] if ny1_g else [0]):
+            for dc in ([0, 1] if nx1_g else [0]):
+                sl = frame_lt[
+                    fy0 + sy_s0 + dr : fy0 + sy_s1 + dr : stride,
+                    fx0 + sx_s0 + dc : fx0 + sx_s1 + dc : stride,
+                    :3,
+                ]
+                taps[(dr, dc)] = _arr_to_f32(sl)
+        base_rows = sy_s0 + np.arange(n_rows, dtype=np.intp) * stride
+        px0, px1 = fx0 - dil_pad, fx1 + dil_pad
+        strip_h = max(stride, 1_572_864 // max(1, fw_s))
+        strip_h = ((strip_h + stride - 1) // stride) * stride
+        dil_taps = {key: np.zeros((n_rows, n_cols), dtype=bool) for key in taps}
+        extra_rows = 1 if ny1_g else 0
+        for sy0 in range(0, fh_s, strip_h):
+            sy1 = min(fh_s, sy0 + strip_h)
+            k0 = int(np.searchsorted(base_rows, sy0, side="left"))
+            k1 = int(np.searchsorted(base_rows, sy1, side="left"))
+            if k1 <= k0:
+                continue
+            dil_rows_end = min(fh_s, sy1 + extra_rows)
+            py0_s = fy0 + sy0 - dil_pad
+            py1_s = fy0 + dil_rows_end + dil_pad
+            alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0_s, px1, py1_s, h, w, skip_finite=True)
+            if alpha_pad is None:
+                return None
+            fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
+            dil_u8 = cv2.dilate(fg_u8, dil_kernel) if dil_kernel is not None else fg_u8
+            n_drows = dil_rows_end - sy0
+            dil_win = dil_u8[dil_pad : dil_pad + n_drows, dil_pad : dil_pad + fw_s]
+            lr0 = int(base_rows[k0]) - sy0
+            for (dr, dc), dtap in dil_taps.items():
+                sub = dil_win[
+                    lr0 + dr : lr0 + dr + (k1 - k0) * stride : stride,
+                    sx_s0 + dc : sx_s0 + dc + n_cols * stride : stride,
+                ]
+                dtap[k0:k1, :] = sub == 0
+        ext_taps: dict[tuple[int, int], np.ndarray] = {}
+        for key, dtap in dil_taps.items():
+            if frame_is_u8:
+                ext_taps[key] = dtap
+            else:
+                ext_taps[key] = dtap & np.all(np.isfinite(taps[key]), axis=-1)
+
+        if (not nx1_g) and (not ny1_g):
+            val_sub = ext_taps[(0, 0)]
+            if not bool(val_sub.any()):
+                return None
+            rgb_sub = taps[(0, 0)]
+        elif nx1_g and (not ny1_g):
+            w0, w1 = np.float32(1.0 - fx_g), np.float32(fx_g)
+            v0 = ext_taps[(0, 0)]
+            v1 = ext_taps[(0, 1)]
+            v_all = v0 & v1
+            if min(1.0 - fx_g, fx_g) >= 0.01 + 1e-6:
+                val_sub = v_all
+                if not bool(val_sub.any()):
+                    return None
+                part = None
+                w_sum_g = None
+            else:
+                w_sum_g = v0.astype(np.float32) * w0 + v1.astype(np.float32) * w1
+                val_sub = w_sum_g > np.float32(0.99)
+                if not bool(val_sub.any()):
+                    return None
+                part = val_sub & (~v_all)
+            r0 = taps[(0, 0)]
+            r1 = taps[(0, 1)]
+            rgb_sub = r0 * w0 + r1 * w1
+            if part is not None and bool(part.any()):
+                assert w_sum_g is not None
+                r0_p = np.where(v0[part][:, None], r0[part], np.float32(0.0))
+                r1_p = np.where(v1[part][:, None], r1[part], np.float32(0.0))
+                p_num = r0_p * w0 + r1_p * w1
+                rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
+        elif (not nx1_g) and ny1_g:
+            w0, w1 = np.float32(1.0 - fy_g), np.float32(fy_g)
+            v0 = ext_taps[(0, 0)]
+            v1 = ext_taps[(1, 0)]
+            v_all = v0 & v1
+            if min(1.0 - fy_g, fy_g) >= 0.01 + 1e-6:
+                val_sub = v_all
+                if not bool(val_sub.any()):
+                    return None
+                part = None
+                w_sum_g = None
+            else:
+                w_sum_g = v0.astype(np.float32) * w0 + v1.astype(np.float32) * w1
+                val_sub = w_sum_g > np.float32(0.99)
+                if not bool(val_sub.any()):
+                    return None
+                part = val_sub & (~v_all)
+            r0 = taps[(0, 0)]
+            r1 = taps[(1, 0)]
+            rgb_sub = r0 * w0 + r1 * w1
+            if part is not None and bool(part.any()):
+                assert w_sum_g is not None
+                r0_p = np.where(v0[part][:, None], r0[part], np.float32(0.0))
+                r1_p = np.where(v1[part][:, None], r1[part], np.float32(0.0))
+                p_num = r0_p * w0 + r1_p * w1
+                rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
+        else:
+            w00 = (1.0 - fx_g) * (1.0 - fy_g)
+            w01 = fx_g * (1.0 - fy_g)
+            w10 = (1.0 - fx_g) * fy_g
+            w11 = fx_g * fy_g
+            v00 = ext_taps[(0, 0)]
+            v01 = ext_taps[(0, 1)]
+            v10 = ext_taps[(1, 0)]
+            v11 = ext_taps[(1, 1)]
+            v_all = (v00 & v01) & (v10 & v11)
+            if min(w00, w01, w10, w11) >= 0.01 + 1e-6:
+                val_sub = v_all
+                if not bool(val_sub.any()):
+                    return None
+                part = None
+                w_sum_g = None
+            else:
+                w_sum_g = (
+                    v00.astype(np.float32) * np.float32(w00)
+                    + v01.astype(np.float32) * np.float32(w01)
+                    + v10.astype(np.float32) * np.float32(w10)
+                    + v11.astype(np.float32) * np.float32(w11)
+                )
+                val_sub = w_sum_g > np.float32(0.99)
+                if not bool(val_sub.any()):
+                    return None
+                part = val_sub & (~v_all)
+            r00 = taps[(0, 0)]
+            r01 = taps[(0, 1)]
+            r10 = taps[(1, 0)]
+            r11 = taps[(1, 1)]
+            rgb_sub = (
+                r00 * np.float32(w00)
+                + r01 * np.float32(w01)
+                + r10 * np.float32(w10)
+                + r11 * np.float32(w11)
+            )
+            if part is not None and bool(part.any()):
+                assert w_sum_g is not None
+                r00_p = np.where(v00[part][:, None], r00[part], np.float32(0.0))
+                r01_p = np.where(v01[part][:, None], r01[part], np.float32(0.0))
+                r10_p = np.where(v10[part][:, None], r10[part], np.float32(0.0))
+                r11_p = np.where(v11[part][:, None], r11[part], np.float32(0.0))
+                p_num = (
+                    r00_p * np.float32(w00)
+                    + r01_p * np.float32(w01)
+                    + r10_p * np.float32(w10)
+                    + r11_p * np.float32(w11)
+                )
+                rgb_sub[part] = p_num / np.maximum(w_sum_g[part, None], np.float32(0.99))
         if not frame_is_u8:
-            pure = pure & np.all(np.isfinite(rgb_clean), axis=-1)
-        if not bool(pure.any()):
-            return None
-        return (my0, my1, mx0, mx1, rgb_clean, pure)
+            np.clip(rgb_sub, np.float32(0.0), np.float32(1.0), out=rgb_sub)
+            val_sub = val_sub & np.all(np.isfinite(rgb_sub), axis=-1)
+            if not bool(val_sub.any()):
+                return None
+        return (gy0, gy1, gx0, gx1, rgb_sub, val_sub)
 
     def _sample_frame_mosaic_strip(
         lt: int, ry0: int, ry1: int
@@ -800,6 +918,8 @@ def _estimate_order_independent_frame_gains(
         """Full-resolution (stride=1) mosaic sampler restricted strictly to mosaic rows [ry0:ry1]."""
         sh_strip = ry1 - ry0
         if sh_strip <= 0:
+            return None
+        if not matte_ok_map.get(lt, False):
             return None
         y0_s = y0 + ry0
         cdx_lt = float(cdx_arr[lt])
@@ -812,7 +932,7 @@ def _estimate_order_independent_frame_gains(
             ih, iw = iy1 - iy0, ix1 - ix0
             px0, py0 = ix0 - dil_pad, iy0 - dil_pad
             px1, py1 = ix1 + dil_pad, iy1 + dil_pad
-            alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w)
+            alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w, skip_finite=True)
             if alpha_pad is None:
                 return None
             fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
@@ -833,7 +953,7 @@ def _estimate_order_independent_frame_gains(
         fh_s, fw_s = fy1 - fy0, fx1 - fx0
         px0, py0 = fx0 - dil_pad, fy0 - dil_pad
         px1, py1 = fx1 + dil_pad, fy1 + dil_pad
-        alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w)
+        alpha_pad = _sample_matte_alpha_window(person_mattes[lt], px0, py0, px1, py1, h, w, skip_finite=True)
         if alpha_pad is None:
             return None
         fg_u8 = (alpha_pad > np.float32(0.02)).astype(np.uint8)
@@ -931,7 +1051,7 @@ def _estimate_order_independent_frame_gains(
     ref_small[ref_valid_union] = ref_rv
     static_ctrl_small = np.zeros((sh_s, sw_s), dtype=bool)
     static_ctrl_small[ref_valid_union] = (std_rv <= np.float32(0.022)) & has_uc_ref
-    del stack, vals, vals_t
+    del stack, vals, vals_t, valid_m, vals_z, diff_rv, mean_rv, var_rv, var_uc, uc_ref_ch
 
     # Pass A: Estimate raw candidate global scalar gain per frame strictly against the order-independent
     # median reference (evaluating per-channel unclipped residuals so pure white highlights are ignored
@@ -992,24 +1112,32 @@ def _estimate_order_independent_frame_gains(
     #      misclassified as static control while moderate (+10% / +-12%) static strips stay protected, AND
     #   4) it was also observed in at least one frame sj whose candidate gain differs by > 5%.
     q_inv_g_all = [int(round((1.0 / max(float(g), 1e-4)) * 4096.0)) for g in cand_gains]
-    sum_ig_s = np.zeros((sh_s, sw_s), dtype=np.uint64)
-    sum_ig2_s = np.zeros((sh_s, sw_s), dtype=np.uint64)
-    for si, (_, _, val_g) in enumerate(samples_rgb):
-        qig = np.uint64(q_inv_g_all[si])
-        vu = val_g.astype(np.uint64)
-        sum_ig_s += vu * qig
-        sum_ig2_s += vu * (qig * qig)
-    inv_cnt_s = np.where(cnt_g > 0, 1.0 / np.maximum(cnt_g.astype(np.float64), 1.0), 0.0)
-    mean_ig_s = (sum_ig_s.astype(np.float64) * (1.0 / 4096.0)) * inv_cnt_s
-    ex2_ig_s = (sum_ig2_s.astype(np.float64) * (1.0 / (4096.0 * 4096.0))) * inv_cnt_s
-    std_ig_s = np.sqrt(np.maximum(ex2_ig_s - mean_ig_s * mean_ig_s, 0.0)).astype(np.float32)
-    max_uc_s = np.max(np.where(ref_small < np.float32(0.98), ref_small, np.float32(0.0)), axis=-1)
-    std_small_full = np.zeros((sh_s, sw_s), dtype=np.float32)
-    std_small_full[ref_valid_union] = std_rv
-    exp_std_s = max_uc_s * std_ig_s
-    static_ctrl_small = static_ctrl_small & (
-        exp_std_s > np.maximum(np.float32(0.015), np.float32(2.0) * std_small_full)
-    )
+    cand_b = (std_rv <= np.float32(0.022)) & has_uc_ref
+    idx_cb = np.flatnonzero(cand_b)
+    static_ctrl_small = np.zeros((sh_s, sw_s), dtype=bool)
+    if idx_cb.size > 0:
+        ref_cb = ref_rv[idx_cb]
+        sum_pred_b = np.zeros((idx_cb.size, 3), dtype=np.uint64)
+        sum_pred2_b = np.zeros((idx_cb.size, 3), dtype=np.uint64)
+        for si, (_, _, val_g) in enumerate(samples_rgb):
+            v = val_g[ref_valid_union][idx_cb]
+            if not bool(v.any()):
+                continue
+            g_si = np.float32(cand_gains[si])
+            pred = np.minimum(np.float32(1.0), ref_cb[v] / g_si)
+            q_p = np.rint(pred * np.float32(4096.0)).astype(np.uint64)
+            sum_pred_b[v] += q_p
+            sum_pred2_b[v] += q_p * q_p
+        cnt_cb = np.maximum(cnt_rv[idx_cb].astype(np.float64), 1.0)
+        mean_pb = (sum_pred_b.astype(np.float64) * (1.0 / 4096.0)) / cnt_cb[:, None]
+        ex2_pb = (sum_pred2_b.astype(np.float64) * (1.0 / (4096.0 * 4096.0))) / cnt_cb[:, None]
+        var_pb = np.maximum(ex2_pb - mean_pb * mean_pb, 0.0)
+        uc_cb = ref_cb < np.float32(0.98)
+        exp_std_b = np.sqrt(np.max(np.where(uc_cb, var_pb, 0.0), axis=-1)).astype(np.float32)
+        cond_cb = exp_std_b > np.maximum(np.float32(0.015), np.float32(2.0) * std_rv[idx_cb])
+        if bool(cond_cb.any()):
+            union_flat_idx = np.flatnonzero(ref_valid_union.ravel())
+            static_ctrl_small.ravel()[union_flat_idx[idx_cb[cond_cb]]] = True
 
     for si, (lt, rgb_g, val_g) in enumerate(samples_rgb):
         g_cand = cand_gains[si]
@@ -1069,6 +1197,7 @@ def _estimate_order_independent_frame_gains(
             cnt_c = np.zeros((ch_c, rw), dtype=np.int32)
             min_g_c = np.full((ch_c, rw), np.float32(1e9), dtype=np.float32)
             max_g_c = np.full((ch_c, rw), np.float32(-1e9), dtype=np.float32)
+            obs_bits = np.zeros((ch_c, rw), dtype=np.uint64) if k <= 64 else None
 
             for si, (lt, _, _) in enumerate(samples_rgb):
                 sampled_c = _sample_frame_mosaic_strip(lt, ry0, ry1)
@@ -1087,6 +1216,8 @@ def _estimate_order_independent_frame_gains(
                     sum_ig.ravel()[idx_v] += qig
                     sum_ig2.ravel()[idx_v] += qig * qig
                     cnt_c.ravel()[idx_v] += np.int32(1)
+                    if obs_bits is not None:
+                        obs_bits.ravel()[idx_v] |= np.uint64(1) << np.uint64(si)
                     g_si = np.float32(cand_gains[si])
                     mg_r = min_g_c.ravel()
                     mg_r[idx_v] = np.minimum(mg_r[idx_v], g_si)
@@ -1102,6 +1233,8 @@ def _estimate_order_independent_frame_gains(
                     sum_ig[ys_v, xs_v] += qig
                     sum_ig2[ys_v, xs_v] += qig * qig
                     cnt_c[ys_v, xs_v] += np.int32(1)
+                    if obs_bits is not None:
+                        obs_bits[ys_v, xs_v] |= np.uint64(1) << np.uint64(si)
                     g_si = np.float32(cand_gains[si])
                     min_g_c[ys_v, xs_v] = np.minimum(min_g_c[ys_v, xs_v], g_si)
                     max_g_c[ys_v, xs_v] = np.maximum(max_g_c[ys_v, xs_v], g_si)
@@ -1112,21 +1245,34 @@ def _estimate_order_independent_frame_gains(
             idx_chk = np.flatnonzero(ref_chk_c)
             if idx_chk.size > 0:
                 inv_cnt64 = 1.0 / cnt_c.ravel()[idx_chk].astype(np.float64)
-                m_rv64 = (sum_q.reshape(-1, 3)[idx_chk].astype(np.float64) * (1.0 / 1024.0)) * inv_cnt64[:, None]
-                ex2_rv64 = (
-                    sum_q2.reshape(-1, 3)[idx_chk].astype(np.float64) * (1.0 / (1024.0 * 1024.0))
-                ) * inv_cnt64[:, None]
-                var_rv64 = np.maximum(ex2_rv64 - m_rv64 * m_rv64, 0.0)
+                m_rv64 = sum_q.reshape(-1, 3)[idx_chk].astype(np.float64)
+                m_rv64 *= 1.0 / 1024.0
+                m_rv64 *= inv_cnt64[:, None]
                 m_rv = m_rv64.astype(np.float32)
+                ex2_rv64 = sum_q2.reshape(-1, 3)[idx_chk].astype(np.float64)
+                ex2_rv64 *= 1.0 / (1024.0 * 1024.0)
+                ex2_rv64 *= inv_cnt64[:, None]
+                np.square(m_rv64, out=m_rv64)
+                ex2_rv64 -= m_rv64
+                np.maximum(ex2_rv64, 0.0, out=ex2_rv64)
+                del m_rv64
                 uc_ref_rv = m_rv < np.float32(0.98)
                 has_uc_rv = np.any(uc_ref_rv, axis=-1)
-                std_rv_c = np.sqrt(np.max(np.where(uc_ref_rv, var_rv64, 0.0), axis=-1)).astype(np.float32)
+                np.multiply(ex2_rv64, uc_ref_rv, out=ex2_rv64)
+                std_rv_c = np.sqrt(np.max(ex2_rv64, axis=-1)).astype(np.float32)
+                del ex2_rv64
 
-                mean_ig_rv = (sum_ig.ravel()[idx_chk].astype(np.float64) * (1.0 / 4096.0)) * inv_cnt64
-                ex2_ig_rv = (
-                    sum_ig2.ravel()[idx_chk].astype(np.float64) * (1.0 / (4096.0 * 4096.0))
-                ) * inv_cnt64
-                std_ig_rv = np.sqrt(np.maximum(ex2_ig_rv - mean_ig_rv * mean_ig_rv, 0.0)).astype(np.float32)
+                mean_ig_rv = sum_ig.ravel()[idx_chk].astype(np.float64)
+                mean_ig_rv *= 1.0 / 4096.0
+                mean_ig_rv *= inv_cnt64
+                ex2_ig_rv = sum_ig2.ravel()[idx_chk].astype(np.float64)
+                ex2_ig_rv *= 1.0 / (4096.0 * 4096.0)
+                ex2_ig_rv *= inv_cnt64
+                tmp_ig = mean_ig_rv * mean_ig_rv
+                ex2_ig_rv -= tmp_ig
+                np.maximum(ex2_ig_rv, 0.0, out=ex2_ig_rv)
+                del tmp_ig
+                std_ig_rv = np.sqrt(ex2_ig_rv).astype(np.float32)
                 max_uc_rv = np.max(np.where(uc_ref_rv, m_rv, np.float32(0.0)), axis=-1)
                 exp_std_rv = max_uc_rv * std_ig_rv
 
@@ -1136,7 +1282,78 @@ def _estimate_order_independent_frame_gains(
                     & has_uc_rv
                     & (exp_std_rv > np.maximum(np.float32(0.015), np.float32(2.0) * std_rv_c))
                 )
-            del sum_q, sum_q2, sum_ig, sum_ig2, cnt_c
+                cand_clip = (
+                    (std_rv_c <= np.float32(0.022))
+                    & has_uc_rv
+                    & (exp_std_rv > np.maximum(np.float32(0.015), np.float32(2.0) * std_rv_c))
+                    & (max_uc_rv >= min_g_c.ravel()[idx_chk] - np.float32(1e-4))
+                )
+                if bool(cand_clip.any()):
+                    idx_cc = idx_chk[cand_clip]
+                    ref_cc = m_rv[cand_clip]
+                    n_cc = idx_cc.size
+                    sum_pred_c = np.zeros((n_cc, 3), dtype=np.uint64)
+                    sum_pred2_c = np.zeros((n_cc, 3), dtype=np.uint64)
+                    if obs_bits is not None:
+                        ob_cc = obs_bits.ravel()[idx_cc]
+                        for si in range(k):
+                            v = ((ob_cc >> np.uint64(si)) & np.uint64(1)) != 0
+                            if not bool(v.any()):
+                                continue
+                            g_si = np.float32(cand_gains[si])
+                            pred = np.minimum(np.float32(1.0), ref_cc[v] / g_si)
+                            q_p = np.rint(pred * np.float32(4096.0)).astype(np.uint64)
+                            sum_pred_c[v] += q_p
+                            sum_pred2_c[v] += q_p * q_p
+                    else:
+                        ys_cc, xs_cc = np.divmod(idx_cc, rw)
+                        for si, (lt_c, _, _) in enumerate(samples_rgb):
+                            sampled_r = _sample_frame_mosaic_strip(lt_c, ry0, ry1)
+                            if sampled_r is None:
+                                continue
+                            gy0_r, gy1_r, gx0_r, gx1_r, _rgb_r, val_r = sampled_r
+                            ry_rel = ys_cc - gy0_r
+                            rx_rel = xs_cc - gx0_r
+                            inb = (
+                                (ry_rel >= 0)
+                                & (ry_rel < val_r.shape[0])
+                                & (rx_rel >= 0)
+                                & (rx_rel < val_r.shape[1])
+                            )
+                            v = np.zeros(n_cc, dtype=bool)
+                            if bool(inb.any()):
+                                v[inb] = val_r[ry_rel[inb], rx_rel[inb]]
+                            if not bool(v.any()):
+                                continue
+                            g_si = np.float32(cand_gains[si])
+                            pred = np.minimum(np.float32(1.0), ref_cc[v] / g_si)
+                            q_p = np.rint(pred * np.float32(4096.0)).astype(np.uint64)
+                            sum_pred_c[v] += q_p
+                            sum_pred2_c[v] += q_p * q_p
+                    cnt_cc = np.maximum(cnt_c.ravel()[idx_cc].astype(np.float64), 1.0)
+                    mean_pc = (sum_pred_c.astype(np.float64) * (1.0 / 4096.0)) / cnt_cc[:, None]
+                    ex2_pc = (sum_pred2_c.astype(np.float64) * (1.0 / (4096.0 * 4096.0))) / cnt_cc[:, None]
+                    var_pc = np.maximum(ex2_pc - mean_pc * mean_pc, 0.0)
+                    uc_cc = ref_cc < np.float32(0.98)
+                    exp_exact = np.sqrt(np.max(np.where(uc_cc, var_pc, 0.0), axis=-1)).astype(np.float32)
+                    static_ctrl_c.ravel()[idx_cc] = exp_exact > np.maximum(
+                        np.float32(0.015), np.float32(2.0) * std_rv_c[cand_clip]
+                    )
+                    del idx_cc, ref_cc, sum_pred_c, sum_pred2_c, cnt_cc, mean_pc, ex2_pc, var_pc, uc_cc, exp_exact
+                del (
+                    inv_cnt64,
+                    m_rv,
+                    uc_ref_rv,
+                    has_uc_rv,
+                    std_rv_c,
+                    mean_ig_rv,
+                    ex2_ig_rv,
+                    std_ig_rv,
+                    max_uc_rv,
+                    exp_std_rv,
+                    cand_clip,
+                )
+            del sum_q, sum_q2, sum_ig, sum_ig2, cnt_c, obs_bits
 
             if bool(static_ctrl_c.any()):
                 for si in nontrivial_idx:
@@ -1178,6 +1395,13 @@ def _estimate_order_independent_frame_gains(
                         )
                         inf_tot[si] += n_inf
                         deg_tot[si] += int(np.sum(post_c > (pre_c[inf_c] + np.float32(0.05))))
+                    del idx_o, ys_o, xs_o, mc, rc, rc_adj, uc_c, n_uc_c, has_uc_c, uc_cf, den_cf, rc_u, mc_u, rc_adj_u
+                    del pre_c, exp_shift_c, inf_c
+                sampled_c = None
+                idx_o = ys_o = xs_o = mc = rc = rc_adj = None
+                uc_c = uc_cf = rc_u = mc_u = rc_adj_u = None
+                pre_c = exp_shift_c = inf_c = post_c = None
+            del mean_c, min_g_c, max_g_c, static_ctrl_c, idx_chk, ref_chk_c
 
         for si in nontrivial_idx:
             if inf_tot[si] >= 16 and (float(deg_tot[si]) / float(inf_tot[si])) > 0.10:
@@ -1964,7 +2188,9 @@ def build_eroded_pull_push_plate(
         conf_empty = np.zeros((h, w), dtype=np.float32) if compute_conf else np.zeros((0, 0), dtype=np.float32)
         return (src.astype(np.float32, copy=True), conf_empty)
 
-    src_all_fin = _array_is_finite(src)
+    src_min = float(src.min())
+    src_max = float(src.max())
+    src_all_fin = math.isfinite(src_min) and math.isfinite(src_max)
     src_finite = np.ones((h, w), dtype=bool) if src_all_fin else np.all(np.isfinite(src), axis=-1)
     alpha_ok = (alpha < np.float32(0.02)) if _array_is_finite(alpha) else (np.isfinite(alpha) & (alpha < np.float32(0.02)))
     ext_raw = (alpha_ok & src_finite).astype(np.uint8)
@@ -1973,11 +2199,18 @@ def build_eroded_pull_push_plate(
     if not bool(ext_seed.any()):
         ext_seed = ext_raw
 
-    safe_src = np.clip(
-        src if src_all_fin else np.where(np.isfinite(src), src, np.float32(0.0)),
-        np.float32(0.0),
-        np.float32(1.0),
-    ).astype(np.float32, copy=False)
+    if src_all_fin:
+        safe_src = (
+            src
+            if (src_min >= 0.0 and src_max <= 1.0)
+            else np.clip(src, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+        )
+    else:
+        safe_src = np.clip(
+            np.where(np.isfinite(src), src, np.float32(0.0)),
+            np.float32(0.0),
+            np.float32(1.0),
+        ).astype(np.float32, copy=False)
 
     # Optional Tier-1 seam seeding: seed valid exposure-matched Tier-1 pixels alongside eroded exterior
     # so the pull-push fill transitions with zero seam from Tier-1 into unobserved Tier-2 pixels!
@@ -1990,14 +2223,21 @@ def build_eroded_pull_push_plate(
         and seed_rgb_f32.shape[:2] == (h, w)
         and seed_valid_mask.shape[:2] == (h, w)
     ):
-        t1_fin = (
-            np.all(np.isfinite(seed_rgb_f32), axis=-1)
-            if not _array_is_finite(seed_rgb_f32)
-            else np.ones((h, w), dtype=bool)
-        )
+        seed_all_fin = _array_is_finite(seed_rgb_f32)
+        if seed_all_fin:
+            t1_fin = np.ones((h, w), dtype=bool)
+            seed_min = float(seed_rgb_f32.min())
+            seed_max = float(seed_rgb_f32.max())
+        else:
+            t1_fin = np.all(np.isfinite(seed_rgb_f32), axis=-1)
+            seed_min = seed_max = -1.0
         t1_ok = seed_valid_mask.astype(bool, copy=False) & t1_fin
         if bool(t1_ok.any()):
-            t1_clipped = np.clip(seed_rgb_f32.astype(np.float32, copy=False), np.float32(0.0), np.float32(1.0))
+            seed_f32 = seed_rgb_f32.astype(np.float32, copy=False)
+            if seed_all_fin and seed_min >= 0.0 and seed_max <= 1.0:
+                t1_clipped = seed_f32
+            else:
+                t1_clipped = np.clip(seed_f32, np.float32(0.0), np.float32(1.0))
             ext_b = ext_seed > 0
             use_t1_rgb = t1_ok & (~ext_b)
             if bool(use_t1_rgb.any()):
@@ -2014,35 +2254,35 @@ def build_eroded_pull_push_plate(
         return (base_rgb.copy(), conf_1)
 
     w0 = seed_mask_u8.astype(np.float32)
-    c0 = base_rgb * w0[..., None]
+    cw0 = np.empty((h, w, c + 1), dtype=np.float32)
+    cw0[..., :c] = base_rgb
+    cw0[..., :c] *= w0[..., None]
+    cw0[..., c] = w0
     total_w = float(w0.sum())
-    global_mean = (c0.reshape(-1, c).sum(axis=0) / max(total_w, 1e-6)).astype(np.float32)
+    global_mean = (cw0[..., :c].reshape(-1, c).sum(axis=0) / max(total_w, 1e-6)).astype(np.float32)
 
-    pyr_c: list[np.ndarray] = [c0]
-    pyr_w: list[np.ndarray] = [w0]
+    pyr_cw: list[np.ndarray] = [cw0]
     max_lvls = max(1, int(levels))
 
     # Pull phase: downscale at least up to `levels` (and continue while coarsest still has unseeded holes).
     lvl = 0
     while True:
-        cur_w_arr = pyr_w[-1]
-        cur_c_arr = pyr_c[-1]
-        ch, cw = cur_w_arr.shape[:2]
-        if ch < 2 or cw < 2:
+        cur_cw = pyr_cw[-1]
+        ch, cwid = cur_cw.shape[:2]
+        if ch < 2 or cwid < 2:
             break
-        has_holes = bool((cur_w_arr <= np.float32(1e-4)).any())
+        has_holes = float(cur_cw[..., c].min()) <= 1e-4
         if lvl >= max_lvls and not has_holes:
             break
         if lvl >= max_lvls + 8:
             break
-        next_c = cv2.pyrDown(cur_c_arr)
-        next_w = cv2.pyrDown(cur_w_arr)
-        pyr_c.append(next_c.astype(np.float32, copy=False))
-        pyr_w.append(next_w.astype(np.float32, copy=False))
+        next_cw = cv2.pyrDown(cur_cw)
+        pyr_cw.append(next_cw.astype(np.float32, copy=False))
         lvl += 1
 
-    c_top = pyr_c[-1]
-    w_top = pyr_w[-1]
+    cw_top = pyr_cw[-1]
+    c_top = cw_top[..., :c]
+    w_top = cw_top[..., c]
     valid_top = w_top > np.float32(1e-4)
     cur = np.where(
         valid_top[..., None],
@@ -2053,12 +2293,16 @@ def build_eroded_pull_push_plate(
     # Exact C1 pull-push upsample: cl is already premultiplied (wl * fine_rgb), so
     # cur = cl + (1 - wl) * up is an exact convex C1 blend without division or boundary softening!
     one32 = np.float32(1.0)
-    for i in range(len(pyr_c) - 2, -1, -1):
-        cl = pyr_c[i]
-        wl = np.clip(pyr_w[i], np.float32(0.0), one32)
+    for i in range(len(pyr_cw) - 2, -1, -1):
+        cw_i = pyr_cw[i]
+        cl = cw_i[..., :c]
+        wl = np.clip(cw_i[..., c], np.float32(0.0), one32)
         lh, lw = wl.shape[:2]
         up = cv2.resize(cur, (lw, lh), interpolation=cv2.INTER_LINEAR)
-        cur = cl + (one32 - wl)[..., None] * up
+        inv_w = one32 - wl
+        up *= inv_w[..., None]
+        up += cl
+        cur = up
 
     cur_out = np.clip(cur, np.float32(0.0), one32).astype(np.float32, copy=False)
     if compute_conf:
@@ -2221,34 +2465,45 @@ def _validate_and_apply_t1_exposure_gain(
         # ~5/255 grain; above ~6/255 grain the relative P95 bound prioritizes preserving global fades).
         # Crucially, restrict matched_pre to informative pixels whose expected gain shift exceeds 0.055
         # so dark proportional regions (e.g. 0.05 -> 0.07, shift=0.02) cannot dilute the denominator.
-        uc_2d = (bg_t1 < np.float32(0.98)) & (src_f32 < np.float32(0.98)) & ext_shared[..., None]
-        uc_2d_f = uc_2d.astype(np.float32)
-        bg_adj_2d = np.clip(bg_t1 * gain[None, None, :], np.float32(0.0), np.float32(1.0))
-        pre_s_sum = cv2.boxFilter(
-            (bg_t1 - src_f32) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
-        )
-        post_s_sum = cv2.boxFilter(
-            (bg_adj_2d - src_f32) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
-        )
-        shift_s_sum = cv2.boxFilter(
-            np.abs(bg_adj_2d - bg_t1) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
-        )
-        cnt_s = cv2.boxFilter(uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT)
-        valid_ch_s = (cnt_s >= np.float32(3.0)) & uc_2d
-        n_vc_s = np.sum(valid_ch_s, axis=-1)
-        has_vc_s = ext_shared & (n_vc_s > 0)
         ctrl_deg = False
-        if bool(has_vc_s.any()):
-            idx_vc = np.flatnonzero(has_vc_s)
-            vc_f = valid_ch_s.reshape(-1, 3)[idx_vc].astype(np.float32)
-            den_vc = n_vc_s.ravel()[idx_vc].astype(np.float32)
-            cnt_safe = np.maximum(cnt_s.reshape(-1, 3)[idx_vc], np.float32(1.0))
-            pre_loc = np.sum(np.abs(pre_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
-            post_loc = np.sum(np.abs(post_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
-            shift_loc = np.sum((shift_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
-            matched_pre = (pre_loc <= np.float32(0.035)) & (shift_loc > np.float32(0.055))
-            if int(matched_pre.sum()) >= 8:
-                ctrl_deg = float(np.mean(post_loc[matched_pre] > (pre_loc[matched_pre] + np.float32(0.05)))) > 0.10
+        if int(ext_shared.sum()) >= 8:
+            ys_e, xs_e = np.nonzero(ext_shared)
+            hy0 = max(0, int(ys_e.min()) - 1)
+            hy1 = min(int(src_f32.shape[0]), int(ys_e.max()) + 2)
+            hx0 = max(0, int(xs_e.min()) - 1)
+            hx1 = min(int(src_f32.shape[1]), int(xs_e.max()) + 2)
+            bg_c = bg_t1[hy0:hy1, hx0:hx1]
+            src_c = src_f32[hy0:hy1, hx0:hx1]
+            ext_c = ext_shared[hy0:hy1, hx0:hx1]
+            uc_2d = (bg_c < np.float32(0.98)) & (src_c < np.float32(0.98)) & ext_c[..., None]
+            uc_2d_f = uc_2d.astype(np.float32)
+            bg_adj_2d = np.clip(bg_c * gain[None, None, :], np.float32(0.0), np.float32(1.0))
+            pre_s_sum = cv2.boxFilter(
+                (bg_c - src_c) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
+            )
+            post_s_sum = cv2.boxFilter(
+                (bg_adj_2d - src_c) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
+            )
+            shift_s_sum = cv2.boxFilter(
+                np.abs(bg_adj_2d - bg_c) * uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT
+            )
+            cnt_s = cv2.boxFilter(uc_2d_f, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT)
+            valid_ch_s = (cnt_s >= np.float32(3.0)) & uc_2d
+            n_vc_s = np.sum(valid_ch_s, axis=-1)
+            has_vc_s = ext_c & (n_vc_s > 0)
+            if bool(has_vc_s.any()):
+                idx_vc = np.flatnonzero(has_vc_s)
+                vc_f = valid_ch_s.reshape(-1, 3)[idx_vc].astype(np.float32)
+                den_vc = n_vc_s.ravel()[idx_vc].astype(np.float32)
+                cnt_safe = np.maximum(cnt_s.reshape(-1, 3)[idx_vc], np.float32(1.0))
+                pre_loc = np.sum(np.abs(pre_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
+                post_loc = np.sum(np.abs(post_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
+                shift_loc = np.sum((shift_s_sum.reshape(-1, 3)[idx_vc] / cnt_safe) * vc_f, axis=-1) / den_vc
+                matched_pre = (pre_loc <= np.float32(0.035)) & (shift_loc > np.float32(0.055))
+                if int(matched_pre.sum()) >= 8:
+                    ctrl_deg = (
+                        float(np.mean(post_loc[matched_pre] > (pre_loc[matched_pre] + np.float32(0.05)))) > 0.10
+                    )
 
         if deg_chk > 0.02 or p95_chk > max(0.05, p95_pre) or ctrl_deg:
             gain[:] = np.float32(1.0)
@@ -2271,9 +2526,12 @@ def _validate_and_apply_t1_exposure_gain(
         or ((gain_hit_clamp or channel_div) and ext_mae > 0.04)
     ):
         return (False, bg_t1)
-    matched = np.clip(bg_t1 * gain[None, None, :], np.float32(0.0), np.float32(1.0)).astype(
-        np.float32, copy=False
-    )
+    if bool(np.all(gain == np.float32(1.0))):
+        matched = np.clip(bg_t1, np.float32(0.0), np.float32(1.0)).astype(np.float32, copy=False)
+    else:
+        matched = np.clip(bg_t1 * gain[None, None, :], np.float32(0.0), np.float32(1.0)).astype(
+            np.float32, copy=False
+        )
     return (True, matched)
 
 

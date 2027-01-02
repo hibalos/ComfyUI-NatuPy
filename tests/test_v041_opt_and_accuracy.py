@@ -3697,16 +3697,15 @@ def test_wave2_render_fused_remap_cropped_dec_and_shared_pull_push_parity():
     p4_ref = np.concatenate([pre_base_ref, a0_m[..., None]], axis=-1)
     r4_ref = cv2.remap(p4_ref, map_xm, map_ym, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
     wd_ref = r4_ref[..., 3]
-    fg_base_ref = np.where(
-        (wd_ref >= np.float32(0.015))[..., None],
-        np.clip(r4_ref[..., :3] / np.maximum(wd_ref[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0)),
-        img_m,
+    fb_ref = _smootherstep_f32(wd_ref, 0.015, 0.025)
+    fg_base_ref = img_m + fb_ref[..., None] * (
+        np.clip(r4_ref[..., :3] / np.maximum(wd_ref[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0))
+        - img_m
     )
     rfull_ref = cv2.remap(pre_full_ref, map_xm, map_ym, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-    fg_full_ref = np.where(
-        (wd_ref >= np.float32(0.015))[..., None],
-        np.clip(rfull_ref / np.maximum(wd_ref[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0)),
-        img_m,
+    fg_full_ref = img_m + fb_ref[..., None] * (
+        np.clip(rfull_ref / np.maximum(wd_ref[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0))
+        - img_m
     )
     mag2_m = dx_m * dx_m + dy_m * dy_m
     moved_m = mag2_m > np.float32(0.0064)
@@ -3981,10 +3980,10 @@ def test_wave2_render_fused_remap_cropped_dec_and_shared_pull_push_parity():
         borderMode=cv2.BORDER_REPLICATE,
     )
     wd5 = r4_5[..., 3]
-    fg_w5 = np.where(
-        (wd5 >= np.float32(0.015))[..., None],
-        np.clip(r4_5[..., :3] / np.maximum(wd5[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0)),
-        img5,
+    fb5 = _smootherstep_f32(wd5, 0.015, 0.025)
+    fg_w5 = img5 + fb5[..., None] * (
+        np.clip(r4_5[..., :3] / np.maximum(wd5[..., None], np.float32(0.015)), np.float32(0.0), np.float32(1.0))
+        - img5
     )
     v_seed5 = (wd5 >= np.float32(0.04)) & (occ5 < np.float32(0.25))
     ref_fill5, _ = build_eroded_pull_push_plate(fg_w5, (~v_seed5).astype(np.float32), erode_ksize=3, levels=4, compute_conf=False)

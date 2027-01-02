@@ -7,6 +7,8 @@ import math
 import cv2
 import numpy as np
 
+from ..perception.protocol import _safe_cast_to_f32
+
 
 def rasterize_pose_capsules_patch(
     kp: dict[str, tuple[float, float, float]] | None,
@@ -375,7 +377,7 @@ def normalize_external_occlusion_mask(mask: np.ndarray | None, b: int, h: int, w
     if raw_m.dtype == np.uint8 and raw_m.size > 0 and int(raw_m.max()) > 1:
         m = raw_m.astype(np.float32) * (1.0 / 255.0)
     else:
-        m = np.asarray(raw_m, dtype=np.float32)
+        m = np.nan_to_num(_safe_cast_to_f32(raw_m, copy=False), nan=0.0, posinf=1.0, neginf=0.0)
     if m.ndim == 2:
         m = np.repeat(m[None, ...], b, axis=0)
     elif m.ndim == 4 and m.shape[-1] == 1:
