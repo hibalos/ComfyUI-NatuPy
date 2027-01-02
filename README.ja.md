@@ -2,12 +2,24 @@
 
 [English README](README.md)
 
-成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.2`・全 7 ノード）です。
+成人キャラクター向けの軽量 FEM 胸部物理モデル **[NatuPy](https://github.com/mino-minomushi/NatuPy)**（MIT ライセンス・19 点変位応答）を、**4 層 Pure-CPU ONNX 知覚＋統一 3D 投影微分同相 SVF ワープ構成**（合計 `31.77 MB`・Apache-2.0・**PyTorch 不要・GPU 不要**・OpenCV 4/5 両対応）で統合する ComfyUI カスタムノードパック＆単体 CLI（`v0.4.3`・全 7 ノード）です。
 
 > **対象範囲と安全ガイドライン**
 > - **成人 AI 生成／CG キャラクター限定**：NatuPy は大人の体のみを対象としています（`adult=True`）。`NatuPyPhysicsWarpV2V` では **`confirm_adult_character=True` と `confirm_generated_or_cg=True` の両方**（初期値はいずれも `False`）の明示確認が必須です。実在の人物（非同意の人物）には使用しないでください。
 > - **共通のフェイルクローズド未成年ガード**：`NatuPyPromptGateAndInject`（`rule_plus_llm` 出力再検査含む）と `NatuPyPhysicsWarpV2V` の双方で `check_minor_guard` を強制実行します。
 > - **FEM 近似モデル（人実測ではありません）**：医療判断や衣料品性能の根拠には使用できません。
+
+---
+
+## `v0.4.3` の主な改善点（上流 NatuPy `v0.2.0` 同期・物理数値安全性強化）
+
+- **上流 NatuPy `v0.2.0` 固定ピン同期 (`pyproject.toml`, `requirements.txt`, `natupy_comfy/physics.py`, `THIRD_PARTY_NOTICES.md`)**：
+  - 依存ピン・導入案内・ライセンス表記を上流 **[NatuPy `v0.2.0`](https://github.com/mino-minomushi/NatuPy)**（`631e85f1375da1ba3989e86978b3cffb07093d74`）へ完全同期し、クリーン環境（`pip` / `uv`）での実インストールと全 36 組の `data/*.json` ロードを確認済み。
+- **姿勢→ドライブ変換の `v0.2.0` パリティ修正・入力検証 (`natupy_comfy/physics.py`)**：
+  - `_drive_from_poses_fast` を上流 `drive_from_poses(..., loop=False)` に整合（`n=3` を含む非ループ端点スプライン境界条件、`fps` / `h^2` 範囲検査、shape・有限値・ベクトル化右手系正規直交検査、180°曖昧回転の除算前 `ValueError` 送出、出力有限値検査）。
+- **高速ベクトル化ステッパーのオーバーフロー保護＆回帰テスト (`natupy_comfy/physics.py`, `tests/test_natupy_v020_parity.py`)**：
+  - 高速経路 `_step_arrays_batch` と低体積・低減衰（`vol <= 200 mL`, `damping < 0.5`）向け `h <= 0.001s` 安定化を維持しつつ、`float64` 昇格、実効 `max_substeps`・`sample_indices` 境界検証、全フレーム対象の二乗ノルム／力学／readout／`400_bra` オーバーフロー保護、NumPy 2.x 互換 `np.linalg.solve` フォールバックを追加。
+  - 公式 9 体積×4 条件×左右＝72 組の `SwayModel.bake()` パリティ（誤差 `< 1e-13 m`）および異常入力拒否の回帰テストを追加し、実動画スモーク含む **607 件全通過・警告 0 件**（実動画 V2V・静止画アクティビティとも `v0.4.2` 比 `max_abs_diff = 0/255`）。
 
 ---
 

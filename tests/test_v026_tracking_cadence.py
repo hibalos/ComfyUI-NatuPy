@@ -125,7 +125,7 @@ def _make_pose_frame(cx: float, cy: float, w: int, h: int, *, side: bool = False
 
 
 def test_v026_version():
-    assert natupy_comfy.__version__ == "0.4.2"
+    assert natupy_comfy.__version__ == "0.4.3"
 
 
 def test_view_independent_detection_invariance_and_side_subsumption():
