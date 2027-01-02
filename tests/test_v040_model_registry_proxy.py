@@ -208,7 +208,7 @@ def test_direct_mode_preserves_strict_ssrf_and_actionable_error_message(
     with pytest.raises(reg.ModelUnavailableError, match="Refusing non-global destination IP"):
         redir.redirect_request(req0, None, 302, "Found", {}, "https://cdn-lfs.hf.co/blob.onnx")
 
-    # 4. Valid public DNS uses strict direct handlers & updated v0.4.2 User-Agent
+    # 4. Valid public DNS uses strict direct handlers & updated v0.4.3 User-Agent
     monkeypatch.setattr(socket, "getaddrinfo", lambda *_a, **_k: _fake_addrinfo("93.184.216.34"))
     captured = _install_capturing_opener(monkeypatch, payload=b"direct-ok")
     reg._download_https_to_path("https://huggingface.co/model.onnx", dst)
@@ -223,7 +223,7 @@ def test_direct_mode_preserves_strict_ssrf_and_actionable_error_message(
     assert https_h._context.check_hostname is True
     redir_h = _find_handler(handlers, reg._SafeHttpsRedirectHandler)
     assert redir_h._resolve_dns is True
-    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.2"
+    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.3"
 
 
 def test_https_proxy_mode_routes_via_proxy_with_tls_and_skips_local_dns(
@@ -265,7 +265,7 @@ def test_https_proxy_mode_routes_via_proxy_with_tls_and_skips_local_dns(
 
     redir_h = _find_handler(handlers, reg._SafeHttpsRedirectHandler)
     assert redir_h._resolve_dns is False
-    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.2"
+    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.3"
 
 
 def test_https_proxy_mode_connect_tunnel_and_caps(
@@ -352,7 +352,7 @@ def test_https_proxy_mode_connect_tunnel_and_caps(
         assert isinstance(conn_events["context"], ssl.SSLContext)
         assert conn_events["context"].verify_mode == ssl.CERT_REQUIRED
         assert conn_events["context"].check_hostname is True
-        assert conn_events["headers"]["User-Agent"] == "ComfyUI-NatuPy/0.4.2"
+        assert conn_events["headers"]["User-Agent"] == "ComfyUI-NatuPy/0.4.3"
 
         # Authenticated HTTPS_PROXY sends Proxy-Authorization ONLY on CONNECT tunnel, never to origin
         mp.setattr(urllib.request, "getproxies", lambda: {"https": "http://alice:s3cr3t@proxy.corp:8080"})
@@ -420,7 +420,7 @@ def test_https_proxy_mode_still_blocks_ssrf_urls_and_redirects(
     )
     req0 = urllib.request.Request(
         "https://huggingface.co/model.onnx",
-        headers={"User-Agent": "ComfyUI-NatuPy/0.4.2", "Proxy-Authorization": "Basic dXNlcjpwYXNz"},
+        headers={"User-Agent": "ComfyUI-NatuPy/0.4.3", "Proxy-Authorization": "Basic dXNlcjpwYXNz"},
     )
     for bad_target in (
         "http://huggingface.co/downgrade.onnx",
@@ -584,7 +584,7 @@ def test_allow_proxy_dns_escape_hatch_behavior_and_guards(
     assert https_h._context.check_hostname is True
     redir_h = _find_handler(handlers, reg._SafeHttpsRedirectHandler)
     assert redir_h._resolve_dns is False
-    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.2"
+    assert captured["req"].get_header("User-agent") == "ComfyUI-NatuPy/0.4.3"
 
     # Redirect to valid public HTTPS host allowed under Fake-IP DNS
     req0 = urllib.request.Request("https://huggingface.co/model.onnx")

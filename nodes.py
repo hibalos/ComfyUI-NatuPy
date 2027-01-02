@@ -1,4 +1,4 @@
-"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.2 (7 nodes)."""
+"""ComfyUI node definitions for ComfyUI-NatuPy v0.4.3 (7 nodes)."""
 
 from __future__ import annotations
 

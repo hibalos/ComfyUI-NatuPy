@@ -113,7 +113,7 @@ def _import_natupy():
                 pass
         raise ImportError(
             "NatuPy is not installed. Install it via:\n"
-            "  pip install git+https://github.com/mino-minomushi/NatuPy.git@dfc65a6"
+            "  pip install git+https://github.com/mino-minomushi/NatuPy.git@631e85f1375da1ba3989e86978b3cffb07093d74"
         ) from None
 
 
@@ -344,27 +344,75 @@ def _drive_from_poses_fast(
     rotations: np.ndarray | list[tuple[tuple[float, float, float], ...]],
     fps: float,
 ) -> np.ndarray:
-    """Vectorized NumPy/SciPy equivalent of natupy.drive.drive_from_poses (<5e-14 parity, ~5x faster)."""
-    P = np.asarray(positions, dtype=np.float64)
-    R = np.asarray(rotations, dtype=np.float64)
+    """Vectorized NumPy/SciPy equivalent of natupy.drive.drive_from_poses(..., loop=False) (<5e-14 parity)."""
+    try:
+        P = np.asarray(positions, dtype=np.float64)
+        R = np.asarray(rotations, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("positions and rotations must be numeric arrays with shapes (n, 3) and (n, 3, 3)") from exc
+    if P.ndim != 2 or P.shape[1] != 3:
+        raise ValueError("positions must have shape (n, 3) with three coordinates per frame")
+    if R.ndim != 3 or R.shape[1:] != (3, 3):
+        raise ValueError("rotations must have shape (n, 3, 3) with 3x3 matrices per frame")
     n = int(P.shape[0])
-    if R.shape[0] != n or n < 3 or not (fps > 0.0):
-        raise ValueError("need at least 3 frames, as many rotations as positions, and fps > 0")
-    h = 1.0 / float(fps)
+    if int(R.shape[0]) != n or n < 3:
+        raise ValueError("need at least 3 frames and as many rotations as positions")
+    if isinstance(fps, bool):
+        raise ValueError("fps must be finite and positive")
+    try:
+        fps_f = float(fps)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("fps must be finite and positive") from exc
+    if not math.isfinite(fps_f) or fps_f <= 0.0:
+        raise ValueError("fps must be finite and positive")
+    try:
+        h = 1.0 / fps_f
+        h2 = h * h
+    except OverflowError as exc:
+        raise ValueError("fps is outside the numeric range for computing acceleration") from exc
+    if not (0.0 < h2 < math.inf):
+        raise ValueError("fps is outside the numeric range for computing acceleration")
+    inv_h2 = 6.0 / h2
+    if not math.isfinite(inv_h2):
+        raise ValueError("fps is outside the numeric range for computing acceleration")
+    if not np.all(np.isfinite(P)):
+        raise ValueError("positions must contain only finite coordinates")
+    if not np.all(np.isfinite(R)):
+        raise ValueError("rotations must contain only finite entries")
+    # Vectorized right-handed orthonormal check (matching upstream tolerance 0.002).
+    # Pre-check entry bound so R^T @ R cannot overflow float64 on huge adversarial matrices.
+    if np.any(np.abs(R) > 1.002):
+        raise ValueError("rotations must be finite right-handed orthonormal 3x3 matrices")
+    gram = np.einsum("nki,nkj->nij", R, R)
+    diag_err = np.abs(gram[:, (0, 1, 2), (0, 1, 2)] - 1.0)
+    off_err = np.abs(gram[:, (0, 0, 1), (1, 2, 2)])
+    c0, c1, c2 = R[:, :, 0], R[:, :, 1], R[:, :, 2]
+    det = (
+        (c0[:, 1] * c1[:, 2] - c0[:, 2] * c1[:, 1]) * c2[:, 0]
+        + (c0[:, 2] * c1[:, 0] - c0[:, 0] * c1[:, 2]) * c2[:, 1]
+        + (c0[:, 0] * c1[:, 1] - c0[:, 1] * c1[:, 0]) * c2[:, 2]
+    )
+    if np.any(diag_err > 0.002) or np.any(off_err > 0.002) or np.any(det <= 0.0):
+        raise ValueError("rotations must be finite right-handed orthonormal 3x3 matrices")
+
     m = n - 2
     acc = np.empty((n, 3), dtype=np.float64)
-    if m > 0:
-        ab = np.ones((3, m), dtype=np.float64)
-        ab[1, :] = 4.0
-        ab[0, 0] = 0.0
-        ab[2, -1] = 0.0
-        rhs = (6.0 / (h * h)) * (P[2:] - 2.0 * P[1:-1] + P[:-2])
-        s_mid = solve_banded((1, 1), ab, rhs, overwrite_ab=True, overwrite_b=True, check_finite=False)
-        acc[1:-1] = s_mid
-        acc[0] = s_mid[0]
-        acc[-1] = s_mid[-1]
-    else:
-        acc[:] = 0.0
+    ab = np.ones((3, m), dtype=np.float64)
+    ab[1, :] = 4.0
+    # Non-loop endpoint spline boundary conditions (s[0] = s[1], s[-1] = s[-2]);
+    # when n == 3 (m == 1), both increments hit ab[1, 0], yielding 6.0.
+    ab[1, 0] += 1.0
+    ab[1, -1] += 1.0
+    ab[0, 0] = 0.0
+    ab[2, -1] = 0.0
+    with np.errstate(over="ignore", invalid="ignore"):
+        rhs = inv_h2 * (P[2:] - 2.0 * P[1:-1] + P[:-2])
+    if not np.all(np.isfinite(rhs)):
+        raise ValueError("non-finite acceleration; check position units and fps")
+    s_mid = solve_banded((1, 1), ab, rhs, overwrite_ab=True, overwrite_b=True, check_finite=False)
+    acc[1:-1] = s_mid
+    acc[0] = s_mid[0]
+    acc[-1] = s_mid[-1]
 
     # Relative rotations R[i]^T @ R[i+1]
     rel = np.einsum("nki,nkj->nij", R[:-1], R[1:])
@@ -374,25 +422,36 @@ def _drive_from_poses_fast(
     sine = 0.5 * np.sqrt(ax0 * ax0 + ax1 * ax1 + ax2 * ax2)
     cos_a = 0.5 * (rel[:, 0, 0] + rel[:, 1, 1] + rel[:, 2, 2] - 1.0)
     angle = np.arctan2(sine, cos_a)
+    ambig = (math.pi - angle) <= 1e-12
+    if np.any(ambig):
+        idx = int(np.flatnonzero(ambig)[0])
+        raise ValueError(
+            f"ambiguous 180-degree rotation between frames {idx} and {idx + 1}. Add an intermediate pose."
+        )
     small = angle < 1e-6
-    k = np.where(small, 0.5, angle / np.where(small, 1.0, 2.0 * sine)) / h
-    turn = np.column_stack([k * ax0, k * ax1, k * ax2])
+    denom = np.where(small, 1.0, 2.0 * sine)
+    with np.errstate(over="ignore", invalid="ignore"):
+        k = np.where(small, 0.5, angle / denom) / h
+        turn = np.column_stack([k * ax0, k * ax1, k * ax2])
 
-    omega = np.empty((n, 3), dtype=np.float64)
-    omega[0] = turn[0]
-    omega[1:-1] = 0.5 * (turn[:-1] + turn[1:])
-    omega[-1] = turn[-1]
+        omega = np.empty((n, 3), dtype=np.float64)
+        omega[0] = turn[0]
+        omega[1:-1] = 0.5 * (turn[:-1] + turn[1:])
+        omega[-1] = turn[-1]
 
-    alpha = np.empty((n, 3), dtype=np.float64)
-    da = (turn[1:] - turn[:-1]) / h
-    alpha[1:-1] = da
-    alpha[0] = da[0]
-    alpha[-1] = da[-1]
+        alpha = np.empty((n, 3), dtype=np.float64)
+        da = (turn[1:] - turn[:-1]) / h
+        alpha[1:-1] = da
+        alpha[0] = da[0]
+        alpha[-1] = da[-1]
 
-    world = -acc
-    world[:, 1] -= GRAVITY
-    body_f = np.einsum("nji,nj->ni", R, world)
-    return np.concatenate([body_f, omega, alpha], axis=1)
+        world = -acc
+        world[:, 1] -= GRAVITY
+        body_f = np.einsum("nji,nj->ni", R, world)
+        out = np.concatenate([body_f, omega, alpha], axis=1)
+    if not np.all(np.isfinite(out)):
+        raise ValueError("non-finite drive; check position units and fps")
+    return out
 
 
 @dataclass
@@ -922,7 +981,7 @@ def _is_canonical_drive_from_poses(natupy_mod: Any) -> bool:
 
 
 def _can_use_fast_natupy_step(natupy_mod: Any, m: Any) -> bool:
-    """Return True only when m is an unmodified canonical natupy.model.SwayModel matching the verified dfc65a6 schema."""
+    """Return True only when m is an unmodified canonical natupy.model.SwayModel matching the verified v0.2.0 (631e85f1375da1ba3989e86978b3cffb07093d74) schema."""
     if not _is_canonical_natupy_sway_class(natupy_mod):
         return False
     if type(m) is not _CANONICAL_SWAY_CLS:
@@ -951,6 +1010,8 @@ def _step_arrays_batch(
     drives_arr: np.ndarray,
     arms_arr: np.ndarray,
     sample_indices: list[int] | np.ndarray,
+    *,
+    max_substeps: int = 1000,
 ) -> np.ndarray:
     """Batched (B, 5) NumPy/SciPy exact stepper for one or both sides ('L', 'R').
 
@@ -958,21 +1019,63 @@ def _step_arrays_batch(
     Preserves <1e-14 parity with upstream natupy.SwayModel.step on exact official buckets,
     and clamps substep h <= 0.001s for stiff low-volume underdamped cases (volume <= 200 mL, damping < 0.5).
     """
-    n_steps = int(drives_arr.shape[0])
+    try:
+        drives_f = np.asarray(drives_arr, dtype=np.float64)
+        arms_f = np.asarray(arms_arr, dtype=np.float64)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("step() needs numeric drives_arr and arms_arr") from exc
+    if drives_f.ndim != 2 or drives_f.shape[1] != 9:
+        raise ValueError("step() needs dt > 0 and nine finite drive values")
+    n_steps = int(drives_f.shape[0])
     B = len(sides)
     n_pts = int(arrs["rest_L_arr"].shape[0])
-    if arms_arr.ndim != 1 or int(arms_arr.shape[0]) != n_steps:
-        raise ValueError(f"arms_arr length ({arms_arr.shape}) must match drives_arr length ({n_steps})")
-    s_idx = np.asarray(sample_indices, dtype=np.intp)
-    m_cnt = int(s_idx.shape[0])
+    if arms_f.ndim != 1 or int(arms_f.shape[0]) != n_steps:
+        raise ValueError(f"arms_arr length ({arms_f.shape}) must match drives_arr length ({n_steps})")
+    if isinstance(max_substeps, bool) or not isinstance(max_substeps, (int, np.integer)) or int(max_substeps) < 1:
+        raise ValueError("max_substeps must be a positive integer")
+    max_substeps_i = int(max_substeps)
+    if isinstance(dt, bool):
+        raise ValueError("step() needs dt > 0 and nine finite drive values")
+    try:
+        dt_f = float(dt)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("step() needs dt > 0 and nine finite drive values") from exc
+    if not (dt_f > 0.0) or not math.isfinite(dt_f):
+        raise ValueError("step() needs dt > 0 and nine finite drive values")
+    softness_f = float(softness)
+    damping_f = float(damping)
+    # Clamp substep h <= 0.001s when volume <= 200 mL and damping < 0.5 to prevent stiff strap divergence
+    max_step = 0.001 if (float(volume_ml) <= 200.0 and damping_f < 0.5) else 0.002
+    if dt_f / max_step - 1e-9 > max_substeps_i:
+        raise ValueError(
+            f"dt exceeds max_substeps={max_substeps_i}. Check seconds, "
+            "reset at a cut, or increase max_substeps for an intentional long interval."
+        )
+    s_raw = np.asarray(sample_indices)
+    if s_raw.ndim != 1:
+        raise ValueError(f"sample_indices must be 1D (got shape {s_raw.shape})")
+    m_cnt = int(s_raw.shape[0])
+    if m_cnt > 0:
+        if not np.issubdtype(s_raw.dtype, np.integer):
+            raise ValueError(f"sample_indices must contain integer indices (got dtype {s_raw.dtype})")
+        s_idx = s_raw.astype(np.intp, copy=False)
+        if n_steps == 0 or int(np.min(s_idx)) < 0 or int(np.max(s_idx)) >= n_steps:
+            raise ValueError(f"sample_indices out of bounds for {n_steps} steps")
+    else:
+        s_idx = np.empty(0, dtype=np.intp)
     if n_steps == 0 or m_cnt == 0 or B == 0:
         return np.zeros((B, m_cnt, n_pts, 3), dtype=np.float64)
-    if drives_arr.ndim != 2 or drives_arr.shape[1] != 9 or not (dt > 0.0) or not math.isfinite(dt):
+    if not (np.all(np.isfinite(drives_f)) and np.all(np.isfinite(arms_f))):
         raise ValueError("step() needs dt > 0 and nine finite drive values")
-    if not (np.all(np.isfinite(drives_arr)) and np.all(np.isfinite(arms_arr))):
-        raise ValueError("step() needs dt > 0 and nine finite drive values")
-    if np.any(np.abs(arms_arr) > 1.00001):
+    if np.any(np.abs(arms_f) > 1.00001):
         raise ValueError("arm must be within -1 to 1")
+    with np.errstate(over="ignore"):
+        drive_sq_norm = np.einsum("ni,ni->n", drives_f, drives_f)
+    if not np.all(np.isfinite(drive_sq_norm)):
+        raise ValueError("numerical failure: drive magnitude overflow; check drive units (m, s, rad)")
+    dt = dt_f
+    drives_arr = drives_f
+    arms_arr = arms_f
 
     D_b = np.empty((n_steps, B, 9), dtype=np.float64)
     P_b = np.empty((n_steps, B), dtype=np.float64)
@@ -989,8 +1092,6 @@ def _step_arrays_batch(
             D_b[:, bi, :] = drives_arr
             P_b[:, bi] = arms_arr
 
-    softness_f = float(softness)
-    damping_f = float(damping)
     inv_sqrt_s = 1.0 / math.sqrt(softness_f)
     center = arrs["center"]
     force = arrs["force"]
@@ -1013,8 +1114,6 @@ def _step_arrays_batch(
     S_damp = arrs["S_damp_raw"] * damping_f
     S_preload = 0.5 * (-S_slack + np.sqrt(S_slack * S_slack + corner2))
 
-    # Clamp substep h <= 0.001s when volume <= 200 mL and damping < 0.5 to prevent stiff strap divergence
-    max_step = 0.001 if (float(volume_ml) <= 200.0 and damping_f < 0.5) else 0.002
     n_sub = max(1, math.ceil(dt / max_step - 1e-9))
     h = dt / n_sub
     h_stop_k = h * stop_k
@@ -1035,195 +1134,52 @@ def _step_arrays_batch(
     Z_all = np.zeros((n_steps, B, 5), dtype=np.float64)
     V_all = np.zeros((n_steps, B, 5), dtype=np.float64)
 
-    if n_steps > 1:
-        qs = ((np.arange(n_sub, dtype=np.float64) + 0.5) / n_sub)[None, :, None, None]
-        D0 = D_b[:-1, None, :, :]
-        D_sub = (D0 + (D_b[1:, None, :, :] - D0) * qs).reshape(-1, B, 9)
-        P0 = P_b[:-1, None, :]
-        P_sub = (P0 + (P_b[1:, None, :] - P0) * qs[..., 0]).reshape(-1, B)
+    with np.errstate(over="ignore", invalid="ignore"):
+        if n_steps > 1:
+            qs = ((np.arange(n_sub, dtype=np.float64) + 0.5) / n_sub)[None, :, None, None]
+            D0 = D_b[:-1, None, :, :]
+            D_sub = (D0 + (D_b[1:, None, :, :] - D0) * qs).reshape(-1, B, 9)
+            P0 = P_b[:-1, None, :]
+            P_sub = (P0 + (P_b[1:, None, :] - P0) * qs[..., 0]).reshape(-1, B)
 
-        z = np.zeros((B, 5), dtype=np.float64)
-        v = np.zeros((B, 5), dtype=np.float64)
-        zf = z.ravel()
-        solve5 = _FAST_SOLVE1 if _FAST_SOLVE1 is not None else np.linalg.solve
+            z = np.zeros((B, 5), dtype=np.float64)
+            v = np.zeros((B, 5), dtype=np.float64)
+            zf = z.ravel()
+            solve5 = _FAST_SOLVE1 if _FAST_SOLVE1 is not None else np.linalg.solve
 
-        z_out = np.empty((B, 5 + n_straps), dtype=np.float64)
-        hkz = z_out[:, :5]
-        stretch = z_out[:, 5:]
-        hyp = np.empty((B, n_straps), dtype=np.float64)
-        tens2 = np.empty((B, n_straps), dtype=np.float64)
-        ratio = np.empty((B, n_straps), dtype=np.float64)
-        M_flat = np.empty((B, 25), dtype=np.float64)
-        M = M_flat.reshape(B, 5, 5)
-        rhs = np.empty((B, 5), dtype=np.float64)
-        tmp5 = np.empty((B, 5), dtype=np.float64)
+            z_out = np.empty((B, 5 + n_straps), dtype=np.float64)
+            hkz = z_out[:, :5]
+            stretch = z_out[:, 5:]
+            hyp = np.empty((B, n_straps), dtype=np.float64)
+            tens2 = np.empty((B, n_straps), dtype=np.float64)
+            ratio = np.empty((B, n_straps), dtype=np.float64)
+            M_flat = np.empty((B, 25), dtype=np.float64)
+            M = M_flat.reshape(B, 5, 5)
+            rhs = np.empty((B, 5), dtype=np.float64)
+            tmp5 = np.empty((B, 5), dtype=np.float64)
 
-        matmul = np.matmul
-        sqrt_fn = np.sqrt
-        add_fn = np.add
-        sub_fn = np.subtract
-        mul_fn = np.multiply
-        div_fn = np.divide
-        dot_fn = np.dot
+            matmul = np.matmul
+            sqrt_fn = np.sqrt
+            add_fn = np.add
+            sub_fn = np.subtract
+            mul_fn = np.multiply
+            div_fn = np.divide
+            dot_fn = np.dot
 
-        if not has_rot:
-            U_sub = D_sub[..., :3].copy()
-            U_sub[..., 1] += GRAVITY
-            F_ext = U_sub @ force_T + S_preload_force
-            if has_arm:
-                F_ext += P_sub[..., None] * arm_v
-            h_F_steps = np.ascontiguousarray(h * F_ext).reshape(n_steps - 1, n_sub, B, 5)
+            if not has_rot:
+                U_sub = D_sub[..., :3].copy()
+                U_sub[..., 1] += GRAVITY
+                F_ext = U_sub @ force_T + S_preload_force
+                if has_arm:
+                    F_ext += P_sub[..., None] * arm_v
+                h_F_steps = np.ascontiguousarray(h * F_ext).reshape(n_steps - 1, n_sub, B, 5)
+                if not np.all(np.isfinite(h_F_steps)):
+                    raise ValueError("numerical failure: non-finite driving forces")
 
-            use_solve1_out = _FAST_SOLVE1 is not None
-            for t_i in range(1, n_steps):
-                for hf in h_F_steps[t_i - 1]:
-                    matmul(z, Z_proj, out=z_out)
-                    sub_fn(stretch, S_slack, out=stretch)
-                    mul_fn(stretch, stretch, out=hyp)
-                    add_fn(hyp, corner2, out=hyp)
-                    sqrt_fn(hyp, out=hyp)
-                    add_fn(stretch, hyp, out=tens2)
-                    div_fn(stretch, hyp, out=ratio)
-                    matmul(ratio, S_outer_half, out=M_flat)
-                    add_fn(M_flat, eye5_hd_base, out=M_flat)
-                    add_fn(v, hf, out=rhs)
-                    sub_fn(rhs, hkz, out=rhs)
-                    matmul(tens2, h_S_half, out=tmp5)
-                    sub_fn(rhs, tmp5, out=rhs)
-                    if dot_fn(zf, zf) > stop_r2:
-                        sz2 = np.einsum("bi,bi->b", z, z)
-                        over = sz2 > stop_r2
-                        if over.any():
-                            sz = np.sqrt(sz2[over])
-                            rhs[over] -= (h_stop_k * (sz - stop_r) / sz)[:, None] * z[over]
-                    if use_solve1_out:
-                        solve5(M, rhs, out=v)
-                    else:
-                        v = solve5(M, rhs)
-                    mul_fn(v, h, out=tmp5)
-                    add_fn(z, tmp5, out=z)
-                Z_all[t_i] = z
-                V_all[t_i] = v
-        else:
-            # Vectorize all state-independent rotational forces outside the substep loop
-            f_sub = D_sub[..., :3]
-            w_sub = D_sub[..., 3:6]
-            a_sub = D_sub[..., 6:9]
-            c0, c1, c2 = float(center[0]), float(center[1]), float(center[2])
-            wx, wy, wz = w_sub[..., 0], w_sub[..., 1], w_sub[..., 2]
-            ax, ay, az = a_sub[..., 0], a_sub[..., 1], a_sub[..., 2]
-            wxc0 = wy * c2 - wz * c1
-            wxc1 = wz * c0 - wx * c2
-            wxc2 = wx * c1 - wy * c0
-            U0 = np.stack(
-                [
-                    f_sub[..., 0] - (ay * c2 - az * c1) - (wy * wxc2 - wz * wxc1),
-                    f_sub[..., 1] - (az * c0 - ax * c2) - (wz * wxc0 - wx * wxc2) + GRAVITY,
-                    f_sub[..., 2] - (ax * c1 - ay * c0) - (wx * wxc1 - wy * wxc0),
-                ],
-                axis=-1,
-            )
-            ww = np.stack([wx * wx, wy * wy, wz * wz, wx * wy, wy * wz, wx * wz], axis=-1)
-            F_ext = ww @ spin_sq_T + U0 @ force_T + a_sub @ spin_T + S_preload_force
-            if has_arm:
-                F_ext += P_sub[..., None] * arm_v
-            h_F_steps = np.ascontiguousarray(h * F_ext).reshape(n_steps - 1, n_sub, B, 5)
-
-            m_total = int(D_sub.shape[0])
-            if m_total * B <= 100000:
-                # Precompute exact 5x5 rotational stiffness/Coriolis operators outside the loop
-                w2 = wx * wx + wy * wy + wz * wz
-                Az_T = np.empty((m_total, B, 3, 3), dtype=np.float64)
-                Az_T[..., 0, 0] = w2 - wx * wx
-                Az_T[..., 1, 0] = az - wx * wy
-                Az_T[..., 2, 0] = -ay - wx * wz
-                Az_T[..., 0, 1] = -az - wy * wx
-                Az_T[..., 1, 1] = w2 - wy * wy
-                Az_T[..., 2, 1] = ax - wy * wz
-                Az_T[..., 0, 2] = ay - wz * wx
-                Az_T[..., 1, 2] = -ax - wz * wy
-                Az_T[..., 2, 2] = w2 - wz * wz
-
-                Av_T = np.zeros((m_total, B, 3, 3), dtype=np.float64)
-                Av_T[..., 1, 0] = 2.0 * wz
-                Av_T[..., 2, 0] = -2.0 * wy
-                Av_T[..., 0, 1] = -2.0 * wz
-                Av_T[..., 2, 1] = 2.0 * wx
-                Av_T[..., 0, 2] = 2.0 * wy
-                Av_T[..., 1, 2] = -2.0 * wx
-
-                h_Kz_steps = h * (stiff_T - (force @ Az_T) @ force_T)
-                h_Cv_steps = h * ((force @ Av_T) @ force_T)
-                # Unified (B, 10) state [z, v] collapses -h*Kz*z + h*Cv*v into ONE in-place matmul!
-                h_Kzv_steps = np.ascontiguousarray(
-                    np.concatenate([-h_Kz_steps, h_Cv_steps], axis=-2)
-                ).reshape(n_steps - 1, n_sub, B, 10, 5)
-                zv = np.zeros((B, 10), dtype=np.float64)
-                z_r = zv[:, :5]
-                v_r = zv[:, 5:]
-                zv_3d = zv[:, None, :]
-                z_r_row = z_r[:, None, :]
-                z_r_col = z_r[:, :, None]
-                sz2_3d = np.empty((B, 1, 1), dtype=np.float64)
-                sz2_v = sz2_3d[:, 0, 0]
-                tmp_3d = tmp5[:, None, :]
-                stretch_rot = np.empty((B, n_straps), dtype=np.float64)
                 use_solve1_out = _FAST_SOLVE1 is not None
-                for t_i in range(1, n_steps):
-                    hf_chunk = h_F_steps[t_i - 1]
-                    hkzv_chunk = h_Kzv_steps[t_i - 1]
-                    for s_i in range(n_sub):
-                        add_fn(v_r, hf_chunk[s_i], out=rhs)
-                        matmul(zv_3d, hkzv_chunk[s_i], out=tmp_3d)
-                        add_fn(rhs, tmp5, out=rhs)
-                        matmul(z_r, S_dir_T, out=stretch_rot)
-                        sub_fn(stretch_rot, S_slack, out=stretch_rot)
-                        mul_fn(stretch_rot, stretch_rot, out=hyp)
-                        add_fn(hyp, corner2, out=hyp)
-                        sqrt_fn(hyp, out=hyp)
-                        add_fn(stretch_rot, hyp, out=tens2)
-                        div_fn(stretch_rot, hyp, out=ratio)
-                        matmul(ratio, S_outer_half, out=M_flat)
-                        add_fn(M_flat, eye5_hd_base, out=M_flat)
-                        matmul(tens2, h_S_half, out=tmp5)
-                        sub_fn(rhs, tmp5, out=rhs)
-                        matmul(z_r_row, z_r_col, out=sz2_3d)
-                        if sz2_v[0] > stop_r2 or (B > 1 and (sz2_v[1] > stop_r2 or (B > 2 and bool(np.any(sz2_v > stop_r2))))):
-                            over = sz2_v > stop_r2
-                            sz = np.sqrt(sz2_v[over])
-                            rhs[over] -= (h_stop_k * (sz - stop_r) / sz)[:, None] * z_r[over]
-                        if use_solve1_out:
-                            solve5(M, rhs, out=v_r)
-                        else:
-                            v_r[:] = solve5(M, rhs)
-                        mul_fn(v_r, h, out=tmp5)
-                        add_fn(z_r, tmp5, out=z_r)
-                    Z_all[t_i] = z_r
-                    V_all[t_i] = v_r
-            else:
-                # Memory-bounded fallback for very long rotational clips using scalar 3-vec cross products
-                h_force_T = np.ascontiguousarray(h * force_T)
-                idx_sub = 0
                 for t_i in range(1, n_steps):
                     for hf in h_F_steps[t_i - 1]:
                         matmul(z, Z_proj, out=z_out)
-                        dz = z @ force
-                        dv = v @ force
-                        wxi, wyi, wzi = wx[idx_sub], wy[idx_sub], wz[idx_sub]
-                        axi, ayi, azi = ax[idx_sub], ay[idx_sub], az[idx_sub]
-                        idx_sub += 1
-                        dz0, dz1, dz2 = dz[:, 0], dz[:, 1], dz[:, 2]
-                        dv0, dv1, dv2 = dv[:, 0], dv[:, 1], dv[:, 2]
-                        wxd0 = wyi * dz2 - wzi * dz1
-                        wxd1 = wzi * dz0 - wxi * dz2
-                        wxd2 = wxi * dz1 - wyi * dz0
-                        du = np.column_stack(
-                            [
-                                -(ayi * dz2 - azi * dz1) - (wyi * wxd2 - wzi * wxd1) - 2.0 * (wyi * dv2 - wzi * dv1),
-                                -(azi * dz0 - axi * dz2) - (wzi * wxd0 - wxi * wxd2) - 2.0 * (wzi * dv0 - wxi * dv2),
-                                -(axi * dz1 - ayi * dz0) - (wxi * wxd1 - wyi * wxd0) - 2.0 * (wxi * dv1 - wyi * dv0),
-                            ]
-                        )
                         sub_fn(stretch, S_slack, out=stretch)
                         mul_fn(stretch, stretch, out=hyp)
                         add_fn(hyp, corner2, out=hyp)
@@ -1233,7 +1189,6 @@ def _step_arrays_batch(
                         matmul(ratio, S_outer_half, out=M_flat)
                         add_fn(M_flat, eye5_hd_base, out=M_flat)
                         add_fn(v, hf, out=rhs)
-                        add_fn(rhs, du @ h_force_T, out=rhs)
                         sub_fn(rhs, hkz, out=rhs)
                         matmul(tens2, h_S_half, out=tmp5)
                         sub_fn(rhs, tmp5, out=rhs)
@@ -1243,240 +1198,440 @@ def _step_arrays_batch(
                             if over.any():
                                 sz = np.sqrt(sz2[over])
                                 rhs[over] -= (h_stop_k * (sz - stop_r) / sz)[:, None] * z[over]
-                        v = solve5(M, rhs)
+                        try:
+                            if use_solve1_out:
+                                solve5(M, rhs, out=v)
+                            else:
+                                v = solve5(M, rhs[..., None])[..., 0]
+                        except np.linalg.LinAlgError as exc:
+                            raise ValueError("numerical failure: singular dynamics matrix") from exc
                         mul_fn(v, h, out=tmp5)
                         add_fn(z, tmp5, out=z)
                     Z_all[t_i] = z
                     V_all[t_i] = v
+            else:
+                # Vectorize all state-independent rotational forces outside the substep loop
+                f_sub = D_sub[..., :3]
+                w_sub = D_sub[..., 3:6]
+                a_sub = D_sub[..., 6:9]
+                c0, c1, c2 = float(center[0]), float(center[1]), float(center[2])
+                wx, wy, wz = w_sub[..., 0], w_sub[..., 1], w_sub[..., 2]
+                ax, ay, az = a_sub[..., 0], a_sub[..., 1], a_sub[..., 2]
+                wxc0 = wy * c2 - wz * c1
+                wxc1 = wz * c0 - wx * c2
+                wxc2 = wx * c1 - wy * c0
+                U0 = np.stack(
+                    [
+                        f_sub[..., 0] - (ay * c2 - az * c1) - (wy * wxc2 - wz * wxc1),
+                        f_sub[..., 1] - (az * c0 - ax * c2) - (wz * wxc0 - wx * wxc2) + GRAVITY,
+                        f_sub[..., 2] - (ax * c1 - ay * c0) - (wx * wxc1 - wy * wxc0),
+                    ],
+                    axis=-1,
+                )
+                ww = np.stack([wx * wx, wy * wy, wz * wz, wx * wy, wy * wz, wx * wz], axis=-1)
+                F_ext = ww @ spin_sq_T + U0 @ force_T + a_sub @ spin_T + S_preload_force
+                if has_arm:
+                    F_ext += P_sub[..., None] * arm_v
+                h_F_steps = np.ascontiguousarray(h * F_ext).reshape(n_steps - 1, n_sub, B, 5)
+                if not np.all(np.isfinite(h_F_steps)):
+                    raise ValueError("numerical failure: non-finite rotational driving forces")
 
-    is_ref = bool(arrs["is_ref"])
-    Force_all: np.ndarray | None = None
-    if not is_ref:
-        if not has_rot:
-            f_rest = D_b[..., :3].copy()
-            f_rest[..., 1] += GRAVITY
-        else:
-            w_all = D_b[..., 3:6]
-            a_all = D_b[..., 6:9]
-            c0, c1, c2 = float(center[0]), float(center[1]), float(center[2])
-            wx, wy, wz = w_all[..., 0], w_all[..., 1], w_all[..., 2]
-            ax, ay, az = a_all[..., 0], a_all[..., 1], a_all[..., 2]
-            wxc0 = wy * c2 - wz * c1
-            wxc1 = wz * c0 - wx * c2
-            wxc2 = wx * c1 - wy * c0
-            f_rest = np.stack(
+                m_total = int(D_sub.shape[0])
+                if m_total * B <= 100000:
+                    # Precompute exact 5x5 rotational stiffness/Coriolis operators outside the loop
+                    w2 = wx * wx + wy * wy + wz * wz
+                    Az_T = np.empty((m_total, B, 3, 3), dtype=np.float64)
+                    Az_T[..., 0, 0] = w2 - wx * wx
+                    Az_T[..., 1, 0] = az - wx * wy
+                    Az_T[..., 2, 0] = -ay - wx * wz
+                    Az_T[..., 0, 1] = -az - wy * wx
+                    Az_T[..., 1, 1] = w2 - wy * wy
+                    Az_T[..., 2, 1] = ax - wy * wz
+                    Az_T[..., 0, 2] = ay - wz * wx
+                    Az_T[..., 1, 2] = -ax - wz * wy
+                    Az_T[..., 2, 2] = w2 - wz * wz
+
+                    Av_T = np.zeros((m_total, B, 3, 3), dtype=np.float64)
+                    Av_T[..., 1, 0] = 2.0 * wz
+                    Av_T[..., 2, 0] = -2.0 * wy
+                    Av_T[..., 0, 1] = -2.0 * wz
+                    Av_T[..., 2, 1] = 2.0 * wx
+                    Av_T[..., 0, 2] = 2.0 * wy
+                    Av_T[..., 1, 2] = -2.0 * wx
+
+                    h_Kz_steps = h * (stiff_T - (force @ Az_T) @ force_T)
+                    h_Cv_steps = h * ((force @ Av_T) @ force_T)
+                    # Unified (B, 10) state [z, v] collapses -h*Kz*z + h*Cv*v into ONE in-place matmul!
+                    h_Kzv_steps = np.ascontiguousarray(
+                        np.concatenate([-h_Kz_steps, h_Cv_steps], axis=-2)
+                    ).reshape(n_steps - 1, n_sub, B, 10, 5)
+                    if not np.all(np.isfinite(h_Kzv_steps)):
+                        raise ValueError("numerical failure: non-finite rotational dynamics operator")
+                    zv = np.zeros((B, 10), dtype=np.float64)
+                    z_r = zv[:, :5]
+                    v_r = zv[:, 5:]
+                    zv_3d = zv[:, None, :]
+                    z_r_row = z_r[:, None, :]
+                    z_r_col = z_r[:, :, None]
+                    sz2_3d = np.empty((B, 1, 1), dtype=np.float64)
+                    sz2_v = sz2_3d[:, 0, 0]
+                    tmp_3d = tmp5[:, None, :]
+                    stretch_rot = np.empty((B, n_straps), dtype=np.float64)
+                    use_solve1_out = _FAST_SOLVE1 is not None
+                    for t_i in range(1, n_steps):
+                        hf_chunk = h_F_steps[t_i - 1]
+                        hkzv_chunk = h_Kzv_steps[t_i - 1]
+                        for s_i in range(n_sub):
+                            add_fn(v_r, hf_chunk[s_i], out=rhs)
+                            matmul(zv_3d, hkzv_chunk[s_i], out=tmp_3d)
+                            add_fn(rhs, tmp5, out=rhs)
+                            matmul(z_r, S_dir_T, out=stretch_rot)
+                            sub_fn(stretch_rot, S_slack, out=stretch_rot)
+                            mul_fn(stretch_rot, stretch_rot, out=hyp)
+                            add_fn(hyp, corner2, out=hyp)
+                            sqrt_fn(hyp, out=hyp)
+                            add_fn(stretch_rot, hyp, out=tens2)
+                            div_fn(stretch_rot, hyp, out=ratio)
+                            matmul(ratio, S_outer_half, out=M_flat)
+                            add_fn(M_flat, eye5_hd_base, out=M_flat)
+                            matmul(tens2, h_S_half, out=tmp5)
+                            sub_fn(rhs, tmp5, out=rhs)
+                            matmul(z_r_row, z_r_col, out=sz2_3d)
+                            if sz2_v[0] > stop_r2 or (B > 1 and (sz2_v[1] > stop_r2 or (B > 2 and bool(np.any(sz2_v > stop_r2))))):
+                                over = sz2_v > stop_r2
+                                sz = np.sqrt(sz2_v[over])
+                                rhs[over] -= (h_stop_k * (sz - stop_r) / sz)[:, None] * z_r[over]
+                            try:
+                                if use_solve1_out:
+                                    solve5(M, rhs, out=v_r)
+                                else:
+                                    v_r[:] = solve5(M, rhs[..., None])[..., 0]
+                            except np.linalg.LinAlgError as exc:
+                                raise ValueError("numerical failure: singular dynamics matrix") from exc
+                            mul_fn(v_r, h, out=tmp5)
+                            add_fn(z_r, tmp5, out=z_r)
+                        Z_all[t_i] = z_r
+                        V_all[t_i] = v_r
+                else:
+                    # Memory-bounded fallback for very long rotational clips using scalar 3-vec cross products
+                    h_force_T = np.ascontiguousarray(h * force_T)
+                    use_solve1_out = _FAST_SOLVE1 is not None
+                    idx_sub = 0
+                    for t_i in range(1, n_steps):
+                        for hf in h_F_steps[t_i - 1]:
+                            matmul(z, Z_proj, out=z_out)
+                            dz = z @ force
+                            dv = v @ force
+                            wxi, wyi, wzi = wx[idx_sub], wy[idx_sub], wz[idx_sub]
+                            axi, ayi, azi = ax[idx_sub], ay[idx_sub], az[idx_sub]
+                            idx_sub += 1
+                            dz0, dz1, dz2 = dz[:, 0], dz[:, 1], dz[:, 2]
+                            dv0, dv1, dv2 = dv[:, 0], dv[:, 1], dv[:, 2]
+                            wxd0 = wyi * dz2 - wzi * dz1
+                            wxd1 = wzi * dz0 - wxi * dz2
+                            wxd2 = wxi * dz1 - wyi * dz0
+                            du = np.column_stack(
+                                [
+                                    -(ayi * dz2 - azi * dz1) - (wyi * wxd2 - wzi * wxd1) - 2.0 * (wyi * dv2 - wzi * dv1),
+                                    -(azi * dz0 - axi * dz2) - (wzi * wxd0 - wxi * wxd2) - 2.0 * (wzi * dv0 - wxi * dv2),
+                                    -(axi * dz1 - ayi * dz0) - (wxi * wxd1 - wyi * wxd0) - 2.0 * (wxi * dv1 - wyi * dv0),
+                                ]
+                            )
+                            sub_fn(stretch, S_slack, out=stretch)
+                            mul_fn(stretch, stretch, out=hyp)
+                            add_fn(hyp, corner2, out=hyp)
+                            sqrt_fn(hyp, out=hyp)
+                            add_fn(stretch, hyp, out=tens2)
+                            div_fn(stretch, hyp, out=ratio)
+                            matmul(ratio, S_outer_half, out=M_flat)
+                            add_fn(M_flat, eye5_hd_base, out=M_flat)
+                            add_fn(v, hf, out=rhs)
+                            add_fn(rhs, du @ h_force_T, out=rhs)
+                            sub_fn(rhs, hkz, out=rhs)
+                            matmul(tens2, h_S_half, out=tmp5)
+                            sub_fn(rhs, tmp5, out=rhs)
+                            if dot_fn(zf, zf) > stop_r2:
+                                sz2 = np.einsum("bi,bi->b", z, z)
+                                over = sz2 > stop_r2
+                                if over.any():
+                                    sz = np.sqrt(sz2[over])
+                                    rhs[over] -= (h_stop_k * (sz - stop_r) / sz)[:, None] * z[over]
+                            try:
+                                if use_solve1_out:
+                                    solve5(M, rhs, out=v)
+                                else:
+                                    v = solve5(M, rhs[..., None])[..., 0]
+                            except np.linalg.LinAlgError as exc:
+                                raise ValueError("numerical failure: singular dynamics matrix") from exc
+                            mul_fn(v, h, out=tmp5)
+                            add_fn(z, tmp5, out=z)
+                        Z_all[t_i] = z
+                        V_all[t_i] = v
+
+            if not (np.all(np.isfinite(Z_all)) and np.all(np.isfinite(V_all))):
+                raise ValueError("numerical failure: non-finite dynamics state")
+
+        is_ref = bool(arrs["is_ref"])
+        Force_all: np.ndarray | None = None
+        if not is_ref:
+            if not has_rot:
+                f_rest = D_b[..., :3].copy()
+                f_rest[..., 1] += GRAVITY
+            else:
+                w_all = D_b[..., 3:6]
+                a_all = D_b[..., 6:9]
+                c0, c1, c2 = float(center[0]), float(center[1]), float(center[2])
+                wx, wy, wz = w_all[..., 0], w_all[..., 1], w_all[..., 2]
+                ax, ay, az = a_all[..., 0], a_all[..., 1], a_all[..., 2]
+                wxc0 = wy * c2 - wz * c1
+                wxc1 = wz * c0 - wx * c2
+                wxc2 = wx * c1 - wy * c0
+                f_rest = np.stack(
+                    [
+                        D_b[..., 0] - (ay * c2 - az * c1) - (wy * wxc2 - wz * wxc1),
+                        D_b[..., 1] - (az * c0 - ax * c2) - (wz * wxc0 - wx * wxc2) + GRAVITY,
+                        D_b[..., 2] - (ax * c1 - ay * c0) - (wx * wxc1 - wy * wxc0),
+                    ],
+                    axis=-1,
+                )
+            if not np.all(np.isfinite(f_rest)):
+                raise ValueError("numerical failure: non-finite rest force")
+            q_f = dt / 0.015
+            e_f = math.exp(-q_f)
+            m_f = -math.expm1(-q_f) / q_f
+            b_f = np.array([1.0 - m_f, m_f - e_f], dtype=np.float64)
+            a_f = np.array([1.0, -e_f], dtype=np.float64)
+            f_flat = f_rest.reshape(n_steps, B * 3)
+            zi_f = (-(1.0 - m_f) * f_flat[0:1]).copy()
+            Force_flat, _ = lfilter(b_f, a_f, f_flat, axis=0, zi=zi_f)
+            Force_flat[0] = 0.0
+            Force_all = Force_flat.reshape(n_steps, B, 3)
+            if not np.all(np.isfinite(Force_all)):
+                raise ValueError("numerical failure: non-finite filtered rest force")
+
+        # _History lag filtering: slice only active columns when rotation (and optionally arm) are absent
+        a_h = _sat_arr(D_b[..., 0] / 5.0)
+        b_h = _sat_arr((D_b[..., 1] + GRAVITY) / 5.0)
+        c_h = _sat_arr(D_b[..., 2] / 5.0)
+        if not has_rot and not has_arm:
+            F_hist = np.stack(
                 [
-                    D_b[..., 0] - (ay * c2 - az * c1) - (wy * wxc2 - wz * wxc1),
-                    D_b[..., 1] - (az * c0 - ax * c2) - (wz * wxc0 - wx * wxc2) + GRAVITY,
-                    D_b[..., 2] - (ax * c1 - ay * c0) - (wx * wxc1 - wy * wxc0),
+                    a_h,
+                    b_h,
+                    c_h,
+                    b_h * np.abs(b_h),
+                    a_h * a_h,
+                    c_h * c_h,
+                    b_h * b_h,
+                    b_h * c_h,
+                    a_h * c_h,
+                    a_h * b_h,
+                ],
+                axis=-1,
+            )  # (n_steps, B, 10)
+            W_hist_T_use = arrs["W_hist_no_rot_arm_T"]
+        elif not has_rot:
+            p_h = P_b
+            F_hist = np.stack(
+                [
+                    a_h,
+                    b_h,
+                    c_h,
+                    p_h,
+                    p_h * np.abs(p_h),
+                    p_h * p_h,
+                    b_h * np.abs(b_h),
+                    a_h * a_h,
+                    c_h * c_h,
+                    b_h * p_h,
+                    b_h * b_h,
+                    b_h * c_h,
+                    a_h * c_h,
+                    a_h * b_h,
+                    p_h * a_h,
+                    p_h * c_h,
+                ],
+                axis=-1,
+            )  # (n_steps, B, 16)
+            W_hist_T_use = arrs["W_hist_no_rot_with_arm_T"]
+        else:
+            p_h = P_b
+            u_h = _sat_arr(D_b[..., 3] / 2.5)
+            v_h = _sat_arr(D_b[..., 4] / 2.5)
+            w_h = _sat_arr(D_b[..., 5] / 2.5)
+            x_h = _sat_arr(D_b[..., 6] / 25.0)
+            y_h = _sat_arr(D_b[..., 7] / 25.0)
+            z_h = _sat_arr(D_b[..., 8] / 25.0)
+            F_hist = np.stack(
+                [
+                    a_h, b_h, c_h, p_h, p_h * np.abs(p_h), p_h * p_h, b_h * np.abs(b_h), a_h * a_h, c_h * c_h, b_h * p_h,
+                    u_h, v_h, w_h, x_h, y_h, z_h,
+                    v_h * v_h, v_h * w_h, u_h * v_h, u_h * u_h, w_h * w_h, y_h * y_h, y_h * v_h, v_h * p_h, y_h * p_h, u_h * p_h, w_h * p_h,
+                    v_h * a_h, v_h * b_h, v_h * c_h, y_h * a_h, y_h * b_h, y_h * c_h, np.abs(v_h) * v_h, np.abs(y_h) * y_h, y_h * z_h, v_h * z_h, y_h * w_h, x_h * v_h,
+                    v_h * v_h * v_h, v_h * v_h * y_h, y_h * y_h * v_h, b_h * b_h, b_h * c_h, a_h * c_h, a_h * b_h, p_h * a_h, p_h * c_h, p_h * y_h * y_h,
+                ],
+                axis=-1,
+            )  # (n_steps, B, 49)
+            W_hist_T_use = arrs["W_hist_T"]
+
+        n_hfeat = int(F_hist.shape[2])
+        F_hflat = F_hist.reshape(n_steps, B * n_hfeat)
+        s0 = _lag_vec(F_hflat, dt, 0.018)[s_idx].reshape(m_cnt, B, n_hfeat)
+        s1 = _lag_vec(F_hflat, dt, 0.075)[s_idx].reshape(m_cnt, B, n_hfeat)
+        s2 = _lag_vec(F_hflat, dt, 0.24)[s_idx].reshape(m_cnt, B, n_hfeat)
+        t0 = _lag_vec(F_hflat, dt, 0.030)
+        t1 = _lag_vec(t0, dt, 0.030)
+        t2 = _lag_vec(t1, dt, 0.030)[s_idx].reshape(m_cnt, B, n_hfeat)
+
+        # Shape (B, m_cnt, 4 * n_hfeat)
+        H_samp = np.concatenate([s0, s1, s2, t2], axis=2).transpose(1, 0, 2)
+        cap_mm = arrs["cap_mm"]
+        hist_add = 0.001 * np.clip(H_samp @ W_hist_T_use, -cap_mm, cap_mm)  # (B, m_cnt, 57)
+
+        # Vectorized single-GEMM readout across all 19 points
+        # Validate squared readout denominators across ALL steps so skipped frames cannot hide overflow
+        bend_lim = arrs["bend_lim"]
+        if not np.all(np.isfinite((Z_all / bend_lim) ** 2)):
+            raise ValueError("numerical failure: non-finite readout state")
+        Z_s = Z_all[s_idx].transpose(1, 0, 2)  # (B, m_cnt, 5)
+        P_s = P_b[s_idx].T  # (B, m_cnt)
+        bent_sq = (Z_s / bend_lim) ** 2
+        bent = Z_s / np.sqrt(1.0 + bent_sq)
+        quad_cols = [bent[..., i] * bent[..., j] for i in range(5) for j in range(i, 5)]
+        if is_ref:
+            F_read = np.concatenate([Z_s, P_s[..., None], np.stack(quad_cols, axis=-1)], axis=-1)
+        else:
+            assert Force_all is not None
+            if not (np.all(np.isfinite((V_all / 0.9) ** 2)) and np.all(np.isfinite((Force_all / 23.0) ** 2))):
+                raise ValueError("numerical failure: non-finite readout velocity/force")
+            V_s = V_all[s_idx].transpose(1, 0, 2)
+            Force_s = Force_all[s_idx].transpose(1, 0, 2)
+            v_sq = (V_s / 0.9) ** 2
+            f_sq = (Force_s / 23.0) ** 2
+            F_read = np.concatenate(
+                [
+                    Z_s,
+                    P_s[..., None],
+                    np.stack(quad_cols, axis=-1),
+                    (P_s * np.abs(P_s))[..., None],
+                    (P_s * P_s)[..., None],
+                    V_s / np.sqrt(1.0 + v_sq),
+                    Force_s / np.sqrt(1.0 + f_sq),
                 ],
                 axis=-1,
             )
-        q_f = dt / 0.015
-        e_f = math.exp(-q_f)
-        m_f = -math.expm1(-q_f) / q_f
-        b_f = np.array([1.0 - m_f, m_f - e_f], dtype=np.float64)
-        a_f = np.array([1.0, -e_f], dtype=np.float64)
-        f_flat = f_rest.reshape(n_steps, B * 3)
-        zi_f = (-(1.0 - m_f) * f_flat[0:1]).copy()
-        Force_flat, _ = lfilter(b_f, a_f, f_flat, axis=0, zi=zi_f)
-        Force_flat[0] = 0.0
-        Force_all = Force_flat.reshape(n_steps, B, 3)
 
-    # _History lag filtering: slice only active columns when rotation (and optionally arm) are absent
-    a_h = _sat_arr(D_b[..., 0] / 5.0)
-    b_h = _sat_arr((D_b[..., 1] + GRAVITY) / 5.0)
-    c_h = _sat_arr(D_b[..., 2] / 5.0)
-    if not has_rot and not has_arm:
-        F_hist = np.stack(
-            [
-                a_h,
-                b_h,
-                c_h,
-                b_h * np.abs(b_h),
-                a_h * a_h,
-                c_h * c_h,
-                b_h * b_h,
-                b_h * c_h,
-                a_h * c_h,
-                a_h * b_h,
-            ],
-            axis=-1,
-        )  # (n_steps, B, 10)
-        W_hist_T_use = arrs["W_hist_no_rot_arm_T"]
-    elif not has_rot:
-        p_h = P_b
-        F_hist = np.stack(
-            [
-                a_h,
-                b_h,
-                c_h,
-                p_h,
-                p_h * np.abs(p_h),
-                p_h * p_h,
-                b_h * np.abs(b_h),
-                a_h * a_h,
-                c_h * c_h,
-                b_h * p_h,
-                b_h * b_h,
-                b_h * c_h,
-                a_h * c_h,
-                a_h * b_h,
-                p_h * a_h,
-                p_h * c_h,
-            ],
-            axis=-1,
-        )  # (n_steps, B, 16)
-        W_hist_T_use = arrs["W_hist_no_rot_with_arm_T"]
-    else:
-        p_h = P_b
-        u_h = _sat_arr(D_b[..., 3] / 2.5)
-        v_h = _sat_arr(D_b[..., 4] / 2.5)
-        w_h = _sat_arr(D_b[..., 5] / 2.5)
-        x_h = _sat_arr(D_b[..., 6] / 25.0)
-        y_h = _sat_arr(D_b[..., 7] / 25.0)
-        z_h = _sat_arr(D_b[..., 8] / 25.0)
-        F_hist = np.stack(
-            [
-                a_h, b_h, c_h, p_h, p_h * np.abs(p_h), p_h * p_h, b_h * np.abs(b_h), a_h * a_h, c_h * c_h, b_h * p_h,
-                u_h, v_h, w_h, x_h, y_h, z_h,
-                v_h * v_h, v_h * w_h, u_h * v_h, u_h * u_h, w_h * w_h, y_h * y_h, y_h * v_h, v_h * p_h, y_h * p_h, u_h * p_h, w_h * p_h,
-                v_h * a_h, v_h * b_h, v_h * c_h, y_h * a_h, y_h * b_h, y_h * c_h, np.abs(v_h) * v_h, np.abs(y_h) * y_h, y_h * z_h, v_h * z_h, y_h * w_h, x_h * v_h,
-                v_h * v_h * v_h, v_h * v_h * y_h, y_h * y_h * v_h, b_h * b_h, b_h * c_h, a_h * c_h, a_h * b_h, p_h * a_h, p_h * c_h, p_h * y_h * y_h,
-            ],
-            axis=-1,
-        )  # (n_steps, B, 49)
-        W_hist_T_use = arrs["W_hist_T"]
+        out = F_read @ arrs["W_read_all_T"]  # (B, m_cnt, 3 * n_pts)
+        out_3d = out.reshape(B, m_cnt, n_pts, 3)
+        sz2_out = np.sum(out_3d * out_3d, axis=-1)  # (B, m_cnt, n_pts)
+        if not np.all(np.isfinite(sz2_out)):
+            raise ValueError("numerical failure: non-finite readout displacement")
+        sz = np.sqrt(sz2_out)
+        cap_all = arrs["cap_read_all"]  # (n_pts,)
+        over = sz > cap_all[None, None, :]
+        if np.any(over):
+            cap_b = np.broadcast_to(cap_all[None, None, :], sz.shape)[over]
+            sz_o = sz[over]
+            scale_o = (cap_b + 0.5 * cap_b * (1.0 - np.exp(-(sz_o - cap_b) / (0.5 * cap_b)))) / sz_o
+            out_3d[over] *= scale_o[:, None]
+        out = out_3d.reshape(B, m_cnt, 3 * n_pts)
 
-    n_hfeat = int(F_hist.shape[2])
-    F_hflat = F_hist.reshape(n_steps, B * n_hfeat)
-    s0 = _lag_vec(F_hflat, dt, 0.018)[s_idx].reshape(m_cnt, B, n_hfeat)
-    s1 = _lag_vec(F_hflat, dt, 0.075)[s_idx].reshape(m_cnt, B, n_hfeat)
-    s2 = _lag_vec(F_hflat, dt, 0.24)[s_idx].reshape(m_cnt, B, n_hfeat)
-    t0 = _lag_vec(F_hflat, dt, 0.030)
-    t1 = _lag_vec(t0, dt, 0.030)
-    t2 = _lag_vec(t1, dt, 0.030)[s_idx].reshape(m_cnt, B, n_hfeat)
+        r4 = arrs["r4"]
+        r4_w = float(arrs.get("r4_weight", 1.0))
+        if r4 is not None and r4_w > 0.0:
+            X4 = np.stack(
+                [
+                    P_b,
+                    D_b[..., 0],
+                    D_b[..., 1] + GRAVITY,
+                    D_b[..., 2],
+                    D_b[..., 6] * 0.1,
+                    D_b[..., 7] * 0.1,
+                    D_b[..., 8] * 0.1,
+                ],
+                axis=-1,
+            )  # (n_steps, B, 7)
+            E_raw = np.sum(X4[..., 1:] ** 2, axis=-1) + r4["arm_weight"] * (P_b * P_b)  # (n_steps, B)
+            if not np.all(np.isfinite(E_raw)):
+                raise ValueError("numerical failure: non-finite 400_bra energy")
+            Q_all = _lag_vec(E_raw, dt, 0.13)  # (n_steps, B)
+            if not (
+                np.all(np.isfinite((np.maximum(0.0, Q_all) / (r4["vertical_level"] ** 2)) ** 2))
+                and np.all(np.isfinite((Q_all / 16.0) ** 2))
+            ):
+                raise ValueError("numerical failure: non-finite 400_bra gate")
+            if not (np.all(np.isfinite((Z_all / 0.009) ** 2)) and np.all(np.isfinite((V_all / 0.28) ** 2))):
+                raise ValueError("numerical failure: non-finite 400_bra state")
+            Q_s = Q_all[s_idx].T  # (B, m_cnt)
+            taus = r4["taus"]
+            X4_flat = X4.reshape(n_steps, B * 7)
+            L0 = _lag_vec(X4_flat, dt, taus[0])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
+            L1 = _lag_vec(X4_flat, dt, taus[1])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
+            L2 = _lag_vec(X4_flat, dt, taus[2])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
+            q_pos = np.maximum(0.0, Q_s)
+            gate = 1.0 / (1.0 + q_pos / (r4["level"] ** 2))
+            arm4 = np.stack([L0[..., 0], L1[..., 0], L2[..., 0], P_s - L0[..., 0]], axis=-1)
+            f_mem = np.concatenate(
+                [
+                    arm4,
+                    (L0[..., 0] * np.abs(L0[..., 0]))[..., None],
+                    (L1[..., 0] * np.abs(L1[..., 0]))[..., None],
+                    (L2[..., 0] * np.abs(L2[..., 0]))[..., None],
+                    (L0[..., 0] ** 2)[..., None],
+                    (L1[..., 0] ** 2)[..., None],
+                    (L2[..., 0] ** 2)[..., None],
+                    gate[..., None] * arm4,
+                    (gate * 0.1)[..., None] * L0[..., 1:],
+                    (gate * 0.1)[..., None] * L1[..., 1:],
+                ],
+                axis=-1,
+            )
+            xyz_base = out.copy()
+            out_r4 = xyz_base + 0.001 * (f_mem @ r4["W_mem_T"])
 
-    # Shape (B, m_cnt, 4 * n_hfeat)
-    H_samp = np.concatenate([s0, s1, s2, t2], axis=2).transpose(1, 0, 2)
-    cap_mm = arrs["cap_mm"]
-    hist_add = 0.001 * np.clip(H_samp @ W_hist_T_use, -cap_mm, cap_mm)  # (B, m_cnt, 57)
+            v_ratio_sq = (q_pos / (r4["vertical_level"] ** 2)) ** 2
+            q_soft_sq = (Q_s / 16.0) ** 2
+            wt_v = 1.0 / (1.0 + v_ratio_sq)
+            out_r4[..., _YS_IDX_57] += wt_v[..., None] * (
+                (1.0 + r4["vertical"][None, None, :]) * xyz_base[..., _YS_IDX_57] - out_r4[..., _YS_IDX_57]
+            )
 
-    # Vectorized single-GEMM readout across all 19 points
-    Z_s = Z_all[s_idx].transpose(1, 0, 2)  # (B, m_cnt, 5)
-    P_s = P_b[s_idx].T  # (B, m_cnt)
-    bend_lim = arrs["bend_lim"]
-    bent = Z_s / np.sqrt(1.0 + (Z_s / bend_lim) ** 2)
-    quad_cols = [bent[..., i] * bent[..., j] for i in range(5) for j in range(i, 5)]
-    if is_ref:
-        F_read = np.concatenate([Z_s, P_s[..., None], np.stack(quad_cols, axis=-1)], axis=-1)
-    else:
-        assert Force_all is not None
-        V_s = V_all[s_idx].transpose(1, 0, 2)
-        Force_s = Force_all[s_idx].transpose(1, 0, 2)
-        F_read = np.concatenate(
-            [
-                Z_s,
-                P_s[..., None],
-                np.stack(quad_cols, axis=-1),
-                (P_s * np.abs(P_s))[..., None],
-                (P_s * P_s)[..., None],
-                V_s / np.sqrt(1.0 + (V_s / 0.9) ** 2),
-                Force_s / np.sqrt(1.0 + (Force_s / 23.0) ** 2),
-            ],
-            axis=-1,
-        )
+            V_s_r4 = V_all[s_idx].transpose(1, 0, 2)
+            z_r4 = Z_s / 0.009
+            v_r4 = V_s_r4 / 0.28
+            z_r4_sq = z_r4 * z_r4
+            v_r4_sq = v_r4 * v_r4
+            f_st = np.concatenate(
+                [
+                    z_r4 / np.sqrt(1.0 + z_r4_sq),
+                    v_r4 / np.sqrt(1.0 + v_r4_sq),
+                    P_s[..., None],
+                    L0[..., 0:1],
+                    L1[..., 0:1],
+                    L2[..., 0:1],
+                    (np.abs(P_s) * P_s)[..., None],
+                    (P_s * P_s)[..., None],
+                    0.1 * L0[..., 1:],
+                    0.1 * L1[..., 1:],
+                ],
+                axis=-1,
+            )
+            out_r4 = out_r4 + 0.001 * (f_st @ r4["W_st_T"])
+            ratio_r4 = 1.0 - r4["soften"] / (1.0 + q_soft_sq)
+            out_r4[..., _YS_IDX_57] *= ratio_r4[..., None]
 
-    out = F_read @ arrs["W_read_all_T"]  # (B, m_cnt, 3 * n_pts)
-    out_3d = out.reshape(B, m_cnt, n_pts, 3)
-    sz = np.sqrt(np.sum(out_3d * out_3d, axis=-1))  # (B, m_cnt, n_pts)
-    cap_all = arrs["cap_read_all"]  # (n_pts,)
-    over = sz > cap_all[None, None, :]
-    if np.any(over):
-        cap_b = np.broadcast_to(cap_all[None, None, :], sz.shape)[over]
-        sz_o = sz[over]
-        scale_o = (cap_b + 0.5 * cap_b * (1.0 - np.exp(-(sz_o - cap_b) / (0.5 * cap_b)))) / sz_o
-        out_3d[over] *= scale_o[:, None]
-    out = out_3d.reshape(B, m_cnt, 3 * n_pts)
+            if r4_w >= 1.0 - 1e-12:
+                out = out_r4
+            else:
+                out = xyz_base + r4_w * (out_r4 - xyz_base)
 
-    r4 = arrs["r4"]
-    r4_w = float(arrs.get("r4_weight", 1.0))
-    if r4 is not None and r4_w > 0.0:
-        X4 = np.stack(
-            [
-                P_b,
-                D_b[..., 0],
-                D_b[..., 1] + GRAVITY,
-                D_b[..., 2],
-                D_b[..., 6] * 0.1,
-                D_b[..., 7] * 0.1,
-                D_b[..., 8] * 0.1,
-            ],
-            axis=-1,
-        )  # (n_steps, B, 7)
-        E_raw = np.sum(X4[..., 1:] ** 2, axis=-1) + r4["arm_weight"] * (P_b * P_b)  # (n_steps, B)
-        Q_s = _lag_vec(E_raw, dt, 0.13)[s_idx].T  # (B, m_cnt)
-        taus = r4["taus"]
-        X4_flat = X4.reshape(n_steps, B * 7)
-        L0 = _lag_vec(X4_flat, dt, taus[0])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
-        L1 = _lag_vec(X4_flat, dt, taus[1])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
-        L2 = _lag_vec(X4_flat, dt, taus[2])[s_idx].reshape(m_cnt, B, 7).transpose(1, 0, 2)
-        q_pos = np.maximum(0.0, Q_s)
-        gate = 1.0 / (1.0 + q_pos / (r4["level"] ** 2))
-        arm4 = np.stack([L0[..., 0], L1[..., 0], L2[..., 0], P_s - L0[..., 0]], axis=-1)
-        f_mem = np.concatenate(
-            [
-                arm4,
-                (L0[..., 0] * np.abs(L0[..., 0]))[..., None],
-                (L1[..., 0] * np.abs(L1[..., 0]))[..., None],
-                (L2[..., 0] * np.abs(L2[..., 0]))[..., None],
-                (L0[..., 0] ** 2)[..., None],
-                (L1[..., 0] ** 2)[..., None],
-                (L2[..., 0] ** 2)[..., None],
-                gate[..., None] * arm4,
-                (gate * 0.1)[..., None] * L0[..., 1:],
-                (gate * 0.1)[..., None] * L1[..., 1:],
-            ],
-            axis=-1,
-        )
-        xyz_base = out.copy()
-        out_r4 = xyz_base + 0.001 * (f_mem @ r4["W_mem_T"])
-
-        wt_v = 1.0 / (1.0 + (q_pos / (r4["vertical_level"] ** 2)) ** 2)
-        out_r4[..., _YS_IDX_57] += wt_v[..., None] * (
-            (1.0 + r4["vertical"][None, None, :]) * xyz_base[..., _YS_IDX_57] - out_r4[..., _YS_IDX_57]
-        )
-
-        V_s_r4 = V_all[s_idx].transpose(1, 0, 2)
-        f_st = np.concatenate(
-            [
-                _sat_arr(Z_s / 0.009),
-                _sat_arr(V_s_r4 / 0.28),
-                P_s[..., None],
-                L0[..., 0:1],
-                L1[..., 0:1],
-                L2[..., 0:1],
-                (np.abs(P_s) * P_s)[..., None],
-                (P_s * P_s)[..., None],
-                0.1 * L0[..., 1:],
-                0.1 * L1[..., 1:],
-            ],
-            axis=-1,
-        )
-        out_r4 = out_r4 + 0.001 * (f_st @ r4["W_st_T"])
-        ratio_r4 = 1.0 - r4["soften"] / (1.0 + (Q_s / 16.0) ** 2)
-        out_r4[..., _YS_IDX_57] *= ratio_r4[..., None]
-
-        if r4_w >= 1.0 - 1e-12:
-            out = out_r4
-        else:
-            out = xyz_base + r4_w * (out_r4 - xyz_base)
-
-    out += hist_add
-    out_pts = out.reshape(B, m_cnt, n_pts, 3)
-    for bi in range(B):
-        if signs[bi] < 0.0:
-            out_pts[bi, :, :, 0] *= -1.0
+        out += hist_add
+        out_pts = out.reshape(B, m_cnt, n_pts, 3)
+        for bi in range(B):
+            if signs[bi] < 0.0:
+                out_pts[bi, :, :, 0] *= -1.0
+    if not np.all(np.isfinite(out_pts)):
+        raise ValueError("numerical failure: non-finite displacement output")
     return out_pts
 
 
@@ -1523,6 +1678,7 @@ def _fast_step_natupy_model(
         drives_arr=drives_arr,
         arms_arr=arms_arr,
         sample_indices=sample_indices,
+        max_substeps=int(getattr(m, "max_substeps", 1000)),
     )
     if out.shape[1] == 0:
         return []

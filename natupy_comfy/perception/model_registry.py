@@ -981,7 +981,7 @@ def _download_https_to_path(url: str, dst: pathlib.Path, *, timeout_s: float = D
     rem_open = deadline - time.monotonic()
     if rem_open <= 0.0:
         raise TimeoutError(f"Download timed out after {eff_timeout:.1f}s wall-clock deadline for {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.4.2"})
+    req = urllib.request.Request(url, headers={"User-Agent": "ComfyUI-NatuPy/0.4.3"})
     total = 0
     watchdog.start()
     try:

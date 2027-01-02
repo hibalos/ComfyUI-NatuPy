@@ -2,12 +2,24 @@
 
 [日本語 README](README.ja.md)
 
-ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.2`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
+ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.3`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
 
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
 > - **Shared Fail-Closed Minor Guard**: Both `NatuPyPromptGateAndInject` (including re-checking `rule_plus_llm` rewritten outputs) and `NatuPyPhysicsWarpV2V` run a non-overridable guard (`check_minor_guard`) that blocks underage numeric/spelled ages (`< 18`), hyphenated school terms, and mixed-group minor cues even alongside adult terms.
-> - **FEM surrogate, not human measurement**: NatuPy (`dfc65a6`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
+> - **FEM surrogate, not human measurement**: NatuPy (`v0.2.0` / `631e85f1375da1ba3989e86978b3cffb07093d74`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
+
+---
+
+## What's New in `v0.4.3` (Upstream NatuPy `v0.2.0` Sync & Physics Hardening)
+
+- **Upstream NatuPy `v0.2.0` Pin Sync (`pyproject.toml`, `requirements.txt`, `natupy_comfy/physics.py`, `THIRD_PARTY_NOTICES.md`)**:
+  - Updated pinned dependency across all manifests, install hints, and notices to upstream **[NatuPy `v0.2.0`](https://github.com/mino-minomushi/NatuPy)** (`631e85f1375da1ba3989e86978b3cffb07093d74`), verified on clean `pip` and `uv` installs with all 36 `data/*.json` coefficient tables loading cleanly.
+- **Pose-to-Drive `v0.2.0` Parity & Input Validation (`natupy_comfy/physics.py`)**:
+  - Aligned `_drive_from_poses_fast` with upstream `drive_from_poses(..., loop=False)`: fixed non-loop endpoint spline boundary conditions (including `n=3`), added finite/positive `fps` and `0 < h^2 < inf` range checks, shape/finiteness checks, vectorized right-handed orthonormality validation (`<= 0.002`, `det > 0`), pre-division 180° ambiguous-rotation rejection (`pi - angle <= 1e-12`), and output finiteness checks under `-W error::RuntimeWarning`.
+- **Fast Vectorized Stepper Hardening (`natupy_comfy/physics.py`, `tests/test_natupy_v020_parity.py`)**:
+  - Preserved the batched vectorized stepper (`_step_arrays_batch`) and stiff low-volume underdamped (`vol <= 200 mL`, `damping < 0.5`) `h <= 0.001s` stabilization while adding float64 upcasting before validation, effective `max_substeps` and `sample_indices` bounds validation, full-frame squared-norm / dynamics / readout / `400_bra` overflow guards, and a NumPy 2.x-compatible `np.linalg.solve` fallback.
+  - Added 72-combination (`9 volumes × 4 conditions × L/R`) parity regression tests against upstream `SwayModel.bake()` (`< 1e-13 m` error), `0.001s` stabilization parity checks, and extreme-input rejection tests (**607 passed, 0 failed, 0 warnings** including real-video smoke tests; bit-identical `0/255` parity vs `v0.4.2` on real-video V2V and still-activity renders).
 
 ---
 
@@ -186,7 +198,7 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-- **Pure CPU, zero PyTorch required**: installs `numpy`, `scipy`, `opencv-python-headless` (OpenCV 4 & 5 compatible), `onnxruntime`, and pinned `NatuPy @ dfc65a6`.
+- **Pure CPU, zero PyTorch required**: installs `numpy`, `scipy`, `opencv-python-headless` (OpenCV 4 & 5 compatible), `onnxruntime`, and pinned `NatuPy @ v0.2.0` (`631e85f1375da1ba3989e86978b3cffb07093d74`).
 - **Model cache resolution order**:
   1. Explicit `--model-dir` / `model_dir=` argument
   2. `$NATUPY_MODEL_DIR`
