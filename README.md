@@ -7,7 +7,7 @@ ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.2`) integrating **[NatuPy]
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
 > - **Shared Fail-Closed Minor Guard**: Both `NatuPyPromptGateAndInject` (including re-checking `rule_plus_llm` rewritten outputs) and `NatuPyPhysicsWarpV2V` run a non-overridable guard (`check_minor_guard`) that blocks underage numeric/spelled ages (`< 18`), hyphenated school terms, and mixed-group minor cues even alongside adult terms.
-> - **FEM surrogate, not human measurement**: NatuPy (`dfc65a6`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
+> - **FEM surrogate, not human measurement**: NatuPy (`v0.2.0` / `631e85f1375da1ba3989e86978b3cffb07093d74`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
 
 ---
 
@@ -186,7 +186,7 @@ cd ComfyUI-NatuPy
 pip install -r requirements.txt
 ```
 
-- **Pure CPU, zero PyTorch required**: installs `numpy`, `scipy`, `opencv-python-headless` (OpenCV 4 & 5 compatible), `onnxruntime`, and pinned `NatuPy @ dfc65a6`.
+- **Pure CPU, zero PyTorch required**: installs `numpy`, `scipy`, `opencv-python-headless` (OpenCV 4 & 5 compatible), `onnxruntime`, and pinned `NatuPy @ v0.2.0` (`631e85f1375da1ba3989e86978b3cffb07093d74`).
 - **Model cache resolution order**:
   1. Explicit `--model-dir` / `model_dir=` argument
   2. `$NATUPY_MODEL_DIR`

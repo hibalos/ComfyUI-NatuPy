@@ -1,7 +1,7 @@
 # Third-Party Notices
 
 ComfyUI-NatuPy integrates with **NatuPy** (Natural Breast Motion Physics in Python) as an external dependency:
-- Repository: https://github.com/mino-minomushi/NatuPy (pinned commit `dfc65a6`)
+- Repository: https://github.com/mino-minomushi/NatuPy (pinned `v0.2.0`, commit `631e85f1375da1ba3989e86978b3cffb07093d74`)
 - License: MIT License (`Copyright (c) 2026 るー (@ru__ru__ru__ru)`)
 - Scope note: NatuPy is a reduced-order model fitted to adult finite-element simulations (not measured human data). It must not be used for medical judgment or garment performance claims, and its author requests use for adult characters only (`adult=True`).
 
