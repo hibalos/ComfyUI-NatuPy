@@ -7,7 +7,7 @@ import inspect
 import json
 import math
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Iterator
 
 import cv2
 import numpy as np
@@ -21,7 +21,7 @@ from ..advisor import (
     apply_monotonic_advice,
     apply_monotonic_advice_for_shot,
 )
-from ..perception.protocol import AlphaROI, normalize_external_person_mask
+from ..perception.protocol import AlphaROI, _safe_cast_to_f32, normalize_external_person_mask
 from ..physics import (
     ACTIVITIES,
     CONDITIONS,
@@ -41,9 +41,17 @@ try:
     from ..temporal.pipeline import BG_LOCK_MODES as _TEMPORAL_BG_LOCK_MODES
 except Exception:
     _TEMPORAL_BG_LOCK_MODES = ()
-from ..temporal.pipeline import ShotTrack, TrackAnalysisResult, analyze_video_track
+from ..temporal.pipeline import (
+    ShotTrack,
+    TrackAnalysisResult,
+    _OccMaskStream,
+    _PersonMaskStream,
+    _trim_process_heap,
+    analyze_video_track,
+    analyze_video_track_streaming,
+)
 from .bg_lock import alpha_roi_to_full_mask, compute_bg_lock_from_alpha_roi
-from .clean_plate import ShotCleanPlate, build_shot_clean_plate
+from .clean_plate import ShotCleanPlate, _is_valid_matte_entry, build_shot_clean_plate
 from .jacobian import compute_pixel_det_j_min
 from .render import (
     _compute_occlusion_weights_with_hysteresis,
@@ -70,6 +78,30 @@ from .tps import (
 BG_LOCK_MODES: tuple[str, ...] = tuple(
     dict.fromkeys((*_TEMPORAL_BG_LOCK_MODES, "auto", "external_only", "strict_interior", "off"))
 )
+
+
+def _to_u8_frame(fr: np.ndarray) -> np.ndarray:
+    if fr.dtype == np.uint8:
+        return fr
+    f32 = np.nan_to_num(_safe_cast_to_f32(fr), nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(
+        np.rint(np.clip(f32, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+
+
+def _cached_occ_for_retrack(occ: np.ndarray, *, streaming: bool) -> np.ndarray:
+    if occ.ndim == 3 and occ.strides[0] == 0:
+        if occ.dtype == np.uint8:
+            return occ[0].astype(np.float32) * np.float32(1.0 / 255.0)
+        return occ[0]
+    if occ.dtype == np.uint8:
+        occ_max = int(occ.max()) if occ.size > 0 else 0
+        if streaming and (occ_max == 0 or occ_max > 1):
+            return occ
+        return occ.astype(np.float32) * np.float32(1.0 / 255.0)
+    return occ
 
 
 def _tilt_rad_for_yaw(chest_tilt_deg: float, yaw_rad: float = 0.0) -> float:
@@ -526,6 +558,8 @@ def _merge_explicit_occlusion_into_track(
                 px0, py0, px1, py1, p_arr = p_t
                 p_f = p_arr.astype(np.float32) * np.float32(1.0 / 255.0) if p_arr.dtype == np.uint8 else p_arr
                 np.maximum(merged[fi, py0:py1, px0:px1], p_f, out=merged[fi, py0:py1, px0:px1])
+    elif track.occlusion_mask.size == 0:
+        merged = ext
     elif track.occlusion_mask.dtype == np.uint8:
         merged = np.empty_like(ext, dtype=np.float32)
         for fi in range(track.frames):
@@ -548,6 +582,125 @@ def _merge_explicit_occlusion_into_track(
         else:
             per_shot_occ.append((shot.occ_coverage, shot.is_quasi_static_occ, True))
     return (merged, per_shot_occ)
+
+
+class _LazyMergedOccSlice:
+    """Shot-bounded O(1) view into _LazyMergedOccView compatible with compute_occ_metrics_for_shot."""
+
+    def __init__(self, view: "_LazyMergedOccView", start: int, stop: int) -> None:
+        self._view = view
+        self._st = int(start)
+        self._n = max(0, int(stop - start))
+        self.shape = (self._n, view._h, view._w)
+        self.ndim = 3
+        self.dtype = np.dtype(np.float32)
+        self.size = self._n * view._h * view._w
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        if isinstance(key, (int, np.integer)):
+            idx = int(key)
+            if idx < 0:
+                idx += self._n
+            if idx < 0 or idx >= self._n:
+                raise IndexError(idx)
+            return self._view._frame_f32(self._st + idx)
+        if isinstance(key, tuple) and len(key) == 3:
+            t_key, y_key, x_key = key
+            idx = int(t_key)
+            if idx < 0:
+                idx += self._n
+            if idx < 0 or idx >= self._n:
+                raise IndexError(idx)
+            return self._view._frame_f32(self._st + idx)[y_key, x_key]
+        raise TypeError(f"Unsupported _LazyMergedOccSlice index: {key!r}")
+
+
+class _LazyMergedOccView:
+    """On-demand per-frame merger of cached track occlusion and explicit occlusion_mask (O(1) working RAM)."""
+
+    def __init__(self, track: TrackAnalysisResult, occlusion_mask: np.ndarray) -> None:
+        self._b = int(track.frames)
+        self._h = int(track.height)
+        self._w = int(track.width)
+        self._ext = _OccMaskStream(occlusion_mask, self._b, self._h, self._w)
+        self._track_occ = track.occlusion_mask
+        self._patches = track.occ_patches if (track.occ_patches is not None and self._track_occ.size == 0) else None
+        self.shape = (self._b, self._h, self._w)
+        self.ndim = 3
+        self.dtype = np.dtype(np.float32)
+        self.size = self._b * self._h * self._w
+        self._cached_idx: int = -1
+        self._cached_frame: np.ndarray | None = None
+
+    def __len__(self) -> int:
+        return self._b
+
+    def _frame_f32(self, fi: int) -> np.ndarray:
+        idx = int(fi)
+        if idx < 0:
+            idx += self._b
+        if idx < 0 or idx >= self._b:
+            raise IndexError(idx)
+        if idx == self._cached_idx and self._cached_frame is not None:
+            return self._cached_frame
+        ext_f = self._ext.frame_f32(idx)
+        if self._patches is not None:
+            p_t = self._patches[idx] if idx < len(self._patches) else None
+            if p_t is None:
+                merged_f = ext_f
+            else:
+                px0, py0, px1, py1, p_arr = p_t
+                p_f = p_arr.astype(np.float32) * np.float32(1.0 / 255.0) if p_arr.dtype == np.uint8 else p_arr
+                merged_f = ext_f.copy()
+                np.maximum(merged_f[py0:py1, px0:px1], p_f, out=merged_f[py0:py1, px0:px1])
+        elif self._track_occ.size == 0:
+            merged_f = ext_f
+        elif self._track_occ.dtype == np.uint8:
+            merged_f = np.maximum(self._track_occ[idx].astype(np.float32) * np.float32(1.0 / 255.0), ext_f)
+        else:
+            merged_f = np.maximum(np.asarray(self._track_occ[idx], dtype=np.float32), ext_f)
+        self._cached_idx = idx
+        self._cached_frame = merged_f
+        return merged_f
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, (int, np.integer)):
+            return self._frame_f32(int(key))
+        if isinstance(key, slice):
+            start, stop, step = key.indices(self._b)
+            if step != 1:
+                raise ValueError(f"_LazyMergedOccView only supports contiguous slices (got step={step}).")
+            return _LazyMergedOccSlice(self, start, stop)
+        if isinstance(key, tuple) and len(key) == 3:
+            t_key, y_key, x_key = key
+            return self._frame_f32(int(t_key))[y_key, x_key]
+        raise TypeError(f"Unsupported _LazyMergedOccView index: {key!r}")
+
+
+def _merge_explicit_occlusion_into_track_streaming(
+    track: TrackAnalysisResult,
+    occlusion_mask: np.ndarray,
+) -> tuple[_LazyMergedOccView, list[tuple[np.ndarray, np.ndarray, bool]]]:
+    merged_view = _LazyMergedOccView(track, occlusion_mask)
+    per_shot_occ: list[tuple[np.ndarray, np.ndarray, bool]] = []
+    for shot in track.shots:
+        if shot.eligible:
+            cov, qs = compute_occ_metrics_for_shot(
+                merged_view[shot.start : shot.end],
+                shot.anchor_x_px,
+                shot.anchor_y_px,
+                shot.anchor_type,
+                shot.yaw_rad,
+                shot.px_per_mm,
+                fps=float(track.fps),
+            )
+            per_shot_occ.append((cov, qs, True))
+        else:
+            per_shot_occ.append((shot.occ_coverage, shot.is_quasi_static_occ, True))
+    return (merged_view, per_shot_occ)
 
 
 _COCO17_NAME_TO_IDX: tuple[tuple[str, int], ...] = (
@@ -594,14 +747,24 @@ def _pose_dict_to_coco17(
 
 
 def _raw_person_mask_has_non_finite(mask: Any) -> bool:
-    """Detect NaN/Inf in raw person_mask before clipping or resizing can mask them."""
+    """Detect NaN/Inf/float32-overflow in raw person_mask with O(1) per-frame memory."""
     raw_pm = np.asarray(mask)
     if raw_pm.size == 0:
         return False
-    if np.issubdtype(raw_pm.dtype, np.floating):
-        if not bool(np.all(np.isfinite(raw_pm))):
+    if not np.issubdtype(raw_pm.dtype, np.floating):
+        return False
+    f32_max = np.float64(np.finfo(np.float32).max)
+    if raw_pm.ndim >= 3 and raw_pm.shape[0] > 0:
+        if raw_pm.shape[0] == 1 or raw_pm.strides[0] == 0:
+            slices: Any = [raw_pm[0]]
+        else:
+            slices = (raw_pm[i] for i in range(raw_pm.shape[0]))
+    else:
+        slices = [raw_pm]
+    for sl in slices:
+        if not bool(np.all(np.isfinite(sl))):
             return True
-        if raw_pm.dtype == np.float64 and not bool(np.all(np.isfinite(raw_pm.astype(np.float32)))):
+        if sl.dtype == np.float64 and bool(np.any(np.abs(sl) > f32_max)):
             return True
     return False
 
@@ -1126,6 +1289,8 @@ def _validate_or_retrack_target(
     manual_chest_y: float,
     manual_px_per_mm: float,
     chest_tilt_deg: float,
+    analyze_fn: Any = None,
+    compact_output: bool = False,
 ) -> tuple[TrackAnalysisResult | None, bool, str | None]:
     elig_shots = [s for s in track.shots if s.eligible]
     if target_track < 0:
@@ -1169,12 +1334,18 @@ def _validate_or_retrack_target(
                 False,
                 "SKIPPED_MATTE_COLLAPSE: external_only_retrack_missing_mask",
             )
-        retracked = analyze_video_track(
+        analyze_call = analyze_fn if analyze_fn is not None else analyze_video_track
+        retrack_occ = occlusion_mask
+        if retrack_occ is None and track.has_external_matte and track.occlusion_mask.size > 0:
+            retrack_occ = _cached_occ_for_retrack(
+                track.occlusion_mask, streaming=(analyze_fn is not None)
+            )
+        retracked = analyze_call(
             arr,
             fps=fps,
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
-            occlusion_mask=occlusion_mask,
+            occlusion_mask=retrack_occ,
             person_mask=person_mask,
             bg_lock_mode=bg_lock_mode,
             model_dir=model_dir,
@@ -1188,7 +1359,8 @@ def _validate_or_retrack_target(
             manual_px_per_mm=manual_px_per_mm,
             chest_tilt_deg=chest_tilt_deg,
             render_debug=False,
-            sparse_occlusion=(occlusion_mask is None),
+            sparse_occlusion=(retrack_occ is None),
+            compact_output=bool(compact_output),
         )
         return (retracked, False, None)
 
@@ -1223,7 +1395,454 @@ def _attach_override_person_mask(
     return out
 
 
-def warp_video_self_refine(
+class _LazyOverrideMattes:
+    """On-demand external person mattes from _PersonMaskStream with O(1) recent-frame cache."""
+
+    def __init__(self, p_shot: ShotTrack, ext_person_stream: Any, st: int) -> None:
+        self._p_shot = p_shot
+        self._stream = ext_person_stream
+        self._st = int(st)
+        self._n = len(p_shot.anchor_x_px)
+        self._cache: dict[int, Any] = {}
+
+    def __len__(self) -> int:
+        return self._n
+
+    def __getitem__(self, lt: int) -> Any:
+        lt_i = int(lt)
+        if lt_i < 0:
+            lt_i += self._n
+        if lt_i < 0 or lt_i >= self._n:
+            raise IndexError(lt_i)
+        if lt_i in self._cache:
+            return self._cache[lt_i]
+        p_shot = self._p_shot
+        mask_hw = self._stream.frame_f32(self._st + lt_i)
+        h, w = mask_hw.shape[:2]
+        ppm = max(float(p_shot.px_per_mm), 0.15)
+        ax = float(p_shot.anchor_x_px[lt_i])
+        ay = float(p_shot.anchor_y_px[lt_i])
+        bb = (
+            max(0.0, ax - 260.0 * ppm),
+            max(0.0, ay - 420.0 * ppm),
+            min(float(w), ax + 260.0 * ppm),
+            min(float(h), ay + 320.0 * ppm),
+        )
+        k_xy, k_cf = _pose_dict_to_coco17(
+            p_shot.pose_per_frame[lt_i] if lt_i < len(p_shot.pose_per_frame) else None
+        )
+        matte = _native_person_matte_from_full_mask(mask_hw, bb, kpts_xy=k_xy, kpts_conf=k_cf)
+        if len(self._cache) >= 2:
+            self._cache.pop(next(iter(self._cache)))
+        self._cache[lt_i] = matte
+        return matte
+
+
+@dataclass
+class StreamWarpResult:
+    """Shared result container populated after stream_warp_video_self_refine completes."""
+
+    applied: bool = False
+    reason: str = ""
+    needs_stage2: bool = False
+    telemetry: dict[str, Any] = field(default_factory=dict)
+    outside_mask_max_diff: float | None = None
+    sim: MotionSimulationResult | None = None
+
+
+class _StreamFrameSource:
+    """Sequential single-frame source implementing minimal ndarray-like shape/dtype/__getitem__."""
+
+    def __init__(self, frame_iter_factory: Any, num_frames: int, height: int, width: int) -> None:
+        self._factory = frame_iter_factory
+        self.shape = (int(num_frames), int(height), int(width), 3)
+        self.dtype = np.uint8
+        self.ndim = 4
+        self._it: Any = None
+        self._next_idx = 0
+        self._cur_idx = -1
+        self._cur: np.ndarray | None = None
+        self.reset()
+
+    def close(self) -> None:
+        close_fn = getattr(self._it, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        self._it = None
+        self._cur = None
+
+    def reset(self) -> None:
+        self.close()
+        self._it = iter(self._factory())
+        self._next_idx = 0
+        self._cur_idx = -1
+        self._cur = None
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, slice):
+            if key.start in (None, 0) and key.stop is None:
+                return self
+            raise RuntimeError("StreamingFrameSource only supports integer frame indexing.")
+        f = int(key)
+        if f == self._cur_idx and self._cur is not None:
+            return self._cur
+        if f < self._next_idx or self._cur is None:
+            self.reset()
+        while self._next_idx <= f:
+            try:
+                fr = next(self._it)
+            except StopIteration as exc:
+                raise ValueError(
+                    f"Short video stream read at frame {f}/{self.shape[0]}."
+                ) from exc
+            self._cur = _to_u8_frame(fr)
+            self._cur_idx = self._next_idx
+            self._next_idx += 1
+        return self._cur
+
+
+class _StreamFrameSink:
+    """Single-frame scratch sink supporting ndarray-like indexing for streaming warp output buffers."""
+
+    def __init__(self, num_frames: int, height: int, width: int, channels: int | None, dtype: Any) -> None:
+        if channels is None:
+            self.shape = (int(num_frames), int(height), int(width))
+        else:
+            self.shape = (int(num_frames), int(height), int(width), int(channels))
+        self.dtype = np.dtype(dtype)
+        self.ndim = len(self.shape)
+        if channels is None:
+            self._buf = np.zeros((int(height), int(width)), dtype=dtype)
+        else:
+            self._buf = np.zeros((int(height), int(width), int(channels)), dtype=dtype)
+        self._cur_f = -1
+
+    def prepare(self, f: int, orig: np.ndarray | None, *, zero: bool = False) -> None:
+        self._cur_f = int(f)
+        if zero:
+            self._buf.fill(0)
+        elif orig is not None:
+            self._buf[:] = orig
+
+    def current(self) -> np.ndarray:
+        return self._buf
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, slice):
+            return self._buf[None]
+        self._cur_f = int(key)
+        return self._buf
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        if isinstance(key, slice):
+            self._buf[None] = value
+        else:
+            self._cur_f = int(key)
+            self._buf[:] = value
+
+
+class _SparseFrameProxy:
+    """Zero-copy slice proxy over one cropped stored frame for build_shot_clean_plate."""
+
+    def __init__(self, crop: np.ndarray | None, cx0: int, cy0: int, full_h: int, full_w: int) -> None:
+        self._crop = crop
+        self._cx0 = int(cx0)
+        self._cy0 = int(cy0)
+        self._ch = int(crop.shape[0]) if crop is not None else 0
+        self._cw = int(crop.shape[1]) if crop is not None else 0
+        self._h = int(full_h)
+        self._w = int(full_w)
+        self.dtype = np.dtype(np.uint8)
+
+    def __getitem__(self, key: Any) -> np.ndarray:
+        if not isinstance(key, tuple) or len(key) < 2:
+            raise RuntimeError("SparseFrameProxy expects (yslice, xslice, ...) indexing.")
+        ys, xs = key[0], key[1]
+        if not isinstance(ys, slice) or not isinstance(xs, slice):
+            raise RuntimeError("SparseFrameProxy expects slice indexing.")
+        y0, y1, ystep = ys.indices(self._h)
+        x0, x1, xstep = xs.indices(self._w)
+        ys_idx = range(y0, y1, ystep)
+        xs_idx = range(x0, x1, xstep)
+        h_out, w_out = len(ys_idx), len(xs_idx)
+        if h_out <= 0 or w_out <= 0:
+            return np.zeros((max(0, h_out), max(0, w_out), 3), dtype=np.uint8)
+        if self._crop is None:
+            return np.zeros((h_out, w_out, 3), dtype=np.uint8)
+        cy0, cx0 = self._cy0, self._cx0
+        cy1, cx1 = cy0 + self._ch, cx0 + self._cw
+        y_last = y0 + (h_out - 1) * ystep
+        x_last = x0 + (w_out - 1) * xstep
+        if (
+            ystep > 0
+            and xstep > 0
+            and y0 >= cy0
+            and y_last < cy1
+            and x0 >= cx0
+            and x_last < cx1
+        ):
+            return self._crop[
+                y0 - cy0 : y_last - cy0 + 1 : ystep,
+                x0 - cx0 : x_last - cx0 + 1 : xstep,
+                :3,
+            ]
+        out = np.zeros((h_out, w_out, 3), dtype=np.uint8)
+        ys_arr = np.arange(y0, y1, ystep, dtype=np.intp)
+        xs_arr = np.arange(x0, x1, xstep, dtype=np.intp)
+        if ys_arr.size == 0 or xs_arr.size == 0:
+            return out
+        in_y = (ys_arr >= cy0) & (ys_arr < cy1)
+        in_x = (xs_arr >= cx0) & (xs_arr < cx1)
+        if not bool(in_y.any()) or not bool(in_x.any()):
+            return out
+        src_y = ys_arr[in_y] - cy0
+        src_x = xs_arr[in_x] - cx0
+        dst_y = np.flatnonzero(in_y)
+        dst_x = np.flatnonzero(in_x)
+        out[dst_y[:, None], dst_x[None, :], :3] = self._crop[src_y[:, None], src_x[None, :], :3]
+        return out
+
+
+class _SparseShotFrames(np.ndarray):
+    """Zero-allocation ndarray subclass exposing only selected cropped shot frames to clean-plate builder."""
+
+    def __new__(
+        cls,
+        shape: tuple[int, int, int, int],
+        dtype: Any,
+        crops: dict[int, np.ndarray],
+        crop_x0: int,
+        crop_y0: int,
+    ) -> "_SparseShotFrames":
+        obj = np.ndarray.__new__(
+            cls,
+            shape=shape,
+            dtype=dtype,
+            buffer=bytearray(1),
+            strides=(0, 0, 0, 0),
+        )
+        obj._crops = crops
+        obj._crop_x0 = int(crop_x0)
+        obj._crop_y0 = int(crop_y0)
+        return obj
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, (int, np.integer)):
+            lt = int(key)
+            crop = self._crops.get(lt)
+            return _SparseFrameProxy(crop, self._crop_x0, self._crop_y0, int(self.shape[1]), int(self.shape[2]))
+        return super().__getitem__(key)
+
+
+def _frame_outside_mask_max_diff(
+    orig_u8: np.ndarray,
+    warped_u8: np.ndarray,
+    bust_mask_u8: np.ndarray | None,
+) -> float:
+    if bust_mask_u8 is None:
+        return 0.0
+    out_zone = bust_mask_u8 == 0
+    if not bool(out_zone.any()):
+        return 0.0
+    ad = cv2.absdiff(warped_u8, orig_u8)
+    ch_max = cv2.max(cv2.max(ad[..., 0], ad[..., 1]), ad[..., 2])
+    _, mv_u8, _, _ = cv2.minMaxLoc(ch_max, mask=out_zone.view(np.uint8))
+    return float(mv_u8) / 255.0
+
+
+class _StreamWarpContext:
+    """Owns streaming frame source, single-frame sinks, clean-plate sparse reader, and result accumulation."""
+
+    def __init__(
+        self,
+        frame_iter_factory: Any,
+        num_frames: int,
+        height: int,
+        width: int,
+        *,
+        return_bust_mask: bool,
+        render_debug: bool,
+        track_frame_iter_factory: Any = None,
+        shot_frame_iter_factory: Any = None,
+    ) -> None:
+        self.frame_iter_factory = frame_iter_factory
+        self.track_frame_iter_factory = track_frame_iter_factory or frame_iter_factory
+        self.shot_frame_iter_factory = shot_frame_iter_factory
+        self.num_frames = int(num_frames)
+        self.h = int(height)
+        self.w = int(width)
+        self.return_bust_mask = bool(return_bust_mask)
+        self.render_debug = bool(render_debug)
+        self.source = _StreamFrameSource(frame_iter_factory, num_frames, height, width)
+        self._cp_it: Any = None
+        self._cp_next: int = 0
+        self.out_sink = _StreamFrameSink(num_frames, height, width, 3, np.uint8)
+        self.comp_sink = (
+            _StreamFrameSink(num_frames, height, width, None, np.uint8) if self.return_bust_mask else None
+        )
+        self.dbg_sink = _StreamFrameSink(num_frames, height, width, 3, np.uint8) if self.render_debug else None
+        self.yielded_count = 0
+        self.next_frame = 0
+        self.outside_mask_max_diff: float = 0.0 if self.return_bust_mask else None  # type: ignore[assignment]
+        self._outside_accum: float = 0.0
+
+    def close(self) -> None:
+        self.source.close()
+        close_fn = getattr(self._cp_it, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
+        self._cp_it = None
+
+    def prepare_frame(self, f: int, orig: np.ndarray) -> None:
+        self.out_sink.prepare(f, orig)
+        if self.comp_sink is not None:
+            self.comp_sink.prepare(f, None, zero=True)
+        if self.dbg_sink is not None:
+            self.dbg_sink.prepare(f, orig)
+
+    def emit_frame(self, f: int, orig: np.ndarray) -> tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]:
+        warped = self.out_sink.current()
+        bust = self.comp_sink.current() if self.comp_sink is not None else None
+        debug = self.dbg_sink.current() if self.dbg_sink is not None else None
+        if self.return_bust_mask and bust is not None:
+            d = _frame_outside_mask_max_diff(orig, warped, bust)
+            if d > self._outside_accum:
+                self._outside_accum = d
+            self.outside_mask_max_diff = self._outside_accum
+        self.yielded_count += 1
+        self.next_frame = max(self.next_frame, int(f) + 1)
+        return (
+            int(f),
+            orig,
+            warped.copy(),
+            bust.copy() if bust is not None else None,
+            debug.copy() if debug is not None else None,
+        )
+
+    def prepare_clean_plate_frames(
+        self,
+        st: int,
+        en: int,
+        comb_mattes: list[Any],
+        valid_frames: list[bool],
+        cam_cum_dx: np.ndarray | None,
+        cam_cum_dy: np.ndarray | None,
+        roi_xyxy: tuple[int, int, int, int],
+    ) -> _SparseShotFrames:
+        n = int(en - st)
+        h, w = self.h, self.w
+
+        def _norm_cam(arr: np.ndarray | None) -> np.ndarray:
+            if arr is None:
+                return np.zeros(n, dtype=np.float32)
+            a = np.asarray(arr, dtype=np.float32).ravel()
+            if a.size == n:
+                return a.copy()
+            out = np.zeros(n, dtype=np.float32)
+            if a.size > 0:
+                m_len = min(n, a.size)
+                out[:m_len] = a[:m_len]
+                if m_len < n:
+                    out[m_len:] = a[-1]
+            return out
+
+        cdx_arr = _norm_cam(cam_cum_dx)
+        cdy_arr = _norm_cam(cam_cum_dy)
+        cam_finite = np.isfinite(cdx_arr) & np.isfinite(cdy_arr)
+        vf_raw = np.asarray(valid_frames, dtype=bool).ravel()
+        vf_arr = np.zeros(n, dtype=bool)
+        m_vf = min(n, vf_raw.size)
+        if m_vf > 0:
+            vf_arr[:m_vf] = vf_raw[:m_vf]
+        n_mattes = len(comb_mattes)
+        max_valid_n = min(n, n_mattes)
+        frame_ok = [
+            bool(vf_arr[lt]) and bool(cam_finite[lt]) and _is_valid_matte_entry(comb_mattes[lt], h, w)
+            for lt in range(max_valid_n)
+        ]
+        max_s = 24
+        stride = max(1, int(math.ceil(float(n) / float(max_s))))
+        cand_indices = list(range(0, n, stride))
+        if cand_indices and cand_indices[-1] != n - 1:
+            if len(cand_indices) < max_s:
+                cand_indices.append(n - 1)
+            else:
+                cand_indices[-1] = n - 1
+        usable = [lt for lt in cand_indices if lt < max_valid_n and frame_ok[lt]]
+        if not usable:
+            all_usable = [lt for lt in range(max_valid_n) if frame_ok[lt]]
+            if all_usable:
+                step_u = max(1, int(math.ceil(float(len(all_usable)) / float(max_s))))
+                usable = all_usable[::step_u]
+                if usable[-1] != all_usable[-1] and len(usable) < max_s:
+                    usable.append(all_usable[-1])
+
+        crops: dict[int, np.ndarray] = {}
+        rx0 = max(0, min(w, int(roi_xyxy[0])))
+        ry0 = max(0, min(h, int(roi_xyxy[1])))
+        rx1 = max(rx0, min(w, int(roi_xyxy[2])))
+        ry1 = max(ry0, min(h, int(roi_xyxy[3])))
+        finite_dx = cdx_arr[cam_finite]
+        finite_dy = cdy_arr[cam_finite]
+        if finite_dx.size > 0 and usable:
+            range_x = float(finite_dx.max()) - float(finite_dx.min())
+            range_y = float(finite_dy.max()) - float(finite_dy.min())
+            cx0 = max(0, int(math.floor(float(rx0) - range_x)) - 8)
+            cy0 = max(0, int(math.floor(float(ry0) - range_y)) - 8)
+            cx1 = min(w, int(math.ceil(float(rx1) + range_x)) + 8)
+            cy1 = min(h, int(math.ceil(float(ry1) + range_y)) + 8)
+            if cx1 <= cx0 or cy1 <= cy0:
+                cx0, cy0, cx1, cy1 = 0, 0, 0, 0
+            g_need = {int(st) + int(lt) for lt in usable}
+            if g_need:
+                min_g = min(g_need)
+                max_g = max(g_need)
+                if self._cp_it is None or min_g < self._cp_next:
+                    close_fn = getattr(self._cp_it, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+                    self._cp_it = iter(self.frame_iter_factory())
+                    self._cp_next = 0
+                while self._cp_next <= max_g:
+                    try:
+                        fr = next(self._cp_it)
+                    except StopIteration as exc:
+                        raise ValueError(
+                            f"Short video read during clean-plate gathering at frame {self._cp_next}/{self.num_frames}."
+                        ) from exc
+                    gi = self._cp_next
+                    self._cp_next += 1
+                    if gi in g_need:
+                        fr_u8 = _to_u8_frame(fr)
+                        crops[gi - st] = np.ascontiguousarray(fr_u8[cy0:cy1, cx0:cx1, :3]).copy()
+        else:
+            cx0 = cy0 = 0
+        return _SparseShotFrames((n, h, w, 3), np.uint8, crops, cx0, cy0)
+
+
+def _analyze_track_compat(arr: Any, stream_ctx: _StreamWarpContext | None, **kwargs: Any) -> TrackAnalysisResult:
+    if stream_ctx is not None:
+        return analyze_video_track_streaming(
+            stream_ctx.track_frame_iter_factory,
+            num_frames=stream_ctx.num_frames,
+            height=stream_ctx.h,
+            width=stream_ctx.w,
+            shot_frame_iter_factory=stream_ctx.shot_frame_iter_factory,
+            **kwargs,
+        )
+    return analyze_video_track(arr, **kwargs)
+
+
+def _warp_video_self_refine_gen(
     images_rgb_f32: np.ndarray,
     *,
     fps: float = 24.0,
@@ -1266,20 +1885,42 @@ def warp_video_self_refine(
     compute_latent_mask: bool = True,
     return_bust_mask: bool = True,
     in_place_compact: bool = False,
-) -> WarpResult:
+    _stream_ctx: _StreamWarpContext | None = None,
+) -> Any:
     """Layer 4 shot-aware physics warp with AlphaROI distanceTransform bg_lock and per-shot advisor dispatch."""
     if bg_lock_mode not in BG_LOCK_MODES:
         raise ValueError(f"Unknown bg_lock_mode {bg_lock_mode!r}; expected one of {BG_LOCK_MODES}.")
 
     eff_advice = advisor_result if advisor_result is not None else advice
-    raw_in = np.asarray(images_rgb_f32)
-    use_u8_compact = bool(compact_output and raw_in.dtype == np.uint8)
-    arr = raw_in if use_u8_compact else np.asarray(raw_in, dtype=np.float32)
-    if arr.ndim != 4 or arr.shape[-1] != 3:
-        raise ValueError(f"Expected images shape (B, H, W, 3), got {arr.shape}.")
-    b, h, w, _ = arr.shape
+    if _stream_ctx is not None:
+        if compute_latent_mask:
+            raise ValueError("stream_warp_video_self_refine requires compute_latent_mask=False.")
+        arr = _stream_ctx.source
+        use_u8_compact = True
+        b, h, w = _stream_ctx.num_frames, _stream_ctx.h, _stream_ctx.w
+    else:
+        raw_in = np.asarray(images_rgb_f32)
+        use_u8_compact = bool(compact_output and raw_in.dtype == np.uint8)
+        arr = raw_in if use_u8_compact else np.asarray(raw_in, dtype=np.float32)
+        if arr.ndim != 4 or arr.shape[-1] != 3:
+            raise ValueError(f"Expected images shape (B, H, W, 3), got {arr.shape}.")
+        b, h, w, _ = arr.shape
 
     def _pass(reason: str, tel: dict[str, Any] | None = None) -> WarpResult:
+        if _stream_ctx is not None:
+            tel2 = dict(tel) if tel else {}
+            tel2.update({"applied": False, "needs_stage2": False, "reason": reason})
+            return WarpResult(
+                images_rgb=arr,
+                bust_mask=np.zeros((0, 0, 0), dtype=np.uint8),
+                debug_rgb=np.zeros((0, 0, 0), dtype=np.uint8),
+                applied=False,
+                reason=reason,
+                telemetry=tel2,
+                sim=None,
+                latent_mask=np.zeros((0, 0, 0), dtype=np.float32),
+                needs_stage2=False,
+            )
         return _passthrough_result(
             arr,
             reason,
@@ -1336,7 +1977,17 @@ def warp_video_self_refine(
     eff_person_mask = person_mask if bg_lock_mode != "off" else None
     if eff_person_mask is not None and _raw_person_mask_has_non_finite(eff_person_mask):
         return _pass("SKIPPED_MATTE_COLLAPSE: matte_non_finite")
-    ext_person_full = normalize_external_person_mask(eff_person_mask, b, h, w) if eff_person_mask is not None else None
+    ext_person_full = (
+        normalize_external_person_mask(eff_person_mask, b, h, w)
+        if (eff_person_mask is not None and _stream_ctx is None)
+        else None
+    )
+    ext_person_stream = (
+        _PersonMaskStream(eff_person_mask, b, h, w)
+        if (eff_person_mask is not None and _stream_ctx is not None)
+        else None
+    )
+    has_ext_person = (ext_person_full is not None) or (ext_person_stream is not None)
     if ext_person_full is not None and not bool(np.all(np.isfinite(ext_person_full))):
         return _pass("SKIPPED_MATTE_COLLAPSE: matte_non_finite")
     want_all_people = multi_person_mode == "all_confirmed_adults"
@@ -1354,12 +2005,12 @@ def warp_video_self_refine(
             did_retrack = True
             retrack_occ = occlusion_mask
             if retrack_occ is None and track.has_external_matte:
-                if track.occlusion_mask.dtype == np.uint8:
-                    retrack_occ = track.occlusion_mask.astype(np.float32) * (1.0 / 255.0)
-                else:
-                    retrack_occ = track.occlusion_mask
-            track = analyze_video_track(
+                retrack_occ = _cached_occ_for_retrack(
+                    track.occlusion_mask, streaming=(_stream_ctx is not None)
+                )
+            track = _analyze_track_compat(
                 arr,
+                _stream_ctx,
                 fps=fps,
                 pose_keypoints=pose_keypoints,
                 pose_keypoints_json=pose_keypoints_json,
@@ -1403,13 +2054,16 @@ def warp_video_self_refine(
             manual_chest_y=manual_chest_y,
             manual_px_per_mm=manual_px_per_mm,
             chest_tilt_deg=chest_tilt_deg,
+            analyze_fn=(lambda _a, **kw: _analyze_track_compat(_a, _stream_ctx, **kw)) if _stream_ctx is not None else None,
+            compact_output=use_u8_compact,
         )
         if tt_err is not None or track is None:
             return _pass(tt_err or "SKIPPED_INVALID_TARGET_TRACK")
         did_retrack = not supplied_track
     else:
-        track = analyze_video_track(
+        track = _analyze_track_compat(
             arr,
+            _stream_ctx,
             fps=fps,
             pose_keypoints=pose_keypoints,
             pose_keypoints_json=pose_keypoints_json,
@@ -1483,8 +2137,12 @@ def warp_video_self_refine(
 
     canon_rest_L, canon_rest_R = get_canonical_rest()
 
+    eff_occ_full: Any
     if supplied_track and occlusion_mask is not None:
-        eff_occ_full, per_shot_occ_override = _merge_explicit_occlusion_into_track(track, occlusion_mask)
+        if _stream_ctx is not None:
+            eff_occ_full, per_shot_occ_override = _merge_explicit_occlusion_into_track_streaming(track, occlusion_mask)
+        else:
+            eff_occ_full, per_shot_occ_override = _merge_explicit_occlusion_into_track(track, occlusion_mask)
         eff_occ_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = None
     else:
         eff_occ_full = track.occlusion_mask
@@ -1528,13 +2186,30 @@ def warp_video_self_refine(
     captured_fields: list[tuple[np.ndarray, np.ndarray]] | None = [] if capture_pixel_fields else None
     pixel_field_frame_indices: list[int] = []
     cached_ext_mattes_by_frame: list[list[AlphaROI] | None] | None = (
-        [None] * b if (compute_latent_mask and bg_lock_mode != "off" and ext_person_full is None) else None
+        [None] * b if (compute_latent_mask and bg_lock_mode != "off" and not has_ext_person) else None
     )
     use_residual = warp_mode == "residual"
+
+    def _yield_passthrough_span(st_p: int, en_p: int) -> Any:
+        if _stream_ctx is None:
+            return
+        for lt_p in range(int(en_p - st_p)):
+            f_p = int(st_p + lt_p)
+            fr_p = arr[f_p]
+            _stream_ctx.prepare_frame(f_p, fr_p)
+            yield _stream_ctx.emit_frame(f_p, fr_p)
 
     for s_idx, shot in enumerate(track.shots):
         st, en = shot.start, shot.end
         n = shot.length
+        if _stream_ctx is not None:
+            if st < 0 or en > b or st > en or st < _stream_ctx.next_frame:
+                raise ValueError(
+                    f"Invalid or overlapping streaming shot bounds [{st}, {en}) at "
+                    f"next_frame={_stream_ctx.next_frame} (num_frames={b})."
+                )
+            if st > _stream_ctx.next_frame:
+                yield from _yield_passthrough_span(_stream_ctx.next_frame, st)
         if not shot.eligible or n < 3:
             shot_telemetry.append(
                 {
@@ -1545,6 +2220,8 @@ def warp_video_self_refine(
                     "reason": shot.reason if not shot.eligible else "SKIPPED_SHORT_SHOT",
                 }
             )
+            if _stream_ctx is not None:
+                yield from _yield_passthrough_span(st, en)
             continue
 
         # Per-shot semantic advisor isolation (armor/non-living veto applies ONLY to this shot!)
@@ -1561,6 +2238,8 @@ def warp_video_self_refine(
                     "reason": f"SKIPPED_BY_ADVISOR: {sh_veto}",
                 }
             )
+            if _stream_ctx is not None:
+                yield from _yield_passthrough_span(st, en)
             continue
 
         if (not want_all_people) and (shot.person_count > 1 or len(shot.sub_tracks) > 1) and shot.selected_track < 0:
@@ -1573,6 +2252,8 @@ def warp_video_self_refine(
                     "reason": "SKIPPED_MULTI_PERSON_NO_TARGET",
                 }
             )
+            if _stream_ctx is not None:
+                yield from _yield_passthrough_span(st, en)
             continue
 
         person_tracks = (
@@ -1710,8 +2391,11 @@ def warp_video_self_refine(
             if bg_lock_mode == "off":
                 mattes_list = []
                 use_bg_lock = False
-            elif ext_person_full is not None and supplied_track:
-                mattes_list = _attach_override_person_mask(p_shot, ext_person_full[st:en])
+            elif has_ext_person and supplied_track:
+                if ext_person_stream is not None:
+                    mattes_list = _LazyOverrideMattes(p_shot, ext_person_stream, st)
+                else:
+                    mattes_list = _attach_override_person_mask(p_shot, ext_person_full[st:en])
                 use_bg_lock = True
             else:
                 mattes_list = p_shot.person_mattes
@@ -1898,25 +2582,39 @@ def warp_video_self_refine(
         # Stage B: per-shot clean plate + unified all-yaw SVF rendering with back-to-front ROI composition
         if active_plans:
             primary_tid_for_shot = min((int(pl["p_tid"]) for pl in active_plans), default=-1)
-            if render_debug and dbg_out is None:
-                # Allocate final debug buffer directly and reuse a single-frame uint8 scratch (saves ~506 MiB on 1080p!)
-                dbg_out = arr.copy()
-                if not use_u8_compact:
-                    dbg_frame_u8 = np.empty((h, w, 3), dtype=np.uint8)
-            if out_buf is None:
-                out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
-            if comp_masks is None:
-                comp_masks = (
-                    np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
-                    if return_bust_mask
-                    else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
-                )
-            if latent_masks is None:
-                latent_masks = (
-                    np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
-                    if compute_latent_mask
-                    else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
-                )
+            if _stream_ctx is not None:
+                if dbg_out is None and render_debug:
+                    dbg_out = _stream_ctx.dbg_sink
+                if out_buf is None:
+                    out_buf = _stream_ctx.out_sink
+                if comp_masks is None:
+                    comp_masks = (
+                        _stream_ctx.comp_sink
+                        if return_bust_mask and _stream_ctx.comp_sink is not None
+                        else np.zeros((0, 0, 0), dtype=np.uint8)
+                    )
+                if latent_masks is None:
+                    latent_masks = np.zeros((0, 0, 0), dtype=np.float32)
+            else:
+                if render_debug and dbg_out is None:
+                    # Allocate final debug buffer directly and reuse a single-frame uint8 scratch (saves ~506 MiB on 1080p!)
+                    dbg_out = arr.copy()
+                    if not use_u8_compact:
+                        dbg_frame_u8 = np.empty((h, w, 3), dtype=np.uint8)
+                if out_buf is None:
+                    out_buf = arr if can_in_place else np.array(arr, copy=True, order="C")
+                if comp_masks is None:
+                    comp_masks = (
+                        np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
+                        if return_bust_mask
+                        else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
+                    )
+                if latent_masks is None:
+                    latent_masks = (
+                        np.zeros((b, h, w), dtype=np.uint8 if use_u8_compact else np.float32)
+                        if compute_latent_mask
+                        else np.zeros((0, 0, 0), dtype=np.uint8 if use_u8_compact else np.float32)
+                    )
 
             # Per-shot cache for evaluate_matte_health so clean-plate & render loops never evaluate the same frame twice
             matte_health_cache: dict[tuple[int, int, int], bool] = {}
@@ -1974,7 +2672,7 @@ def warp_video_self_refine(
             # Build compact Tier-1 temporal clean plate ONCE per shot when camera motion is known & internal mattes are used
             shot_clean_plate: ShotCleanPlate | None = None
             shot_cam_known = (n <= 1) or bool(getattr(shot, "cam_motion_known", False))
-            if bg_lock_mode == "auto" and ext_person_full is None and n >= 2 and shot_cam_known:
+            if bg_lock_mode == "auto" and not has_ext_person and n >= 2 and shot_cam_known:
                 has_internal_matte = any(
                     bool(pl["use_bg_lock"])
                     and any(
@@ -2243,19 +2941,36 @@ def warp_video_self_refine(
                                     else None
                                 )
                             )
+                            if _stream_ctx is not None:
+                                frames_for_plate: Any = _stream_ctx.prepare_clean_plate_frames(
+                                    st,
+                                    en,
+                                    comb_mattes,
+                                    valid_frames,
+                                    cam_dx_arg,
+                                    cam_dy_arg,
+                                    (rx0_p, ry0_p, rx1_p, ry1_p),
+                                )
+                            else:
+                                frames_for_plate = arr[st:en]
                             shot_clean_plate = build_shot_clean_plate(
-                                arr[st:en],
+                                frames_for_plate,
                                 comb_mattes,
                                 cam_cum_dx=cam_dx_arg,
                                 cam_cum_dy=cam_dy_arg,
                                 valid_frames=valid_frames,
                                 roi_xyxy=(rx0_p, ry0_p, rx1_p, ry1_p),
                             )
+                            if _stream_ctx is not None:
+                                frames_for_plate = None
+                                _trim_process_heap()
 
             shot_primary_side: str | None = None
             for lt in range(n):
                 f = st + lt
                 frame_src = arr[f]
+                if _stream_ctx is not None:
+                    _stream_ctx.prepare_frame(f, frame_src)
                 occ_src = eff_occ_full[f] if eff_occ_patches is None else None
                 occ_patch_f = eff_occ_patches[f] if eff_occ_patches is not None else None
                 frame_parts: list[
@@ -2369,7 +3084,7 @@ def warp_video_self_refine(
                     if bool(pl["use_bg_lock"]):
                         mattes_lt_list = pl["mattes"]
                         matte_lt = mattes_lt_list[lt] if lt < len(mattes_lt_list) else None
-                        if bg_lock_mode == "external_only" and ext_person_full is None:
+                        if bg_lock_mode == "external_only" and not has_ext_person:
                             if matte_lt is None or not bool(getattr(matte_lt, "is_external", False)):
                                 pl["bg_lock_skipped_matte"] += 1
                                 if is_stepped_shot and not is_hold_f:
@@ -2385,7 +3100,7 @@ def warp_video_self_refine(
                         if (
                             use_cached_hold
                             and st_prev_act is not None
-                            and ext_person_full is None
+                            and not has_ext_person
                             and bg_lock_mode != "external_only"
                             and not bool(getattr(matte_lt, "is_external", False))
                         ):
@@ -2539,7 +3254,7 @@ def warp_video_self_refine(
                             # Unified all-yaw dispatch: front, 3/4, and side ALL use the exact same compositor!
                             is_unified_plate = bool(
                                 bg_lock_mode == "auto"
-                                and ext_person_full is None
+                                and not has_ext_person
                                 and not bool(getattr(matte_lt, "is_external", False))
                             )
                             if is_unified_plate:
@@ -2547,8 +3262,13 @@ def warp_video_self_refine(
                                 pl["bg_lock_frames"] += 1
                             else:
                                 bx0, by0, bx1, by1, bdx, bdy, bsup, blm = sampled
-                                if ext_person_full is not None:
-                                    native_roi = ext_person_full[f, by0:by1, bx0:bx1]
+                                if has_ext_person:
+                                    ext_frame = (
+                                        ext_person_stream.frame_f32(f)
+                                        if ext_person_stream is not None
+                                        else ext_person_full[f]
+                                    )
+                                    native_roi = ext_frame[by0:by1, bx0:bx1]
                                 else:
                                     native_roi = _extract_external_alpha_roi(matte_lt, bx0, by0, bx1, by1)
                                     if native_roi is not None:
@@ -2589,6 +3309,8 @@ def warp_video_self_refine(
                         )
 
                 if not frame_parts:
+                    if _stream_ctx is not None:
+                        yield _stream_ctx.emit_frame(f, frame_src)
                     continue
 
                 # Partition active person ROIs into disjoint connected components so separated adults clamp independently.
@@ -2685,9 +3407,9 @@ def warp_video_self_refine(
                             ox0_p, oy0_p, ox1_p, oy1_p, dx_o, dy_o, cm_o, lm_o = fp_o[6]
                             if bg_lock_mode == "off":
                                 seen_strategies.add("off")
-                            elif is_uni_o and bg_lock_mode == "auto" and ext_person_full is None:
+                            elif is_uni_o and bg_lock_mode == "auto" and not has_ext_person:
                                 seen_strategies.add("unified_3d_svf")
-                            elif ext_person_full is not None or bg_lock_mode == "external_only" or ext_m_o is not None:
+                            elif has_ext_person or bg_lock_mode == "external_only" or ext_m_o is not None:
                                 seen_strategies.add("strict_external")
                             else:
                                 seen_strategies.add("strict_interior")
@@ -2708,15 +3430,20 @@ def warp_video_self_refine(
                                     lm_o,
                                     out=lm_union[oy0_p - uy0 : oy1_p - uy0, ox0_p - ux0 : ox1_p - ux0],
                                 )
-                            if bg_lock_mode != "off" and ext_person_full is None and ext_m_o is not None:
+                            if bg_lock_mode != "off" and not has_ext_person and ext_m_o is not None:
                                 ext_part_u = _extract_external_alpha_roi(ext_m_o, ux0, uy0, ux1, uy1)
                                 if ext_part_u is not None:
                                     if ext_union_roi is None:
                                         ext_union_roi = ext_part_u
                                     else:
                                         np.maximum(ext_union_roi, ext_part_u, out=ext_union_roi)
-                        if bg_lock_mode != "off" and ext_person_full is not None:
-                            ext_union_roi = ext_person_full[f, uy0:uy1, ux0:ux1]
+                        if bg_lock_mode != "off" and has_ext_person:
+                            ext_frame_u = (
+                                ext_person_stream.frame_f32(f)
+                                if ext_person_stream is not None
+                                else ext_person_full[f]
+                            )
+                            ext_union_roi = ext_frame_u[uy0:uy1, ux0:ux1]
 
                         sdy_box: list[float] = []
                         zero_fb_box: list[bool] = []
@@ -2834,9 +3561,9 @@ def warp_video_self_refine(
 
                         if bg_lock_mode == "off":
                             seen_strategies.add("off")
-                        elif is_uni_p and bg_lock_mode == "auto" and ext_person_full is None:
+                        elif is_uni_p and bg_lock_mode == "auto" and not has_ext_person:
                             seen_strategies.add("unified_3d_svf")
-                        elif ext_person_full is not None or bg_lock_mode == "external_only" or ext_m_p is not None:
+                        elif has_ext_person or bg_lock_mode == "external_only" or ext_m_p is not None:
                             seen_strategies.add("strict_external")
                         else:
                             seen_strategies.add("strict_interior")
@@ -2901,8 +3628,13 @@ def warp_video_self_refine(
                         unobs_box: list[float] = []
                         ext_p_roi: np.ndarray | None = None
                         if bg_lock_mode != "off":
-                            if ext_person_full is not None:
-                                ext_p_roi = ext_person_full[f, y0:y1, x0:x1]
+                            if has_ext_person:
+                                ext_frame_p = (
+                                    ext_person_stream.frame_f32(f)
+                                    if ext_person_stream is not None
+                                    else ext_person_full[f]
+                                )
+                                ext_p_roi = ext_frame_p[y0:y1, x0:x1]
                             elif ext_m_p is not None:
                                 ext_p_roi = _extract_external_alpha_roi(ext_m_p, x0, y0, x1, y1)
 
@@ -3092,6 +3824,9 @@ def warp_video_self_refine(
                     if not use_u8_compact:
                         np.multiply(vis, np.float32(1.0 / 255.0), out=dbg_out[f])
 
+                if _stream_ctx is not None:
+                    yield _stream_ctx.emit_frame(f, frame_src)
+
             shot_clean_plate = None
             for pl in active_plans:
                 p_shot = pl["p_shot"]
@@ -3176,6 +3911,9 @@ def warp_video_self_refine(
                     }
                 )
             shot_persons_tel.sort(key=lambda d: int(d.get("track_id", 0)))
+
+        if _stream_ctx is not None and not active_plans:
+            yield from _yield_passthrough_span(st, en)
 
         if not shot_any_applied:
             p0 = shot_persons_tel[0] if shot_persons_tel else {}
@@ -3299,7 +4037,7 @@ def warp_video_self_refine(
 
     if bg_lock_mode == "off":
         bg_lock_strategy = "off"
-    elif "strict_external" in seen_strategies or ext_person_full is not None or bg_lock_mode == "external_only":
+    elif "strict_external" in seen_strategies or has_ext_person or bg_lock_mode == "external_only":
         bg_lock_strategy = "strict_external"
     elif "strict_interior" in seen_strategies or bg_lock_mode == "strict_interior":
         bg_lock_strategy = "strict_interior"
@@ -3385,3 +4123,244 @@ def warp_video_self_refine(
         needs_stage2=needs_stage2,
         pixel_warp_fields=captured_fields,
     )
+
+
+def warp_video_self_refine(
+    images_rgb_f32: np.ndarray,
+    *,
+    fps: float = 24.0,
+    volume_ml: float = 400.0,
+    condition: str = "bra",
+    confirm_adult_character: bool = False,
+    confirm_generated_or_cg: bool = False,
+    enable_gate: bool = True,
+    prompt: str = "",
+    track: TrackAnalysisResult | None = None,
+    advice: AdvisorResult | None = None,
+    advisor_result: AdvisorResult | None = None,
+    softness: float = 1.0,
+    damping: float = 1.0,
+    volume_mode: str = "interpolate",
+    warp_strength: float = 1.0,
+    warp_mode: str = "residual",
+    video_vae_stride: str = "pixel_1x",
+    roi_mode: str = "auto",
+    view_angle: str = "auto",
+    pose_keypoints: Any = None,
+    pose_keypoints_json: str = "",
+    occlusion_mask: np.ndarray | None = None,
+    person_mask: np.ndarray | None = None,
+    bg_lock_mode: str = "auto",
+    model_dir: str | None = None,
+    offline: bool = False,
+    target_track: int = -1,
+    camera_stabilize: bool = True,
+    manual_chest_x: float = 0.56,
+    manual_chest_y: float = 0.74,
+    manual_px_per_mm: float = 0.0,
+    chest_tilt_deg: float = 0.0,
+    motion_override: MotionSimulationResult | None = None,
+    render_debug: bool = False,
+    capture_pixel_fields: bool = False,
+    multi_person_mode: str = "skip_if_multiple",
+    per_track_volumes_json: str = "",
+    compact_output: bool = False,
+    compute_latent_mask: bool = True,
+    return_bust_mask: bool = True,
+    in_place_compact: bool = False,
+) -> WarpResult:
+    """Layer 4 shot-aware physics warp with AlphaROI distanceTransform bg_lock and per-shot advisor dispatch."""
+    gen = _warp_video_self_refine_gen(
+        images_rgb_f32,
+        fps=fps,
+        volume_ml=volume_ml,
+        condition=condition,
+        confirm_adult_character=confirm_adult_character,
+        confirm_generated_or_cg=confirm_generated_or_cg,
+        enable_gate=enable_gate,
+        prompt=prompt,
+        track=track,
+        advice=advice,
+        advisor_result=advisor_result,
+        softness=softness,
+        damping=damping,
+        volume_mode=volume_mode,
+        warp_strength=warp_strength,
+        warp_mode=warp_mode,
+        video_vae_stride=video_vae_stride,
+        roi_mode=roi_mode,
+        view_angle=view_angle,
+        pose_keypoints=pose_keypoints,
+        pose_keypoints_json=pose_keypoints_json,
+        occlusion_mask=occlusion_mask,
+        person_mask=person_mask,
+        bg_lock_mode=bg_lock_mode,
+        model_dir=model_dir,
+        offline=offline,
+        target_track=target_track,
+        camera_stabilize=camera_stabilize,
+        manual_chest_x=manual_chest_x,
+        manual_chest_y=manual_chest_y,
+        manual_px_per_mm=manual_px_per_mm,
+        chest_tilt_deg=chest_tilt_deg,
+        motion_override=motion_override,
+        render_debug=render_debug,
+        capture_pixel_fields=capture_pixel_fields,
+        multi_person_mode=multi_person_mode,
+        per_track_volumes_json=per_track_volumes_json,
+        compact_output=compact_output,
+        compute_latent_mask=compute_latent_mask,
+        return_bust_mask=return_bust_mask,
+        in_place_compact=in_place_compact,
+    )
+    try:
+        while True:
+            next(gen)
+    except StopIteration as exc:
+        return exc.value
+
+
+def stream_warp_video_self_refine(
+    frame_iter_factory: Any,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    fps: float = 24.0,
+    volume_ml: float = 400.0,
+    condition: str = "bra",
+    confirm_adult_character: bool = False,
+    confirm_generated_or_cg: bool = False,
+    enable_gate: bool = True,
+    prompt: str = "",
+    track: TrackAnalysisResult | None = None,
+    advice: AdvisorResult | None = None,
+    advisor_result: AdvisorResult | None = None,
+    softness: float = 1.0,
+    damping: float = 1.0,
+    volume_mode: str = "interpolate",
+    warp_strength: float = 1.0,
+    warp_mode: str = "residual",
+    video_vae_stride: str = "pixel_1x",
+    roi_mode: str = "auto",
+    view_angle: str = "auto",
+    pose_keypoints: Any = None,
+    pose_keypoints_json: str = "",
+    occlusion_mask: np.ndarray | None = None,
+    person_mask: np.ndarray | None = None,
+    bg_lock_mode: str = "auto",
+    model_dir: str | None = None,
+    offline: bool = False,
+    target_track: int = -1,
+    camera_stabilize: bool = True,
+    manual_chest_x: float = 0.56,
+    manual_chest_y: float = 0.74,
+    manual_px_per_mm: float = 0.0,
+    chest_tilt_deg: float = 0.0,
+    motion_override: MotionSimulationResult | None = None,
+    render_debug: bool = False,
+    capture_pixel_fields: bool = False,
+    multi_person_mode: str = "skip_if_multiple",
+    per_track_volumes_json: str = "",
+    compact_output: bool = True,
+    compute_latent_mask: bool = False,
+    return_bust_mask: bool = True,
+    in_place_compact: bool = False,
+    result_out: StreamWarpResult | None = None,
+    track_frame_iter_factory: Any = None,
+    shot_frame_iter_factory: Any = None,
+) -> Iterator[tuple[int, np.ndarray, np.ndarray, np.ndarray | None, np.ndarray | None]]:
+    """Streaming Pass 2 3D-SVF warp yielding (f, orig_u8, warped_u8, bust_mask_u8_or_None, debug_u8_or_None)."""
+    res = result_out if result_out is not None else StreamWarpResult()
+    ctx = _StreamWarpContext(
+        frame_iter_factory,
+        num_frames,
+        height,
+        width,
+        return_bust_mask=return_bust_mask,
+        render_debug=render_debug,
+        track_frame_iter_factory=track_frame_iter_factory,
+        shot_frame_iter_factory=shot_frame_iter_factory,
+    )
+    gen = _warp_video_self_refine_gen(
+        None,  # type: ignore[arg-type]
+        fps=fps,
+        volume_ml=volume_ml,
+        condition=condition,
+        confirm_adult_character=confirm_adult_character,
+        confirm_generated_or_cg=confirm_generated_or_cg,
+        enable_gate=enable_gate,
+        prompt=prompt,
+        track=track,
+        advice=advice,
+        advisor_result=advisor_result,
+        softness=softness,
+        damping=damping,
+        volume_mode=volume_mode,
+        warp_strength=warp_strength,
+        warp_mode=warp_mode,
+        video_vae_stride=video_vae_stride,
+        roi_mode=roi_mode,
+        view_angle=view_angle,
+        pose_keypoints=pose_keypoints,
+        pose_keypoints_json=pose_keypoints_json,
+        occlusion_mask=occlusion_mask,
+        person_mask=person_mask,
+        bg_lock_mode=bg_lock_mode,
+        model_dir=model_dir,
+        offline=offline,
+        target_track=target_track,
+        camera_stabilize=camera_stabilize,
+        manual_chest_x=manual_chest_x,
+        manual_chest_y=manual_chest_y,
+        manual_px_per_mm=manual_px_per_mm,
+        chest_tilt_deg=chest_tilt_deg,
+        motion_override=motion_override,
+        render_debug=render_debug,
+        capture_pixel_fields=capture_pixel_fields,
+        multi_person_mode=multi_person_mode,
+        per_track_volumes_json=per_track_volumes_json,
+        compact_output=True,
+        compute_latent_mask=compute_latent_mask,
+        return_bust_mask=return_bust_mask,
+        in_place_compact=False,
+        _stream_ctx=ctx,
+    )
+    result: WarpResult | None = None
+    try:
+        while True:
+            try:
+                item = next(gen)
+            except StopIteration as exc:
+                result = exc.value
+                break
+            yield item
+
+        if ctx.next_frame < ctx.num_frames:
+            if ctx.next_frame == 0:
+                ctx.source.reset()
+            for f in range(ctx.next_frame, ctx.num_frames):
+                orig = ctx.source[f]
+                ctx.prepare_frame(f, orig)
+                yield ctx.emit_frame(f, orig)
+
+        if result is not None:
+            res.applied = bool(result.applied)
+            res.reason = str(result.reason)
+            res.needs_stage2 = bool(result.needs_stage2)
+            res.telemetry = result.telemetry
+            res.sim = result.sim
+        if not res.applied:
+            res.outside_mask_max_diff = 0.0
+        elif return_bust_mask:
+            res.outside_mask_max_diff = ctx.outside_mask_max_diff
+        else:
+            res.outside_mask_max_diff = None
+    finally:
+        close_gen = getattr(gen, "close", None)
+        if callable(close_gen):
+            try:
+                close_gen()
+            except Exception:
+                pass
+        ctx.close()

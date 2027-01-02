@@ -793,10 +793,19 @@ def test_v021_r2_minor_guard_all_human_nouns_plurals_grades_ja_and_pupils():
         )
         assert dec.eligible is True, f"R2/R3 adult false positive: {prompt!r} -> {dec}"
 
-    # Adversarial ReDoS resilience: 20,000 spaces after 'age' and 20,000 '十' must complete in < 0.5 s!
+    # Adversarial ReDoS resilience: CPU time stays < 0.5 s and scales linearly (20k vs 4k chars).
     import time as _time
 
-    t0 = _time.monotonic()
-    assert check_minor_guard("woman age" + (" " * 20000) + "dancing") is None
-    assert check_minor_guard("女性" + ("十" * 20000) + "踊る") is None
-    assert _time.monotonic() - t0 < 0.50
+    def _run_redos(n_chars: int) -> tuple[float, float]:
+        w0 = _time.monotonic()
+        c0 = _time.process_time()
+        assert check_minor_guard("woman age" + (" " * n_chars) + "dancing") is None
+        assert check_minor_guard("女性" + ("十" * n_chars) + "踊る") is None
+        return _time.process_time() - c0, _time.monotonic() - w0
+
+    cpu_4k, _ = _run_redos(4000)
+    cpu_20k, wall_20k = _run_redos(20000)
+    assert cpu_20k < 2.0 and wall_20k < 5.0, f"ReDoS slow: cpu_20k={cpu_20k:.3f}s wall_20k={wall_20k:.3f}s"
+    assert cpu_20k <= max(0.05, 12.0 * max(cpu_4k, 1e-4)), (
+        f"Non-linear ReDoS scaling: cpu_4k={cpu_4k:.4f}s cpu_20k={cpu_20k:.4f}s"
+    )

@@ -7,6 +7,7 @@ import gc
 import json
 import math
 import sys
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -30,6 +31,7 @@ from ..perception.protocol import (
     FramePerception,
     PerceptionBackend,
     PersonPerception,
+    _safe_cast_to_f32,
     normalize_external_person_mask,
     person_matte_from_full_mask,
 )
@@ -57,7 +59,7 @@ from .occlusion import (
     normalize_external_occlusion_mask,
     rasterize_pose_capsules_patch,
 )
-from .shots import detect_shot_cuts
+from .shots import ShotCutAccumulator, detect_shot_cuts
 from .tracklet import (
     PersonObs,
     filter_persistent_tracklets,
@@ -76,10 +78,91 @@ def _trim_process_heap() -> None:
         except Exception:
             pass
 
+
+def _frame_to_u8_safe(frame: np.ndarray) -> np.ndarray:
+    if frame.dtype == np.uint8:
+        return frame
+    f32 = np.nan_to_num(_safe_cast_to_f32(frame), nan=0.0, posinf=1.0, neginf=0.0)
+    return np.clip(
+        np.rint(np.clip(f32, np.float32(0.0), np.float32(1.0)) * np.float32(255.0)),
+        0.0,
+        255.0,
+    ).astype(np.uint8)
+
 _ELLIPSE_3X3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
 _ELLIPSE_5X5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 BG_LOCK_MODES: tuple[str, ...] = ("auto", "external_only", "strict_interior", "off")
 _MAX_SHOT_FLOW_CACHE_BYTES: int = 64 * 1024 * 1024  # 64 MiB cap on multi-person DIS flow cache
+
+
+class _U8AlphaROI:
+    """Compact uint8 internal AlphaROI (4x smaller RAM than float32, same AlphaROI read surface)."""
+
+    __slots__ = ("x0", "y0", "x1", "y1", "is_external", "mask_u8")
+
+    def __init__(
+        self,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        mask_u8: np.ndarray,
+        is_external: bool = False,
+    ) -> None:
+        self.x0 = int(x0)
+        self.y0 = int(y0)
+        self.x1 = int(x1)
+        self.y1 = int(y1)
+        self.is_external = bool(is_external)
+        arr = np.asarray(mask_u8, dtype=np.uint8)
+        if arr.ndim != 2:
+            raise ValueError(f"_U8AlphaROI.mask_u8 must be 2D, got shape {arr.shape}.")
+        self.mask_u8 = arr
+
+    @property
+    def mask_f32(self) -> np.ndarray:
+        return self.mask_u8.astype(np.float32) * np.float32(1.0 / 255.0)
+
+    def shifted(self, dx: int, dy: int) -> "_U8AlphaROI":
+        return _U8AlphaROI(
+            self.x0 + int(dx),
+            self.y0 + int(dy),
+            self.x1 + int(dx),
+            self.y1 + int(dy),
+            self.mask_u8,
+            self.is_external,
+        )
+
+
+def compact_alpha_roi_u8(roi: AlphaROI | None) -> AlphaROI | _U8AlphaROI | None:
+    """Quantize internal finite float32 AlphaROI to compact uint8; preserve external / non-finite untouched."""
+    if roi is None:
+        return None
+    if isinstance(roi, _U8AlphaROI):
+        return roi
+    if bool(getattr(roi, "is_external", False)):
+        return roi
+    m = np.asarray(roi.mask_f32)
+    if m.size == 0:
+        return _U8AlphaROI(roi.x0, roi.y0, roi.x1, roi.y1, np.zeros(m.shape, dtype=np.uint8), False)
+    if not bool(np.all(np.isfinite(m))):
+        return roi
+    u8 = np.clip(np.rint(np.clip(m, 0.0, 1.0) * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+    return _U8AlphaROI(roi.x0, roi.y0, roi.x1, roi.y1, u8, False)
+
+
+def _fill_occ_from_ext_occ(occ_out: np.ndarray, ext_occ_shot: np.ndarray, compact_occ: bool) -> None:
+    if ext_occ_shot.dtype == np.uint8:
+        if compact_occ and occ_out.dtype == np.uint8:
+            occ_out[:] = ext_occ_shot
+        else:
+            occ_out[:] = ext_occ_shot.astype(np.float32) * np.float32(1.0 / 255.0)
+    else:
+        if compact_occ and occ_out.dtype == np.uint8:
+            m = np.nan_to_num(ext_occ_shot, nan=0.0, posinf=1.0, neginf=0.0)
+            occ_out[:] = np.clip(np.rint(np.clip(m, 0.0, 1.0) * 255.0), 0.0, 255.0).astype(np.uint8)
+        else:
+            occ_out[:] = ext_occ_shot
 
 
 def _pchip_interp(all_t: np.ndarray, knots_t: np.ndarray, vals: np.ndarray) -> np.ndarray:
@@ -373,10 +456,7 @@ def _build_track_from_obs(
         if occ_out is not None:
             shot_occ = occ_out
             if not np.shares_memory(occ_out, ext_occ_shot):
-                if compact_occ and occ_out.dtype == np.uint8:
-                    shot_occ[:] = np.clip(np.rint(ext_occ_shot * 255.0), 0.0, 255.0).astype(np.uint8)
-                else:
-                    shot_occ[:] = ext_occ_shot
+                _fill_occ_from_ext_occ(shot_occ, ext_occ_shot, compact_occ)
         else:
             shot_occ = ext_occ_shot
         has_occ_frame = np.ones(n, dtype=bool)
@@ -556,11 +636,12 @@ def _build_track_from_obs(
         if len(manual_ref_bank_0) >= 3:
             r_self = max(28, min(96, int(round(75.0 * px_per_mm))))
             self_margins: list[float] = []
+            f0_rgb = shot_u8[0]
             for tmpl_s, rel_xs, rel_ys, pws, phs in manual_ref_bank_0:
                 rx0_i = int(round(cx0_m + rel_xs))
                 ry0_i = int(round(cy0_m + rel_ys))
                 manual_rgb_bank_0.append(
-                    (shot_u8[0, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws].copy(), rx0_i, ry0_i, pws, phs)
+                    (f0_rgb[ry0_i : ry0_i + phs, rx0_i : rx0_i + pws].copy(), rx0_i, ry0_i, pws, phs)
                 )
                 sx0_s, sy0_s = max(0, rx0_i - r_self), max(0, ry0_i - r_self)
                 sx1_s, sy1_s = min(w, rx0_i + pws + r_self), min(h, ry0_i + phs + r_self)
@@ -881,8 +962,9 @@ def _build_track_from_obs(
                             and manual_rgb_bank_0
                         ):
                             rgb_mads: list[float] = []
+                            rgb_t_full = shot_u8[t]
                             for ref_rgb, rx0_i, ry0_i, pws, phs in manual_rgb_bank_0:
-                                cur_rgb = shot_u8[t, ry0_i : ry0_i + phs, rx0_i : rx0_i + pws]
+                                cur_rgb = rgb_t_full[ry0_i : ry0_i + phs, rx0_i : rx0_i + pws]
                                 if cur_rgb.shape == ref_rgb.shape:
                                     rgb_mads.append(float(cv2.absdiff(cur_rgb, ref_rgb).mean()))
                             if rgb_mads and float(np.median(rgb_mads)) <= 12.0:
@@ -1328,18 +1410,24 @@ def _build_track_from_obs(
     # Assemble per-frame AlphaROI person mattes (reusing obs_t.person_matte when present; propagating for manual/1f pose!)
     person_mattes: list[AlphaROI | None] = [None] * n
     if ext_person_shot is not None:
+        is_stream_slice = isinstance(ext_person_shot, _PersonMaskShotSlice)
         for t in range(n):
             obs_t = selected_obs[t]
             if obs_t is not None and obs_t.person_matte is not None and obs_t.person_matte.is_external:
                 person_mattes[t] = obs_t.person_matte
             else:
                 bb = obs_t.bbox if obs_t is not None else manual_chest_bbox(anchor_x[t], anchor_y[t], px_per_mm, w, h)
-                person_mattes[t] = person_matte_from_full_mask(
-                    ext_person_shot[t],
-                    bb,
-                    is_external=True,
-                    preserve_native_res=True,
-                )
+                if is_stream_slice:
+                    person_mattes[t] = _lazy_external_matte_from_stream(
+                        ext_person_shot._view, ext_person_shot._st + t, bb
+                    )
+                else:
+                    person_mattes[t] = person_matte_from_full_mask(
+                        ext_person_shot[t],
+                        bb,
+                        is_external=True,
+                        preserve_native_res=True,
+                    )
     elif matte_required:
         seg_kpts_ok = _seg_accepts_kpts(seg_provider) if seg_provider is not None else False
         last_valid_matte: tuple[AlphaROI, float, float] | None = None
@@ -2154,14 +2242,12 @@ def _analyze_single_shot(
     sparse_occ: bool,
     occ_patches_out: list[tuple[int, int, int, int, np.ndarray] | None] | None,
     resolved_tracklets: dict[str, Any] | None = None,
+    grays_s_override: list[np.ndarray] | None = None,
 ) -> tuple[ShotTrack, np.ndarray]:
     n, h, w = shot_u8.shape[:3]
     has_ext_occ = ext_occ_shot is not None
     if has_ext_occ and occ_out is not None and ext_occ_shot is not None and not np.shares_memory(occ_out, ext_occ_shot):
-        if compact_occ and occ_out.dtype == np.uint8:
-            occ_out[:] = np.clip(np.rint(ext_occ_shot * 255.0), 0.0, 255.0).astype(np.uint8)
-        else:
-            occ_out[:] = ext_occ_shot
+        _fill_occ_from_ext_occ(occ_out, ext_occ_shot, compact_occ)
 
     resolved = (
         resolved_tracklets
@@ -2215,10 +2301,13 @@ def _analyze_single_shot(
     scale_x = ws / float(w)
     scale_y = hs / float(h)
     scale_inv = 1.0 / max(0.5 * (scale_x + scale_y), 1e-6)
-    grays_s: list[np.ndarray] = []
-    for t in range(n):
-        g_full = cv2.cvtColor(shot_u8[t], cv2.COLOR_RGB2GRAY)
-        grays_s.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
+    if grays_s_override is not None:
+        grays_s: list[np.ndarray] = list(grays_s_override)
+    else:
+        grays_s = []
+        for t in range(n):
+            g_full = cv2.cvtColor(shot_u8[t], cv2.COLOR_RGB2GRAY)
+            grays_s.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
 
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_ULTRAFAST)
     shot_flows: list[np.ndarray | None] | None = None
@@ -2422,6 +2511,1237 @@ def _analyze_single_shot(
         cam_motion_known=bool(primary_shot.cam_motion_known),
     )
     return (agg_shot, last_occ)
+
+
+class _LazyShotFrames:
+    """Minimal lazy (n, h, w, 3) frame sequence decoding at most 2 frames at a time from a sequential reader."""
+
+    def __init__(self, shape: tuple[int, int, int, int], factory: Any) -> None:
+        self.shape = shape
+        self.dtype = np.uint8
+        self.ndim = 4
+        self._factory = factory
+        self._it: Any = None
+        self._next_idx = 0
+        self._cache: dict[int, np.ndarray] = {}
+
+    def close(self) -> None:
+        if self._it is not None:
+            close_fn = getattr(self._it, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+            self._it = None
+        self._cache.clear()
+
+    def _reset(self) -> None:
+        self.close()
+        self._it = iter(self._factory())
+        self._next_idx = 0
+
+    def __getitem__(self, idx: int) -> np.ndarray:
+        i = int(idx)
+        if i < 0:
+            i += int(self.shape[0])
+        if i in self._cache:
+            return self._cache[i]
+        if self._it is None or i < self._next_idx:
+            self._reset()
+        while self._next_idx <= i:
+            try:
+                fr = next(self._it)
+            except StopIteration as exc:
+                raise ValueError(f"Short video read at shot frame {i}/{self.shape[0]}.") from exc
+            fr = _frame_to_u8_safe(fr)
+            self._cache = {k: v for k, v in self._cache.items() if k >= self._next_idx - 1}
+            self._cache[self._next_idx] = fr
+            self._next_idx += 1
+        return self._cache[i]
+
+
+class _PersonMaskStream:
+    """Streaming-normalized external person_mask (2D/singleton broadcast or per-frame on-demand float32)."""
+
+    def __init__(self, raw: np.ndarray, b: int, h: int, w: int) -> None:
+        arr = np.asarray(raw)
+        if arr.size == 0:
+            raise ValueError("person_mask must not be empty.")
+        if arr.ndim == 2:
+            arr = arr[None, ...]
+        elif arr.ndim == 4 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        if arr.ndim != 3:
+            raise ValueError(f"Expected person_mask shape (B, H, W) or (H, W), got {arr.shape}.")
+        in_b = int(arr.shape[0])
+        self.is_singleton = in_b == 1 and b > 1
+        if not self.is_singleton and in_b != b:
+            raise ValueError(
+                f"person_mask batch length ({in_b}) does not match video frame count ({b}); "
+                "expected singleton (1 frame or 2D) or exact match B."
+            )
+        self._arr = arr
+        self._b = int(b)
+        self._h = int(h)
+        self._w = int(w)
+        self._raw_h = int(arr.shape[1])
+        self._raw_w = int(arr.shape[2])
+        self._dtype = arr.dtype
+        if arr.dtype == np.bool_:
+            self._mode = "unit"
+        elif arr.dtype == np.uint8:
+            self._mode = "u8_unit" if int(arr.max()) <= 1 else "u8_255"
+        elif arr.dtype == np.uint16:
+            self._mode = "u16_unit" if int(arr.max()) <= 1 else "u16_65535"
+        else:
+            self._mode = "float"
+        self._cache: OrderedDict[int, tuple[np.ndarray, bool]] = OrderedDict()
+        self._singleton_cache: np.ndarray | None = None
+        self._singleton_non_finite: bool = False
+
+    def _norm_frame(self, raw_frame: np.ndarray) -> tuple[np.ndarray, bool]:
+        if self._mode == "unit":
+            m = raw_frame.astype(np.float32)
+        elif self._mode == "u8_unit":
+            m = raw_frame.astype(np.float32)
+        elif self._mode == "u8_255":
+            m = raw_frame.astype(np.float32) * np.float32(1.0 / 255.0)
+        elif self._mode == "u16_unit":
+            m = raw_frame.astype(np.float32)
+        elif self._mode == "u16_65535":
+            m = raw_frame.astype(np.float32) * np.float32(1.0 / 65535.0)
+        else:
+            m = _safe_cast_to_f32(raw_frame)
+        has_nf = False
+        mh, mw = int(m.shape[0]), int(m.shape[1])
+        if mh != self._h or mw != self._w:
+            interp = cv2.INTER_AREA if (self._h < mh or self._w < mw) else cv2.INTER_LINEAR
+            mt_min = float(m.min())
+            mt_max = float(m.max())
+            if math.isfinite(mt_min) and math.isfinite(mt_max):
+                clipped = m if (0.0 <= mt_min and mt_max <= 1.0) else np.clip(m, np.float32(0.0), np.float32(1.0))
+                m = np.clip(
+                    cv2.resize(clipped, (self._w, self._h), interpolation=interp),
+                    np.float32(0.0),
+                    np.float32(1.0),
+                )
+            else:
+                has_nf = True
+                finite = np.isfinite(m)
+                safe = np.where(finite, np.clip(m, np.float32(0.0), np.float32(1.0)), np.float32(0.0))
+                resized = cv2.resize(safe, (self._w, self._h), interpolation=interp).astype(np.float32, copy=False)
+                bad = cv2.resize((~finite).astype(np.uint8), (self._w, self._h), interpolation=cv2.INTER_NEAREST) > 0
+                resized[bad] = np.nan
+                if bool(np.all(np.isfinite(resized))):
+                    resized[0, 0] = np.nan
+                m = resized
+        else:
+            m_min = float(m.min())
+            m_max = float(m.max())
+            if math.isfinite(m_min) and math.isfinite(m_max):
+                if not (0.0 <= m_min and m_max <= 1.0):
+                    m = np.clip(m, np.float32(0.0), np.float32(1.0))
+            else:
+                has_nf = True
+                m = np.where(np.isfinite(m), np.clip(m, np.float32(0.0), np.float32(1.0)), m).astype(
+                    np.float32, copy=False
+                )
+        return m, has_nf
+
+    def _get_entry(self, t: int) -> tuple[np.ndarray, bool]:
+        if self.is_singleton:
+            if self._singleton_cache is None:
+                self._singleton_cache, self._singleton_non_finite = self._norm_frame(self._arr[0])
+            return self._singleton_cache, self._singleton_non_finite
+        idx = int(t)
+        if idx in self._cache:
+            self._cache.move_to_end(idx)
+            return self._cache[idx]
+        entry = self._norm_frame(self._arr[idx])
+        self._cache[idx] = entry
+        self._cache.move_to_end(idx)
+        if len(self._cache) > 4:
+            self._cache.popitem(last=False)
+        return entry
+
+    def frame_f32(self, t: int) -> np.ndarray:
+        return self._get_entry(t)[0]
+
+    def frame_has_non_finite(self, t: int) -> bool:
+        return bool(self._get_entry(t)[1])
+
+    def same(self, t1: int, t2: int) -> bool:
+        if self.is_singleton:
+            return True
+        return bool(np.array_equal(self.frame_f32(t1), self.frame_f32(t2)))
+
+    def shot_slice(self, st: int, en: int) -> "_PersonMaskShotSlice":
+        return _PersonMaskShotSlice(self, st, en)
+
+
+class _PersonMaskShotSlice:
+    def __init__(self, view: _PersonMaskStream, st: int, en: int) -> None:
+        self._view = view
+        self._st = int(st)
+        self.shape = (int(en - st), int(view._h), int(view._w))
+        self.dtype = np.float32
+        self.ndim = 3
+
+    def __getitem__(self, idx: int) -> np.ndarray:
+        return self._view.frame_f32(self._st + int(idx))
+
+
+class _LazyStreamAlphaROI:
+    """Zero-copy on-demand external AlphaROI backed by _PersonMaskStream (O(1) RAM across all frames)."""
+
+    __slots__ = ("x0", "y0", "x1", "y1", "is_external", "_stream", "_frame_idx", "_src_x0", "_src_y0", "_src_x1", "_src_y1")
+
+    def __init__(
+        self,
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        stream: "_PersonMaskStream",
+        frame_idx: int,
+        *,
+        src_x0: int | None = None,
+        src_y0: int | None = None,
+        src_x1: int | None = None,
+        src_y1: int | None = None,
+    ) -> None:
+        self.x0 = int(x0)
+        self.y0 = int(y0)
+        self.x1 = int(x1)
+        self.y1 = int(y1)
+        self.is_external = True
+        self._stream = stream
+        self._frame_idx = int(frame_idx)
+        self._src_x0 = self.x0 if src_x0 is None else int(src_x0)
+        self._src_y0 = self.y0 if src_y0 is None else int(src_y0)
+        self._src_x1 = self.x1 if src_x1 is None else int(src_x1)
+        self._src_y1 = self.y1 if src_y1 is None else int(src_y1)
+
+    @property
+    def mask_f32(self) -> np.ndarray:
+        full = self._stream.frame_f32(self._frame_idx)
+        crop = full[self._src_y0 : self._src_y1, self._src_x0 : self._src_x1]
+        if self._stream.frame_has_non_finite(self._frame_idx) and bool(np.all(np.isfinite(crop))):
+            bad = crop.copy()
+            if bad.size > 0:
+                bad.ravel()[0] = np.nan
+            return bad
+        return crop
+
+    def shifted(self, dx: int, dy: int) -> "_LazyStreamAlphaROI":
+        return _LazyStreamAlphaROI(
+            self.x0 + int(dx),
+            self.y0 + int(dy),
+            self.x1 + int(dx),
+            self.y1 + int(dy),
+            self._stream,
+            self._frame_idx,
+            src_x0=self._src_x0,
+            src_y0=self._src_y0,
+            src_x1=self._src_x1,
+            src_y1=self._src_y1,
+        )
+
+
+def _lazy_external_matte_from_stream(
+    stream: _PersonMaskStream,
+    frame_idx: int,
+    bbox_xyxy: tuple[float, float, float, float],
+    pad_ratio: float = 0.45,
+) -> _LazyStreamAlphaROI | None:
+    """Same bbox geometry as person_matte_from_full_mask, backed lazily by the mask stream."""
+    w, h = int(stream._w), int(stream._h)
+    bx0, by0, bx1, by1 = bbox_xyxy
+    bw = max(32.0, float(bx1 - bx0))
+    bh = max(32.0, float(by1 - by0))
+    cx, cy = 0.5 * (bx0 + bx1), 0.5 * (by0 + by1)
+    pad_w = max(bw * (1.0 + pad_ratio), bh * 0.65)
+    pad_h = bh * max(1.15, 1.0 + 0.55 * pad_ratio)
+    x0 = max(0, int(round(cx - 0.5 * pad_w)))
+    x1 = min(w, int(round(cx + 0.5 * pad_w)))
+    y0 = max(0, int(round(cy - 0.5 * pad_h)))
+    y1 = min(h, int(round(cy + 0.5 * pad_h)))
+    if x1 - x0 < 4 or y1 - y0 < 4:
+        return None
+    return _LazyStreamAlphaROI(x0, y0, x1, y1, stream, frame_idx)
+
+
+class _OccMaskStream:
+    """Streaming-normalized external occlusion mask in compact uint8 [0..255] scale."""
+
+    def __init__(self, raw: np.ndarray, b: int, h: int, w: int) -> None:
+        arr = np.asarray(raw)
+        if arr.ndim == 2:
+            arr = arr[None, ...]
+        elif arr.ndim == 4 and arr.shape[-1] == 1:
+            arr = arr[..., 0]
+        if arr.ndim != 3:
+            raise ValueError(f"Expected occlusion_mask shape (B, H, W) or (H, W), got {arr.shape}.")
+        in_b = int(arr.shape[0])
+        self.is_singleton = in_b == 1 and b > 1
+        if not self.is_singleton and in_b != b:
+            raise ValueError(
+                f"occlusion_mask batch length ({in_b}) does not match video frame count ({b}); "
+                "expected singleton (1 frame or 2D) or exact match B."
+            )
+        self._arr = arr
+        self._b = int(b)
+        self._h = int(h)
+        self._w = int(w)
+        self._raw_h = int(arr.shape[1])
+        self._raw_w = int(arr.shape[2])
+        self._needs_resize = (self._raw_h != self._h) or (self._raw_w != self._w)
+        self._uint8_scale = bool(arr.dtype == np.uint8 and arr.size > 0 and int(arr.max()) > 1)
+        self._singleton_u8: np.ndarray | None = None
+        self._materialized: np.ndarray | None = None
+        self._singleton_f32: np.ndarray | None = None
+        self._materialized_f32: np.ndarray | None = None
+
+    def _frame_u8(self, idx: int) -> np.ndarray:
+        raw_f = self._arr[idx]
+        if raw_f.dtype == np.uint8 and self._uint8_scale and not self._needs_resize:
+            return raw_f
+        m = self._frame_f32(idx)
+        return np.clip(np.rint(m * np.float32(255.0)), 0.0, 255.0).astype(np.uint8)
+
+    def _single_u8(self) -> np.ndarray:
+        if self._singleton_u8 is None:
+            self._singleton_u8 = self._frame_u8(0)
+        return self._singleton_u8
+
+    def _frame_f32(self, idx: int) -> np.ndarray:
+        raw_f = self._arr[idx]
+        if raw_f.dtype == np.uint8:
+            if self._uint8_scale:
+                m = raw_f.astype(np.float32) * np.float32(1.0 / 255.0)
+            else:
+                m = raw_f.astype(np.float32)
+        else:
+            m = np.nan_to_num(_safe_cast_to_f32(raw_f), nan=0.0, posinf=1.0, neginf=0.0)
+        if self._needs_resize:
+            m = cv2.resize(m, (self._w, self._h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(m, np.float32(0.0), np.float32(1.0))
+
+    def _single_f32(self) -> np.ndarray:
+        if self._singleton_f32 is None:
+            self._singleton_f32 = self._frame_f32(0)
+        return self._singleton_f32
+
+    def frame_f32(self, idx: int) -> np.ndarray:
+        if self.is_singleton:
+            return self._single_f32()
+        return self._frame_f32(int(idx))
+
+    def track_array_f32(self) -> np.ndarray:
+        if self.is_singleton:
+            return np.broadcast_to(self._single_f32(), (self._b, self._h, self._w))
+        if self._materialized_f32 is None:
+            out = np.empty((self._b, self._h, self._w), dtype=np.float32)
+            for fi in range(self._b):
+                out[fi] = self._frame_f32(fi)
+            self._materialized_f32 = out
+        return self._materialized_f32
+
+    def track_array(self) -> np.ndarray:
+        if self.is_singleton:
+            return np.broadcast_to(self._single_u8(), (self._b, self._h, self._w))
+        if self._materialized is None:
+            if not self._needs_resize and self._arr.dtype == np.uint8 and (self._uint8_scale or int(self._arr.max()) <= 1):
+                if self._uint8_scale:
+                    self._materialized = self._arr
+                else:
+                    self._materialized = (self._arr > 0).astype(np.uint8) * np.uint8(255)
+            else:
+                out = np.empty((self._b, self._h, self._w), dtype=np.uint8)
+                for fi in range(self._b):
+                    out[fi] = self._frame_u8(fi)
+                self._materialized = out
+        return self._materialized
+
+    def shot_slice(self, st: int, en: int) -> np.ndarray:
+        if self.is_singleton:
+            return np.broadcast_to(self._single_u8(), (int(en - st), self._h, self._w))
+        return self.track_array()[int(st) : int(en)]
+
+
+def _clone_person_perception_for_stream(p: PersonPerception) -> PersonPerception:
+    matte = p.person_matte
+    if isinstance(matte, _U8AlphaROI):
+        matte_c: Any = _U8AlphaROI(matte.x0, matte.y0, matte.x1, matte.y1, matte.mask_u8, matte.is_external)
+    elif isinstance(matte, _LazyStreamAlphaROI):
+        matte_c = _LazyStreamAlphaROI(
+            matte.x0,
+            matte.y0,
+            matte.x1,
+            matte.y1,
+            matte._stream,
+            matte._frame_idx,
+            src_x0=matte._src_x0,
+            src_y0=matte._src_y0,
+            src_x1=matte._src_x1,
+            src_y1=matte._src_y1,
+        )
+    elif matte is not None:
+        matte_c = AlphaROI(
+            x0=matte.x0,
+            y0=matte.y0,
+            x1=matte.x1,
+            y1=matte.y1,
+            mask_f32=matte.mask_f32.copy(),
+            is_external=matte.is_external,
+        )
+    else:
+        matte_c = None
+    return PersonPerception(
+        bbox_xyxy=p.bbox_xyxy,
+        det_score=p.det_score,
+        kpts_xy=p.kpts_xy.copy(),
+        kpts_conf=p.kpts_conf.copy(),
+        person_matte=matte_c,
+        source=p.source,
+        has_torso_anchor=p.has_torso_anchor,
+    )
+
+
+def analyze_video_track_streaming(
+    frame_iter_factory: Any,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+    fps: float = 24.0,
+    pose_keypoints: Any = None,
+    pose_keypoints_json: str = "",
+    occlusion_mask: np.ndarray | None = None,
+    person_mask: np.ndarray | None = None,
+    bg_lock_mode: str = "auto",
+    model_dir: str | None = None,
+    offline: bool = False,
+    target_track: int = -1,
+    roi_mode: str = "auto",
+    view_angle: str = "auto",
+    camera_stabilize: bool = True,
+    manual_chest_x: float = 0.56,
+    manual_chest_y: float = 0.74,
+    manual_px_per_mm: float = 0.0,
+    chest_tilt_deg: float = 0.0,
+    render_debug: bool = False,
+    analyze_all_people: bool = False,
+    compact_output: bool = False,
+    sparse_occlusion: bool = False,
+    perception_backend: PerceptionBackend | None = None,
+    shot_frame_iter_factory: Any = None,
+) -> TrackAnalysisResult:
+    """Streaming 1-frame-at-a-time Pass 1 tracker (same TrackAnalysisResult as analyze_video_track)."""
+    if bg_lock_mode not in BG_LOCK_MODES:
+        raise ValueError(f"Unknown bg_lock_mode {bg_lock_mode!r}; expected one of {BG_LOCK_MODES}.")
+    if perception_backend is not None:
+        raise NotImplementedError("perception_backend is not supported in streaming mode.")
+
+    b, h, w = int(num_frames), int(height), int(width)
+    first_frame_dbg = np.zeros((1, max(1, h), max(1, w), 3), dtype=np.uint8 if compact_output else np.float32)
+
+    if b == 0 or h < 32 or w < 32:
+        reason = (
+            "SKIPPED_EMPTY_VIDEO"
+            if b == 0
+            else f"SKIPPED_FRAME_TOO_SMALL: minimum supported resolution is 32x32 (got {w}x{h})."
+        )
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[],
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
+            has_external_matte=False,
+            has_eligible_subject=False,
+            reason=reason,
+            debug_rgb=first_frame_dbg,
+        )
+    if occlusion_mask is not None and np.asarray(occlusion_mask).size == 0:
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[_make_ineligible_shot(0, b, "SKIPPED_EMPTY_OCCLUSION_MASK", "none", 0, target_track, False, bg_lock_mode=bg_lock_mode)],
+            occlusion_mask=np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32),
+            has_external_matte=False,
+            has_eligible_subject=False,
+            reason="SKIPPED_EMPTY_OCCLUSION_MASK",
+            debug_rgb=first_frame_dbg,
+        )
+
+    occ_view = _OccMaskStream(occlusion_mask, b, h, w) if occlusion_mask is not None else None
+    has_ext_occ = occ_view is not None
+    ext_person_view = _PersonMaskStream(person_mask, b, h, w) if (person_mask is not None and bg_lock_mode != "off") else None
+
+    pose_provided, pose_per_frame_flag, all_pose_people, pose_err = extract_pose_per_frame_coco17(
+        pose_keypoints, pose_keypoints_json, b, w, h
+    )
+    if pose_err is not None:
+        inel_shot = _make_ineligible_shot(
+            0, b, pose_err, "openpose_keypoints", 0, target_track, has_ext_occ, bg_lock_mode=bg_lock_mode
+        )
+        if occ_view is not None:
+            if compact_output:
+                occ_fail = occ_view.track_array()
+            else:
+                occ_fail = occ_view.track_array_f32()
+        else:
+            occ_fail = np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+        return TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=[inel_shot],
+            occlusion_mask=occ_fail,
+            has_external_matte=has_ext_occ,
+            has_eligible_subject=False,
+            reason=pose_err,
+            debug_rgb=first_frame_dbg,
+        )
+
+    want_onnx_seg = bool(ext_person_view is None and bg_lock_mode in ("auto", "strict_interior"))
+    matte_required = bool(bg_lock_mode != "off" and (ext_person_view is not None or bg_lock_mode in ("auto", "strict_interior")))
+    max_side = max(h, w)
+    scale_ds = min(1.0, 384.0 / float(max(max_side, 1)))
+    ws = max(32, int(round(w * scale_ds)))
+    hs = max(32, int(round(h * scale_ds)))
+    use_sparse_occ = bool(sparse_occlusion and not has_ext_occ and not render_debug)
+
+    cut_acc = ShotCutAccumulator()
+    grays_all: list[Any] = []
+    global_perceptions: list[FramePerception | None] = [None] * b
+    first_frame: np.ndarray | None = None
+
+    def _lazy_seg_factory() -> Any:
+        from ..perception.onnx_cpu import PPHumanSegRoi
+
+        return PPHumanSegRoi(model_dir=model_dir, offline=offline)
+
+    seg_session: Any = None
+    seg_keep_for_phase2 = False
+    onnx_backend: Any = None
+    manual_backend: Any = None
+    manual_seg_adapter: Any = None
+    need_deferred_seg = False
+    actual_n = 0
+
+    try:
+        if pose_provided:
+            def _get_pose_seg() -> Any:
+                nonlocal seg_session
+                if seg_session is None and want_onnx_seg:
+                    seg_session = _lazy_seg_factory()
+                return seg_session
+
+            seg_accepts_kpts: bool | None = None
+            src_it = frame_iter_factory()
+            try:
+                for t, rgb in enumerate(src_it):
+                    if t >= b:
+                        raise ValueError(f"Video frame count exceeds expected {b} frames.")
+                    rgb = _frame_to_u8_safe(rgb)
+                    if first_frame is None:
+                        first_frame = rgb.copy()
+                    actual_n += 1
+                    cut_acc.add_frame(rgb)
+                    g_full = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                    grays_all.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
+
+                    if pose_per_frame_flag:
+                        raw_people = all_pose_people[t] if t < len(all_pose_people) else []
+                    else:
+                        raw_people = all_pose_people[0] if t == 0 else []
+                    people_out: list[PersonPerception] = []
+                    for p in raw_people:
+                        matte = p.person_matte
+                        if matte is None and ext_person_view is not None and p.has_torso_anchor:
+                            matte = _lazy_external_matte_from_stream(ext_person_view, t, p.bbox_xyxy)
+                        elif (
+                            matte is None
+                            and want_onnx_seg
+                            and ext_person_view is None
+                            and p.has_torso_anchor
+                            and (pose_per_frame_flag or t == 0)
+                        ):
+                            seg = _get_pose_seg()
+                            if seg_accepts_kpts is None:
+                                seg_accepts_kpts = _accepts_kpts_kwargs(seg.segment_person_roi)
+                            if seg_accepts_kpts:
+                                matte = seg.segment_person_roi(rgb, p.bbox_xyxy, kpts_xy=p.kpts_xy, kpts_conf=p.kpts_conf)
+                            else:
+                                matte = seg.segment_person_roi(rgb, p.bbox_xyxy)
+                            matte = compact_alpha_roi_u8(matte)
+                        elif matte is not None and not bool(getattr(matte, "is_external", False)):
+                            matte = compact_alpha_roi_u8(matte)
+                        people_out.append(
+                            PersonPerception(
+                                bbox_xyxy=p.bbox_xyxy,
+                                det_score=p.det_score,
+                                kpts_xy=p.kpts_xy.copy(),
+                                kpts_conf=p.kpts_conf.copy(),
+                                person_matte=matte,
+                                source=p.source,
+                                has_torso_anchor=p.has_torso_anchor,
+                            )
+                        )
+                    global_perceptions[t] = FramePerception(frame_idx=t, people=people_out)
+            finally:
+                close_src = getattr(src_it, "close", None)
+                if callable(close_src):
+                    close_src()
+            if not pose_per_frame_flag and want_onnx_seg and any(p.has_torso_anchor for p in all_pose_people[0]):
+                need_deferred_seg = True
+                seg_keep_for_phase2 = True
+            if not seg_keep_for_phase2 and seg_session is not None:
+                try:
+                    seg_session.close()
+                except Exception:
+                    pass
+                seg_session = None
+                _trim_process_heap()
+        elif roi_mode == "manual":
+            src_it = frame_iter_factory()
+            try:
+                for t, rgb in enumerate(src_it):
+                    if t >= b:
+                        raise ValueError(f"Video frame count exceeds expected {b} frames.")
+                    rgb = _frame_to_u8_safe(rgb)
+                    if first_frame is None:
+                        first_frame = rgb.copy()
+                    actual_n += 1
+                    cut_acc.add_frame(rgb)
+                    g_full = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                    grays_all.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
+            finally:
+                close_src = getattr(src_it, "close", None)
+                if callable(close_src):
+                    close_src()
+        else:
+            from ..perception.onnx_cpu import (
+                _HELD_THUMB_MAD_THR,
+                OnnxCpuBackend,
+                _frame_gray_thumb,
+                _is_true_held_pair,
+                _pose_nms_items,
+            )
+
+            onnx_backend = OnnxCpuBackend(
+                model_dir=model_dir,
+                offline=offline,
+                score_thr=0.45,
+                load_segmentation=False,
+            )
+            prev_frame: np.ndarray | None = None
+            ref_frame: np.ndarray | None = None
+            prev_thumb: np.ndarray | None = None
+            ref_thumb: np.ndarray | None = None
+            ref_t = 0
+            chunk_cap = max(1, min(4, 12_000_000 // max(1, h * w * 3)))
+            pending_reqs: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+            held_src_map: dict[int, int] = {}
+
+            def _flush_pending_reqs() -> None:
+                if not pending_reqs:
+                    return
+                batched_poses = onnx_backend._pose.estimate_batch(
+                    [(fr, bx, sc) for _, fr, bx, sc in pending_reqs], batch_size=4
+                )
+                for (u_t, _fr, _bx, _sc), pose_list in zip(pending_reqs, batched_poses):
+                    pose_items = _pose_nms_items(pose_list)
+                    people: list[PersonPerception] = []
+                    for bbox, det_score, xy, cf in pose_items:
+                        matte: Any = None
+                        if ext_person_view is not None:
+                            matte = _lazy_external_matte_from_stream(ext_person_view, u_t, bbox)
+                        people.append(
+                            PersonPerception(
+                                bbox_xyxy=bbox,
+                                det_score=det_score,
+                                kpts_xy=xy,
+                                kpts_conf=cf,
+                                person_matte=matte,
+                                source="onnx_yolox_rtmpose",
+                                has_torso_anchor=True,
+                            )
+                        )
+                    global_perceptions[u_t] = FramePerception(frame_idx=u_t, people=people)
+                pending_reqs.clear()
+
+            src_it = frame_iter_factory()
+            try:
+                for t, rgb in enumerate(src_it):
+                    if t >= b:
+                        raise ValueError(f"Video frame count exceeds expected {b} frames.")
+                    rgb = _frame_to_u8_safe(rgb)
+                    if first_frame is None:
+                        first_frame = rgb.copy()
+                    actual_n += 1
+                    cut_acc.add_frame(rgb)
+                    g_full = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                    grays_all.append(cv2.resize(g_full, (ws, hs), interpolation=cv2.INTER_AREA) if scale_ds < 0.999 else g_full)
+
+                    if t == 0:
+                        thumb = _frame_gray_thumb(rgb)
+                        prev_frame = rgb
+                        ref_frame = rgb
+                        prev_thumb = thumb
+                        ref_thumb = thumb
+                        ref_t = 0
+                        held = False
+                    else:
+                        thumb = _frame_gray_thumb(rgb)
+                        thumb_close = float(cv2.absdiff(thumb, ref_thumb).mean()) < _HELD_THUMB_MAD_THR
+                        if thumb_close and (t - 1) != ref_t:
+                            thumb_close = float(cv2.absdiff(thumb, prev_thumb).mean()) < _HELD_THUMB_MAD_THR
+                        held = False
+                        if thumb_close:
+                            mask_same = True if (ext_person_view is None or ext_person_view.is_singleton) else ext_person_view.same(t, ref_t)
+                            if mask_same:
+                                assert ref_frame is not None and prev_frame is not None
+                                held_ok = _is_true_held_pair(rgb, ref_frame)
+                                if held_ok and (t - 1) != ref_t:
+                                    held_ok = _is_true_held_pair(rgb, prev_frame)
+                                if held_ok:
+                                    held = True
+                        if held:
+                            held_src_map[t] = ref_t
+                            prev_frame = rgb
+                            prev_thumb = thumb
+                            continue
+
+                    # Unique frame: YOLOX now, cross-frame mini-batched RTMPose (<=8 crops) on chunk flush
+                    boxes, scores = onnx_backend._det.detect_rgb(rgb)
+                    pending_reqs.append((t, rgb, boxes, scores))
+                    if len(pending_reqs) >= chunk_cap:
+                        _flush_pending_reqs()
+                    prev_frame = rgb
+                    ref_frame = rgb
+                    prev_thumb = thumb
+                    ref_thumb = thumb
+                    ref_t = t
+            finally:
+                close_src = getattr(src_it, "close", None)
+                if callable(close_src):
+                    close_src()
+
+            _flush_pending_reqs()
+            for t_held, src_t in held_src_map.items():
+                src_fp = global_perceptions[src_t]
+                if src_fp is not None:
+                    global_perceptions[t_held] = FramePerception(
+                        frame_idx=t_held,
+                        people=[_clone_person_perception_for_stream(p) for p in src_fp.people],
+                        bg_alpha_override=None,
+                    )
+            pending_reqs.clear()
+            prev_frame = None
+            ref_frame = None
+            # Close ALL ORT sessions + release heap BEFORE Layer 2 optical flow / tracking!
+            onnx_backend.close()
+            onnx_backend = None
+            _trim_process_heap()
+        if actual_n != b:
+            raise ValueError(f"Expected {b} video frames from streaming reader, got {actual_n}.")
+        shot_bounds = cut_acc.finalize()
+        resolved_by_shot: list[dict[str, Any] | None] | None = None
+
+        # Manual mode: build per-shot frame-0 ManualPerceptionBackend observations using only 1 frame per shot.
+        if (not pose_provided) and roi_mode == "manual":
+            manual_backend = ManualPerceptionBackend(
+                manual_chest_x=manual_chest_x,
+                manual_chest_y=manual_chest_y,
+                manual_px_per_mm=manual_px_per_mm,
+                view_angle=view_angle,
+                bg_lock_mode=bg_lock_mode,
+                seg_factory=_lazy_seg_factory,
+            )
+
+            class _ManualSegAdapter:
+                def __init__(self, mb: ManualPerceptionBackend) -> None:
+                    self._mb = mb
+
+                def segment_person_roi(self, fr: np.ndarray, bbox: tuple[float, float, float, float]) -> AlphaROI | None:
+                    return self._mb.segment_frame(fr, bbox)
+
+            if want_onnx_seg:
+                manual_seg_adapter = _ManualSegAdapter(manual_backend)
+                need_deferred_seg = True
+                seg_keep_for_phase2 = True
+            f0_reader = _LazyShotFrames((b, h, w, 3), frame_iter_factory)
+            try:
+                for st, en in shot_bounds:
+                    n_s = en - st
+                    frame0 = f0_reader[st]
+                    ext_p0 = ext_person_view.shot_slice(st, st + 1) if ext_person_view is not None else None
+                    percs1 = manual_backend.perceive_shot(
+                        frame0[None, ...],
+                        run_segmentation=bool(want_onnx_seg and ext_p0 is None),
+                        external_person_mask=ext_p0,
+                    )
+                    fp0 = percs1[0] if percs1 else FramePerception(frame_idx=0, people=[])
+                    people0: list[PersonPerception] = []
+                    for p in fp0.people:
+                        matte = p.person_matte
+                        if ext_person_view is not None and (matte is None or bool(getattr(matte, "is_external", False))):
+                            matte = _lazy_external_matte_from_stream(ext_person_view, st, p.bbox_xyxy)
+                        elif matte is not None and not bool(getattr(matte, "is_external", False)):
+                            matte = compact_alpha_roi_u8(matte)
+                        people0.append(
+                            PersonPerception(
+                                bbox_xyxy=p.bbox_xyxy,
+                                det_score=p.det_score,
+                                kpts_xy=p.kpts_xy.copy(),
+                                kpts_conf=p.kpts_conf.copy(),
+                                person_matte=matte,
+                                source=p.source,
+                                manual_anchor_xy=p.manual_anchor_xy,
+                                manual_px_per_mm=p.manual_px_per_mm,
+                                manual_yaw_rad=p.manual_yaw_rad,
+                                has_torso_anchor=p.has_torso_anchor,
+                            )
+                        )
+                    for lt in range(n_s):
+                        global_perceptions[st + lt] = FramePerception(
+                            frame_idx=lt,
+                            people=(people0 if lt == 0 else []),
+                            bg_alpha_override=(fp0.bg_alpha_override if lt == 0 else None),
+                        )
+            finally:
+                f0_reader.close()
+            if not want_onnx_seg and manual_backend is not None:
+                manual_backend.close()
+                manual_backend = None
+                _trim_process_heap()
+
+        # Pass 1b: deferred PPHumanSeg strictly for selected eligible tracks (mirrors analyze_video_track)
+        if (not pose_provided) and roi_mode != "manual":
+            resolved_by_shot = [None] * len(shot_bounds)
+            seg_targets: dict[
+                tuple[int, int],
+                list[Any],
+            ] = {}
+            for s_idx, (st, en) in enumerate(shot_bounds):
+                n_s = en - st
+                shot_percs: list[FramePerception] = []
+                for lt in range(n_s):
+                    fp = global_perceptions[st + lt]
+                    if fp is None:
+                        fp = FramePerception(frame_idx=lt, people=[])
+                    elif fp.frame_idx != lt:
+                        fp.frame_idx = lt
+                    global_perceptions[st + lt] = fp
+                    shot_percs.append(fp)
+                resolved_shot = _resolve_shot_tracklets(
+                    shot_percs,
+                    st,
+                    n_s,
+                    h,
+                    w,
+                    target_track=target_track,
+                    roi_mode=roi_mode,
+                    is_single_frame_pose=False,
+                    analyze_all_people=analyze_all_people,
+                )
+                resolved_by_shot[s_idx] = resolved_shot
+                if want_onnx_seg and ext_person_view is None and resolved_shot.get("early_ineligible") is None:
+                    obs_to_perc: dict[int, tuple[int, PersonPerception]] = resolved_shot["obs_to_perc"]
+                    for _tid_s, tr_obs_s in resolved_shot["selected_indices"]:
+                        if not tr_obs_s:
+                            continue
+                        # Skip PPHumanSeg on back-view-only tracks (mirrors _build_track_from_obs check!)
+                        if tr_obs_s[0].method != "manual" and max(float(o.w_yaw) for o in tr_obs_s) < 0.05:
+                            continue
+                        # Conservative out-of-frame pre-check (never skip borderline visible chests!)
+                        med_ppm_s = float(np.clip(float(np.median([o.px_per_mm for o in tr_obs_s])), 0.15, 4.0))
+                        max_vis_s = max(
+                            compute_framing_visibility(
+                                float(o.torso_xy[0]),
+                                float(o.torso_xy[1]),
+                                o.anchor_type,
+                                float(
+                                    apply_view_override_yaw(np.array([o.yaw_rad], dtype=np.float64), view_angle)[0]
+                                ),
+                                med_ppm_s,
+                                w,
+                                h,
+                                margin_px=12.0,
+                            )
+                            for o in tr_obs_s
+                        )
+                        if max_vis_s < 0.05:
+                            continue
+                        for o_s in tr_obs_s:
+                            if o_s.person_matte is not None:
+                                continue
+                            tp = obs_to_perc.get(id(o_s))
+                            if tp is None:
+                                continue
+                            f_loc, perc_p = tp
+                            gf = st + f_loc
+                            fp_gf = global_perceptions[gf]
+                            if fp_gf is None:
+                                continue
+                            p_idx = -1
+                            for idx_p, p_cand in enumerate(fp_gf.people):
+                                if p_cand is perc_p:
+                                    p_idx = idx_p
+                                    break
+                            if p_idx < 0:
+                                continue
+                            src_gf = held_src_map.get(gf, gf)
+                            key = (src_gf, p_idx)
+                            entry = seg_targets.get(key)
+                            if entry is None:
+                                seg_targets[key] = [perc_p.bbox_xyxy, perc_p.kpts_xy, perc_p.kpts_conf, [(perc_p, o_s)]]
+                            else:
+                                entry[3].append((perc_p, o_s))
+            if seg_targets:
+                seg_frames: dict[int, list[tuple[tuple[int, int], tuple[float, float, float, float], np.ndarray, np.ndarray]]] = {}
+                for key, (bbox_t, xy_t, cf_t, _refs) in seg_targets.items():
+                    seg_frames.setdefault(key[0], []).append((key, bbox_t, xy_t, cf_t))
+                seg_only = _lazy_seg_factory()
+                try:
+                    seg_kpts_ok = _seg_accepts_kpts(seg_only)
+                    max_gf = max(seg_frames)
+                    seg_it = frame_iter_factory()
+                    processed_seg_frames = 0
+                    try:
+                        for gi, rgb in enumerate(seg_it):
+                            if gi > max_gf:
+                                break
+                            reqs_g = seg_frames.get(gi)
+                            if reqs_g is None:
+                                continue
+                            rgb = _frame_to_u8_safe(rgb)
+                            for key, bbox_t, xy_t, cf_t in reqs_g:
+                                matte_s = compact_alpha_roi_u8(
+                                    _call_segment_person_roi(
+                                        seg_only, rgb, bbox_t, xy_t, cf_t, accepts_kpts=seg_kpts_ok
+                                    )
+                                )
+                                for perc_p, o_s in seg_targets[key][3]:
+                                    perc_p.person_matte = matte_s
+                                    o_s.person_matte = matte_s
+                            processed_seg_frames += 1
+                        if processed_seg_frames != len(seg_frames):
+                            raise ValueError(
+                                f"Short video read during deferred segmentation ({processed_seg_frames}/{len(seg_frames)} required frames)."
+                            )
+                    finally:
+                        close_src = getattr(seg_it, "close", None)
+                        if callable(close_src):
+                            close_src()
+                finally:
+                    seg_only.close()
+                    _trim_process_heap()
+                seg_targets.clear()
+                del seg_frames
+            held_src_map.clear()
+
+        shots: list[ShotTrack] = []
+        occ_full: np.ndarray
+        if use_sparse_occ:
+            occ_full = np.zeros((0, 0, 0), dtype=np.uint8)
+        elif has_ext_occ:
+            assert occ_view is not None
+            if compact_output:
+                occ_full = occ_view.track_array()
+            else:
+                occ_full = occ_view.track_array_f32()
+        else:
+            occ_full = np.zeros((b, h, w), dtype=np.uint8 if compact_output else np.float32)
+        all_occ_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
+            [None] * b if use_sparse_occ else None
+        )
+
+        # Share a small pool of monotonically advancing sequential readers across all shots in Phase 2
+        # so multi-shot manual/pose/ONNX analysis never re-grabs prefixes from frame 0 (O(N), VFR-safe).
+        p2_cursors: list[_LazyShotFrames] = []
+
+        class _MonotonicShotView:
+            def __init__(self, st_v: int, n_v: int) -> None:
+                self._st = int(st_v)
+                self.shape = (int(n_v), h, w, 3)
+                self.dtype = np.uint8
+                self.ndim = 4
+                self._pass_idx = 0
+
+            def __getitem__(self, idx: int) -> np.ndarray:
+                i = int(idx)
+                if i < 0:
+                    i += int(self.shape[0])
+                g_idx = self._st + i
+                while self._pass_idx < len(p2_cursors):
+                    cur = p2_cursors[self._pass_idx]
+                    if g_idx in cur._cache or g_idx >= cur._next_idx:
+                        return cur[g_idx]
+                    self._pass_idx += 1
+                new_cur = _LazyShotFrames((b, h, w, 3), frame_iter_factory)
+                p2_cursors.append(new_cur)
+                return new_cur[g_idx]
+
+        try:
+            for s_idx, (st, en) in enumerate(shot_bounds):
+                n_s = en - st
+                shot_percs: list[FramePerception] = []
+                for lt in range(n_s):
+                    fp = global_perceptions[st + lt]
+                    if fp is None:
+                        fp = FramePerception(frame_idx=lt, people=[])
+                    if fp.frame_idx != lt:
+                        fp = FramePerception(frame_idx=lt, people=fp.people, bg_alpha_override=fp.bg_alpha_override)
+                    shot_percs.append(fp)
+                lazy_s: Any = _MonotonicShotView(st, n_s)
+                ext_p_shot = ext_person_view.shot_slice(st, en) if ext_person_view is not None else None
+                is_single_f = bool(pose_provided and not pose_per_frame_flag and s_idx == 0)
+                if pose_provided:
+                    eff_seg_prov = seg_session if (seg_keep_for_phase2 and is_single_f) else None
+                elif roi_mode == "manual":
+                    eff_seg_prov = manual_seg_adapter if (manual_seg_adapter is not None and want_onnx_seg) else None
+                else:
+                    eff_seg_prov = None
+                shot_patches: list[tuple[int, int, int, int, np.ndarray] | None] | None = (
+                    [None] * n_s if use_sparse_occ else None
+                )
+                ext_occ_shot = occ_full[st:en] if has_ext_occ else None
+                occ_out_arg: np.ndarray | None
+                if use_sparse_occ or has_ext_occ:
+                    occ_out_arg = None
+                else:
+                    occ_out_arg = occ_full[st:en]
+                shot, _ = _analyze_single_shot(
+                    lazy_s,
+                    st,
+                    en,
+                    fps,
+                    perceptions=shot_percs,
+                    seg_provider=eff_seg_prov,
+                    ext_occ_shot=ext_occ_shot,
+                    ext_person_shot=ext_p_shot,
+                    bg_lock_mode=bg_lock_mode,
+                    matte_required=matte_required,
+                    target_track=target_track,
+                    roi_mode=roi_mode,
+                    view_angle=view_angle,
+                    camera_stabilize=camera_stabilize,
+                    chest_tilt_deg=chest_tilt_deg,
+                    is_single_frame_pose=is_single_f,
+                    analyze_all_people=analyze_all_people,
+                    compact_occ=compact_output,
+                    occ_out=occ_out_arg,
+                    sparse_occ=use_sparse_occ,
+                    occ_patches_out=shot_patches,
+                    resolved_tracklets=(resolved_by_shot[s_idx] if resolved_by_shot is not None else None),
+                    grays_s_override=grays_all[st:en],
+                )
+                if use_sparse_occ and all_occ_patches is not None and shot_patches is not None:
+                    all_occ_patches[st:en] = shot_patches
+                shots.append(shot)
+                if resolved_by_shot is not None:
+                    resolved_by_shot[s_idx] = None
+                for k in range(st, en):
+                    global_perceptions[k] = None
+                    grays_all[k] = None
+        finally:
+            for cur_p2 in p2_cursors:
+                cur_p2.close()
+            p2_cursors.clear()
+    finally:
+        closed_any = False
+        if onnx_backend is not None:
+            try:
+                onnx_backend.close()
+            except Exception:
+                pass
+            onnx_backend = None
+            closed_any = True
+        if seg_session is not None:
+            try:
+                seg_session.close()
+            except Exception:
+                pass
+            seg_session = None
+            closed_any = True
+        if manual_backend is not None:
+            try:
+                manual_backend.close()
+            except Exception:
+                pass
+            manual_backend = None
+            closed_any = True
+        if closed_any:
+            _trim_process_heap()
+
+    eligible_shots = [s for s in shots if s.eligible]
+    has_eligible = len(eligible_shots) > 0
+    if has_eligible:
+        reason = f"ELIGIBLE ({len(eligible_shots)}/{len(shots)} shots, first={eligible_shots[0].reason})"
+    else:
+        reason = shots[0].reason if shots else "SKIPPED_EMPTY_VIDEO"
+
+    debug_rgb: np.ndarray | None
+    if render_debug:
+        tmp_track = TrackAnalysisResult(
+            frames=b,
+            height=h,
+            width=w,
+            fps=float(fps),
+            shots=shots,
+            occlusion_mask=occ_full,
+            has_external_matte=has_ext_occ,
+            has_eligible_subject=has_eligible,
+            reason=reason,
+            occ_patches=all_occ_patches,
+        )
+        debug_rgb = np.zeros((b, h, w, 3), dtype=np.uint8 if compact_output else np.float32)
+        for fi, vis in enumerate(
+            iter_track_debug_frames_u8(frame_iter_factory, tmp_track, num_frames=b, height=h, width=w)
+        ):
+            if fi >= b:
+                break
+            if compact_output:
+                debug_rgb[fi] = vis
+            else:
+                debug_rgb[fi] = vis.astype(np.float32) * np.float32(1.0 / 255.0)
+    elif first_frame is None:
+        debug_rgb = first_frame_dbg
+    elif compact_output:
+        debug_rgb = first_frame[None, ...]
+    else:
+        debug_rgb = (first_frame.astype(np.float32) * np.float32(1.0 / 255.0))[None, ...]
+
+    return TrackAnalysisResult(
+        frames=b,
+        height=h,
+        width=w,
+        fps=float(fps),
+        shots=shots,
+        occlusion_mask=occ_full,
+        has_external_matte=has_ext_occ,
+        has_eligible_subject=has_eligible,
+        reason=reason,
+        debug_rgb=debug_rgb,
+        occ_patches=all_occ_patches,
+    )
+
+
+def iter_track_debug_frames_u8(
+    frame_iter_factory: Any,
+    track: TrackAnalysisResult,
+    *,
+    num_frames: int,
+    height: int,
+    width: int,
+) -> Any:
+    """Yield per-frame uint8 inspect debug overlays one frame at a time (zero full-clip buffer)."""
+    b, h, w = int(num_frames), int(height), int(width)
+    shots = list(track.shots)
+    occ_is_u8 = track.occlusion_mask.dtype == np.uint8
+    src_it = frame_iter_factory()
+    try:
+        for f, frame in enumerate(src_it):
+            if f >= b:
+                break
+            vis = _frame_to_u8_safe(frame)
+            if vis is frame:
+                vis = np.ascontiguousarray(vis).copy()
+            s_idx = -1
+            shot = None
+            for idx_s, sh in enumerate(shots):
+                if sh.start <= f < sh.end:
+                    s_idx, shot = idx_s, sh
+                    break
+            # Occlusion tint (dense uint8/float or sparse uint8 patches) — only for eligible shots
+            if shot is not None and shot.eligible:
+                if track.occ_patches is not None and f < len(track.occ_patches):
+                    p_occ = track.occ_patches[f]
+                    if p_occ is not None:
+                        px0, py0, px1, py1, p_arr = p_occ
+                        sub = vis[py0:py1, px0:px1]
+                        occ_mask_2d = p_arr > (90 if p_arr.dtype == np.uint8 else 0.35)
+                        if bool(occ_mask_2d.any()):
+                            tinted = (sub[occ_mask_2d].astype(np.uint16) * np.uint16(166) >> np.uint16(8)) + np.array(
+                                [90, 25, 25], dtype=np.uint16
+                            )
+                            sub[occ_mask_2d] = np.minimum(tinted, np.uint16(255)).astype(np.uint8)
+                elif track.occlusion_mask.size > 0 and f < track.occlusion_mask.shape[0]:
+                    occ_f = track.occlusion_mask[f]
+                    occ_thr = 25 if occ_is_u8 else 0.1
+                    occ_hi = 90 if occ_is_u8 else 0.35
+                    if float(occ_f.max()) > occ_thr:
+                        occ_mask_2d = occ_f > occ_hi
+                        if bool(occ_mask_2d.any()):
+                            tinted = (vis[occ_mask_2d].astype(np.uint16) * np.uint16(166) >> np.uint16(8)) + np.array(
+                                [90, 25, 25], dtype=np.uint16
+                            )
+                            vis[occ_mask_2d] = np.minimum(tinted, np.uint16(255)).astype(np.uint8)
+            if shot is not None:
+                local_t = f - shot.start
+                active_subs = shot.sub_tracks if shot.sub_tracks else ([shot] if shot.eligible else [])
+                for p_meta in shot.detected_people_f0:
+                    tid = int(p_meta.get("track_id", 0))
+                    bx0, by0, bx1, by1 = [int(round(v)) for v in p_meta.get("bbox", [0, 0, 0, 0])]
+                    bx0, by0 = max(0, min(w - 1, bx0)), max(0, min(h - 1, by0))
+                    bx1, by1 = max(bx0 + 1, min(w - 1, bx1)), max(by0 + 1, min(h - 1, by1))
+                    is_active = any(st_sub.eligible and st_sub.selected_track == tid for st_sub in active_subs)
+                    box_col = (70, 230, 255) if is_active else (255, 190, 60)
+                    if bx1 - bx0 > 8 and by1 - by0 > 8 and (shot.person_count > 1 or not shot.eligible):
+                        cv2.rectangle(vis, (bx0, by0), (bx1, by1), box_col, 2, cv2.LINE_AA)
+                        badge = f"#{tid} ({p_meta.get('view_angle', '?')})"
+                        by_txt = max(18, by0 + 18)
+                        cv2.rectangle(vis, (bx0, by_txt - 15), (min(w - 1, bx0 + 140), by_txt + 4), (15, 18, 24), -1)
+                        cv2.putText(vis, badge, (bx0 + 4, by_txt), cv2.FONT_HERSHEY_SIMPLEX, 0.45, box_col, 1, cv2.LINE_AA)
+                if shot.eligible:
+                    for st_p in active_subs:
+                        if not st_p.eligible:
+                            continue
+                        ax = int(round(st_p.anchor_x_px[local_t]))
+                        ay = int(round(st_p.anchor_y_px[local_t]))
+                        cv2.circle(vis, (ax, ay), 5, (70, 220, 255), -1, cv2.LINE_AA)
+                        if len(active_subs) > 1 or shot.person_count > 1:
+                            cv2.putText(
+                                vis,
+                                f"#{st_p.selected_track}",
+                                (ax + 8, max(16, ay - 6)),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.55,
+                                (70, 240, 255),
+                                2,
+                                cv2.LINE_AA,
+                            )
+                    yaw_d = math.degrees(float(shot.yaw_rad[local_t]))
+                    txt = (
+                        f"Shot {s_idx} f={f:03d} | ppl={shot.person_count} {shot.view_angle} yaw={yaw_d:+.0f}deg | "
+                        f"w_tr={shot.w_track[local_t]:.2f} w_yaw={shot.w_yaw[local_t]:.2f} occ={shot.occ_coverage[local_t]:.2f}"
+                    )
+                    cv2.putText(vis, txt, (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.50, (245, 250, 255), 2, cv2.LINE_AA)
+                else:
+                    cv2.putText(
+                        vis,
+                        f"Shot {s_idx} SKIPPED: {shot.reason[:64]}",
+                        (10, 24),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.48,
+                        (255, 110, 110),
+                        2,
+                        cv2.LINE_AA,
+                    )
+            yield vis
+    finally:
+        close_src = getattr(src_it, "close", None)
+        if callable(close_src):
+            close_src()
 
 
 def analyze_video_track(

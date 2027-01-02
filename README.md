@@ -2,12 +2,40 @@
 
 [日本語 README](README.ja.md)
 
-ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.1`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
+ComfyUI custom nodes & standalone pure-CPU CLI (`v0.4.2`) integrating **[NatuPy](https://github.com/mino-minomushi/NatuPy)** (adult-only, FEM-fitted 19-point secondary chest physics, MIT License) via a **4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp architecture** (`31.77 MB` Apache-2.0 stack, **zero PyTorch**, **zero GPU**, OpenCV 4 & 5 compatible) for AI video generation pipelines (MiniMax-H3 / `ComfyUI-Mie-Tela`, Wan, LTX, HunyuanVideo) or 1-command CLI post-processing.
 
 > **Important Scope & Safety Notice**
 > - **Adult AI-generated / CG characters only**: NatuPy models adult anatomy exclusively (`adult=True`). `NatuPyPhysicsWarpV2V` requires **both** `confirm_adult_character=True` **and** `confirm_generated_or_cg=True` (default `False` for both) — intended strictly for AI-generated, CG, or animated characters, NOT real non-consenting people.
 > - **Shared Fail-Closed Minor Guard**: Both `NatuPyPromptGateAndInject` (including re-checking `rule_plus_llm` rewritten outputs) and `NatuPyPhysicsWarpV2V` run a non-overridable guard (`check_minor_guard`) that blocks underage numeric/spelled ages (`< 18`), hyphenated school terms, and mixed-group minor cues even alongside adult terms.
 > - **FEM surrogate, not human measurement**: NatuPy (`dfc65a6`) is fitted to adult finite-element simulations, not measured human data. Do not use outputs for medical judgment or garment performance claims.
+
+---
+
+## What's New in `v0.4.2` (2-Pass Streaming Memory, 4K Clean-Plate, Edge Polish & CI)
+
+- **2-Pass Streaming CLI & Bounded External Mask Memory (`cli.py`, `temporal/pipeline.py`, `warp/pipeline.py`, `temporal/shots.py`)**:
+  - Replaced full-clip in-memory decoding with a true 2-pass streaming pipeline: Pass 1a (sequential decode + shot-cut detection + memory-capped chunked RTMPose + ORT session teardown) → Pass 1b (deferred `PP-HumanSegV2-Lite` only on selected eligible tracks, stored as compact `uint8 AlphaROI` and immediately released) → Pass 2 (sequential decode + monotonic shot clean-plate reader + 3D-SVF warp streamed directly into `ffmpeg`).
+  - Cuts 720p 192f NatuPy CLI process Peak RSS by **-61 to -65%** (`~867–976 MiB → 340.8 MiB` ONNX auto, `266–277 MiB` with external `--person-mask`, `248.2 MiB` with `bg_lock_mode=off`), and runs 1080p 192f cleanly at **`476.6 MiB`**.
+  - External `person_mask` and `occlusion_mask` now stream with O(1) working RAM (`_PersonMaskStream` 4-frame bounded LRU with fail-closed non-finite propagation, `_LazyStreamAlphaROI`, `_OccMaskStream`, `_LazyMergedOccView`).
+  - Hardened VFR sequential frame indexing, MP4/MOV edit-list preroll exclusion (`AV_PKT_FLAG_DISCARD`) + container-relative delayed-video audio alignment (including `start_frame=0`), input-side `-t` audio trimming, I/O-only `ffmpeg` watchdog, and black odd-dimension padding parity between FFmpeg and OpenCV.
+- **4K Clean-Plate Pre-Pass Strip/Decimated Reads & Near-Saturation Exposure Fix (`warp/clean_plate.py`)**:
+  - Eliminated full-frame float32 pre-pass copies in `_estimate_order_independent_frame_gains`, cutting 4K (8f) peak `tracemalloc` by **-85.5% to -86.3%** (`255.5 → 37.0 MiB` moving, `257.3 → 35.3 MiB` static) with exact boundary-identical strip dilation and `BORDER_REPLICATE` soft-matte parity.
+  - Added clipping-aware `min(1.0, ref / g)` `exp_std` prediction in Pass B & Pass C (`k <= 64` bitmask + bounded rescan for `k > 64`) to prevent false gain rejections on near-saturation (`0.96–0.97`) highlights while keeping all static-control regressions intact.
+- **Warp Speedup & Compositing Edge Polish (`warp/render.py`, `warp/clean_plate.py`)**:
+  - Fused 4-channel `(c, w)` pull-push pyramid, tight-bbox static-control check, single-allocation `uint8→float32` conversion, and full-domain pull-push reuse — cutting Layer 4 Total latency to **`8.679 ms/frame`** (`-9.9%` vs `v0.4.1`) and speeding up frontal `S1_front` warp (`4.21s → 3.70s` in-mem, `13.79s → 12.15s` CLI).
+  - Replaced hard `w_den_raw >= 0.015` decontamination fallback step with a symmetric smooth ramp (`0.015..0.025`) and aligned `interior_holes` with `active_src_mask` (`0.0` diff vs unmasked reference).
+- **GitHub Actions CI, Zero Warnings & Offline Workflow E2E (`.github/workflows/ci.yml`, `nodes.py`, `perception/protocol.py`, `tests/test_v042_phase1.py`)**:
+  - Added GitHub Actions CI matrix (Python 3.10 / 3.12) enforcing `-W error::RuntimeWarning -W error::ResourceWarning` across full `pytest`, v0.4.1 accuracy gate, and fast CPU benchmark.
+  - Eliminated all `float64 → float32` overflow/cast warnings across `nodes.py`, `protocol.py`, `occlusion.py`, `temporal/pipeline.py`, `warp/pipeline.py`, and `cli.py`, added `ProgressBar`/interrupt checks to all ComfyUI nodes, and added 30 Phase 1 regression & offline 3-workflow E2E tests (**588 passed, 0 failed, 0 skipped, 0 warnings**).
+
+| Metric (`v0.4.1` → **`v0.4.2`**) | `v0.4.1` | **`v0.4.2`** | Delta |
+|---|---:|---:|---:|
+| 720p 192f CLI Peak RSS (NatuPy process, ONNX auto) | ~867–976 MiB | **340.8 MiB** | **-61 to -65%** |
+| 1080p 192f CLI Peak RSS (NatuPy process, ONNX auto) | — | **476.6 MiB** | Stable 1080p |
+| 4K 8f Exposure Gain `tracemalloc` Peak (moving / static) | 255.5 / 257.3 MiB | **37.0 / 35.3 MiB** | **-85.5% / -86.3%** |
+| Real 7-Clip CLI Peak RSS (`O1` + `S1`–`S6`) | 503–522 MiB | **315–329 MiB** | **-36 to -37%** |
+| Layer 4 Total Latency (`--suite full`, 48f @ 512×512) | 9.629 ms/f | **8.679 ms/f** | **-9.9%** |
+| Frontal / Side 12-pt FEM MeanEPE (`outside_mask = 0`) | 3.318 / 4.633 mm | **3.318 / 4.633 mm** | Exact parity |
 
 ---
 

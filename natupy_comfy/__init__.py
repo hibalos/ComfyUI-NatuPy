@@ -1,4 +1,4 @@
-"""Core package for ComfyUI-NatuPy v0.4.1 (4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp)."""
+"""Core package for ComfyUI-NatuPy v0.4.2 (4-layer pure-CPU ONNX perception + unified 3D-projected diffeomorphic SVF warp)."""
 
 from .advisor import (
     CONDITION_MOBILITY_RANK,
@@ -51,7 +51,7 @@ from .warp import (
     warp_video_self_refine,
 )
 
-__version__ = "0.4.1"
+__version__ = "0.4.2"
 
 __all__ = [
     "__version__",
